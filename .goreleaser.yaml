@@ -1,0 +1,65 @@
+version: 2
+
+project_name: hookbell
+
+builds:
+  - id: hookbell
+    main: ./cmd/hookbell
+    binary: hookbell
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - windows
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X github.com/robbydf/claude-hookbell/internal/cli.Version={{.Version}}
+      - -X github.com/robbydf/claude-hookbell/internal/cli.Commit={{.Commit}}
+      - -X github.com/robbydf/claude-hookbell/internal/cli.Date={{.Date}}
+    flags:
+      - -trimpath
+
+archives:
+  - formats:
+      - tar.gz
+    files:
+      - README.md
+      - LICENSE
+      - config.example.toml
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+
+release:
+  github:
+    owner: robbydf
+    name: claude-hookbell
+
+# Disabled until signing; see README.
+homebrew_casks:
+  - skip_upload: true
+    repository:
+      owner: robbydf
+      name: homebrew-tap
+
+# Disabled until signing; see README.
+scoops:
+  - skip_upload: true
+    repository:
+      owner: robbydf
+      name: scoop-bucket

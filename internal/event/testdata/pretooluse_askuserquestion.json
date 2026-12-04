@@ -1,0 +1,1 @@
+{"session_id":"sess-1","cwd":"/home/u/proj","hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"toolu_1","tool_input":{"questions":[{"question":"Which database?","header":"DB","options":[{"label":"pg","description":"Postgres"}]},{"question":"Use migrations?","header":"M","options":[]}]}}

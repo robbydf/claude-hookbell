@@ -1,0 +1,169 @@
+package event
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func load(t *testing.T, name string) HookInput {
+	t.Helper()
+	f, err := os.Open(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	in, err := ParseInput(f)
+	if err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	return in
+}
+
+func TestBuild(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	tests := []struct {
+		file                string
+		kind                Kind
+		message, tool, prev string
+	}{
+		{"notification_permission.json", KindPermission, "Claude needs your permission to use Bash", "", ""},
+		{"notification_idle.json", KindIdle, "Claude is waiting for your input", "", ""},
+		{"notification_elicitation.json", KindQuestion, "Server asks: which environment?", "", "Server asks: which environment?"},
+		{"pretooluse_askuserquestion.json", KindQuestion, "", "AskUserQuestion", "Which database? / Use migrations?"},
+		{"pretooluse_exitplanmode.json", KindPlan, "", "ExitPlanMode", "1. Do A\n2. Do B"},
+		{"pretooluse_bash.json", KindQuestion, "", "Bash", `{"command":"npm test","description":"run"}`},
+		{"stop.json", KindFinished, "", "", "All done, tests pass."},
+		{"unknown_fields.json", KindIdle, "hi", "", ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.file, func(t *testing.T) {
+			in := load(t, tc.file)
+			a := Build(tc.kind, in, now)
+			if a.Kind != tc.kind || a.Message != tc.message || a.Tool != tc.tool || a.Preview != tc.prev {
+				t.Errorf("got %+v", a)
+			}
+			if a.SessionID != in.SessionID || a.Cwd != in.Cwd || !a.Time.Equal(now) {
+				t.Errorf("identity fields wrong: %+v", a)
+			}
+		})
+	}
+}
+
+func TestUserPromptSubmit(t *testing.T) {
+	in := load(t, "userpromptsubmit.json")
+	if in.SessionTitle != "My Renamed Session" {
+		t.Errorf("title = %q", in.SessionTitle)
+	}
+	a := Build(KindTurnStart, in, time.Now())
+	if strings.Contains(a.Message+a.Preview+a.Tool, "secret") {
+		t.Error("prompt leaked into alert")
+	}
+}
+
+func TestParseInputErrors(t *testing.T) {
+	if _, err := ParseInput(strings.NewReader("not json")); err == nil {
+		t.Error("want error")
+	}
+	if _, err := ParseInput(strings.NewReader("")); err == nil {
+		t.Error("want error on empty")
+	}
+}
+
+func TestProjectAndBranch(t *testing.T) {
+	// Non-repo directory falls back to the cwd basename.
+	dir := filepath.Join(t.TempDir(), "plain")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+	p, b := ProjectAndBranch(context.Background(), dir)
+	if p != "plain" || b != "" {
+		t.Errorf("got %q %q", p, b)
+	}
+
+	if _, err := exec.LookPath("git"); err == nil {
+		repo := filepath.Join(t.TempDir(), "myrepo")
+		sub := filepath.Join(repo, "sub")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "-C", repo, "init", "-q", "-b", "feat/x").CombinedOutput(); err != nil {
+			t.Skipf("git init: %v %s", err, out)
+		}
+		p, b = ProjectAndBranch(context.Background(), sub)
+		if p != "myrepo" {
+			t.Errorf("project = %q", p)
+		}
+		// A fresh repo has no commits, so rev-parse HEAD may fail: both are acceptable.
+		if b != "" && b != "feat/x" {
+			t.Errorf("branch = %q", b)
+		}
+	}
+}
+
+func TestProjectAndBranchNoGit(t *testing.T) {
+	t.Setenv("PATH", "")
+	dir := filepath.Join(t.TempDir(), "nogit")
+	_ = os.Mkdir(dir, 0o755)
+	p, b := ProjectAndBranch(context.Background(), dir)
+	if p != "nogit" || b != "" {
+		t.Errorf("got %q %q", p, b)
+	}
+}
+
+func TestTranscriptTitle(t *testing.T) {
+	write := func(content string) string {
+		p := filepath.Join(t.TempDir(), "t.jsonl")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	body := `{"type":"user","message":"hi"}
+{"type":"custom-title","customTitle":"Old","sessionId":"s1"}
+garbage {{{ "custom-title"
+{"type":"custom-title","customTitle":"Other","sessionId":"s2"}
+{"type":"ai-title","aiTitle":"Auto"}
+{"type":"custom-title","customTitle":"New","sessionId":"s1"}
+{"type":"custom-title","customTitle":"Other2","sessionId":"s2"}
+`
+	if got := TranscriptTitle(write(body), "s1"); got != "New" {
+		t.Errorf("got %q", got)
+	}
+	if got := TranscriptTitle(write(body), "s3"); got != "" {
+		t.Errorf("got %q", got)
+	}
+	if got := TranscriptTitle(write(`{"type":"custom-title","customTitle":"NoID"}`), "s1"); got != "NoID" {
+		t.Errorf("missing sessionId: got %q", got)
+	}
+	if got := TranscriptTitle("/nonexistent/file", "s1"); got != "" {
+		t.Errorf("got %q", got)
+	}
+	// Title beyond the 2 MiB tail window is not found; one inside is.
+	big := `{"type":"custom-title","customTitle":"Far","sessionId":"s1"}` + "\n" +
+		strings.Repeat(`{"type":"user","x":"`+strings.Repeat("a", 1000)+`"}`+"\n", 2500)
+	if got := TranscriptTitle(write(big), "s1"); got != "" {
+		t.Errorf("far title found: %q", got)
+	}
+	if got := TranscriptTitle(write(big+`{"type":"custom-title","customTitle":"Near","sessionId":"s1"}`+"\n"), "s1"); got != "Near" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestProjectAndBranchHonoursCallerContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	dir := filepath.Join(t.TempDir(), "proj")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p, b := ProjectAndBranch(ctx, dir)
+	if p != "proj" || b != "" {
+		t.Errorf("got %q %q", p, b)
+	}
+}

@@ -1,0 +1,174 @@
+// Package event normalises Claude Code hook input into an Alert.
+package event
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/robbydf/claude-hookbell/internal/procutil"
+)
+
+// Kind is the alert kind.
+type Kind string
+
+// Alert kinds. KindTurnStart is internal and never produces an alert.
+const (
+	KindPermission Kind = "permission"
+	KindIdle       Kind = "idle"
+	KindQuestion   Kind = "question"
+	KindPlan       Kind = "plan"
+	KindFinished   Kind = "finished"
+	KindTurnStart  Kind = "turn-start"
+)
+
+// Alert is the channel-neutral description of something worth notifying.
+type Alert struct {
+	Kind        Kind      `json:"kind"`
+	SessionID   string    `json:"session_id"` // INTERNAL ONLY; never rendered
+	SessionName string    `json:"session_name,omitempty"`
+	Project     string    `json:"project,omitempty"`
+	Branch      string    `json:"branch,omitempty"`
+	Message     string    `json:"message,omitempty"` // Claude's notification text (summary+)
+	Tool        string    `json:"tool,omitempty"`    // tool name (summary+)
+	Preview     string    `json:"preview,omitempty"` // question/plan/tool input preview (full only)
+	Time        time.Time `json:"time"`
+	Cwd         string    `json:"cwd,omitempty"` // INTERNAL ONLY; never rendered
+}
+
+// HookInput is the subset of Claude Code's hook stdin JSON that hookbell uses.
+// Unknown fields are ignored by encoding/json.
+type HookInput struct {
+	SessionID      string `json:"session_id"`
+	TranscriptPath string `json:"transcript_path"`
+	Cwd            string `json:"cwd"`
+	HookEventName  string `json:"hook_event_name"`
+	PermissionMode string `json:"permission_mode"`
+
+	// Notification.
+	Message          string `json:"message"`
+	Title            string `json:"title"`
+	NotificationType string `json:"notification_type"`
+
+	// PreToolUse.
+	ToolName  string          `json:"tool_name"`
+	ToolInput json.RawMessage `json:"tool_input"`
+	ToolUseID string          `json:"tool_use_id"`
+
+	// Stop.
+	StopHookActive       bool   `json:"stop_hook_active"`
+	LastAssistantMessage string `json:"last_assistant_message"`
+
+	// UserPromptSubmit / SessionStart. Prompt is parsed but must never be
+	// stored or rendered.
+	SessionTitle string `json:"session_title"`
+	Prompt       string `json:"prompt"`
+}
+
+// maxInput caps how much hook stdin is read.
+const maxInput = 1 << 20
+
+// ParseInput decodes hook JSON from r, reading at most 1 MiB.
+func ParseInput(r io.Reader) (HookInput, error) {
+	var in HookInput
+	data, err := io.ReadAll(io.LimitReader(r, maxInput))
+	if err != nil {
+		return in, err
+	}
+	err = json.Unmarshal(data, &in)
+	return in, err
+}
+
+// Build fills the parts of an Alert that come straight from the hook input.
+// Project, Branch and SessionName are left for the caller (see
+// ProjectAndBranch and TranscriptTitle). Nothing is truncated here.
+func Build(kind Kind, in HookInput, now time.Time) Alert {
+	a := Alert{
+		Kind:      kind,
+		SessionID: in.SessionID,
+		Cwd:       in.Cwd,
+		Message:   in.Message,
+		Time:      now,
+	}
+	switch strings.ToLower(in.HookEventName) {
+	case "pretooluse":
+		a.Tool = in.ToolName
+		a.Preview = toolPreview(in)
+	case "stop":
+		a.Preview = in.LastAssistantMessage
+	case "notification":
+		if in.NotificationType == "elicitation_dialog" {
+			a.Preview = in.Message
+		}
+	}
+	return a
+}
+
+func toolPreview(in HookInput) string {
+	switch in.ToolName {
+	case "AskUserQuestion":
+		var ti struct {
+			Questions []struct {
+				Question string `json:"question"`
+			} `json:"questions"`
+		}
+		if json.Unmarshal(in.ToolInput, &ti) == nil {
+			qs := make([]string, 0, len(ti.Questions))
+			for _, q := range ti.Questions {
+				if q.Question != "" {
+					qs = append(qs, q.Question)
+				}
+			}
+			return strings.Join(qs, " / ")
+		}
+	case "ExitPlanMode":
+		var ti struct {
+			Plan string `json:"plan"`
+		}
+		if json.Unmarshal(in.ToolInput, &ti) == nil {
+			return ti.Plan
+		}
+	}
+	if len(in.ToolInput) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	if json.Compact(&buf, in.ToolInput) != nil {
+		return ""
+	}
+	return buf.String()
+}
+
+// ProjectAndBranch returns the project name (git toplevel basename, else the
+// cwd basename) and the current git branch (empty on any failure). The whole
+// lookup is bounded only by ctx (the caller picks the budget) and works when
+// git is not installed.
+func ProjectAndBranch(ctx context.Context, cwd string) (project, branch string) {
+	if cwd == "" {
+		return "", ""
+	}
+	project = filepath.Base(filepath.Clean(cwd))
+
+	if top, err := git(ctx, cwd, "rev-parse", "--show-toplevel"); err == nil && top != "" {
+		project = filepath.Base(filepath.Clean(top))
+	} else {
+		return project, "" // not a repo (or no git): skip the branch call
+	}
+	if b, err := git(ctx, cwd, "rev-parse", "--abbrev-ref", "HEAD"); err == nil && b != "HEAD" {
+		branch = b
+	}
+	return project, branch
+}
+
+func git(ctx context.Context, dir string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	procutil.HideWindow(cmd)
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
