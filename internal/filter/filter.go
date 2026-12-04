@@ -1,0 +1,107 @@
+// Package filter decides whether an alert should be delivered, based on the
+// noise settings in config.Config and the shared state.State.
+//
+// Intended call sequence (the idle probe is slow and must not run while the
+// state file lock is held):
+//
+//  1. store.Update(func(st) { d = Check(cfg, st, a, now) })  // cheap; no mutation
+//     If !d.Send, stop.
+//  2. d = Away(ctx, cfg, idle.Detect())                       // outside any lock
+//     If !d.Send, stop. A user-active suppression consumes no dedupe/rate slot.
+//  3. store.Update(func(st) {                                 // re-check, then record
+//     if d = Check(cfg, st, a, now); d.Send { Record(st, a, now) }
+//     })
+//     Re-checking closes the race with concurrent hooks; only if it still
+//     passes does the caller deliver.
+//
+// Check never mutates state, so suppressed alerts leave no trace.
+package filter
+
+import (
+	"context"
+	"time"
+
+	"github.com/robbydf/claude-hookbell/internal/config"
+	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/idle"
+	"github.com/robbydf/claude-hookbell/internal/state"
+)
+
+// Decision is the outcome of a filter check.
+type Decision struct {
+	Send   bool
+	Reason string
+}
+
+func suppress(reason string) Decision { return Decision{false, reason} }
+func send(reason string) Decision     { return Decision{true, reason} }
+
+func dedupeKey(a event.Alert) string { return a.SessionID + "|" + string(a.Kind) }
+
+// RecordTurnStart notes that a turn began for the session.
+func RecordTurnStart(st *state.State, sessionID string, now time.Time) {
+	if st.TurnStarts == nil {
+		st.TurnStarts = map[string]time.Time{}
+	}
+	st.TurnStarts[sessionID] = now
+}
+
+// Check applies, in order: event enabled, minimum task duration (finished
+// alerts only), dedupe, rate limit. It does not modify st.
+func Check(cfg config.Config, st *state.State, a event.Alert, now time.Time) Decision {
+	if !cfg.Events.Enabled(string(a.Kind)) {
+		return suppress("disabled")
+	}
+	n := cfg.Noise
+	if a.Kind == event.KindFinished && n.MinTaskDuration > 0 {
+		if start, ok := st.TurnStarts[a.SessionID]; ok && now.Sub(start) < n.MinTaskDuration.D() {
+			return suppress("short-turn")
+		}
+	}
+	if w := n.DedupeWindow.D(); w > 0 {
+		if last, ok := st.Dedupe[dedupeKey(a)]; ok && now.Sub(last) < w {
+			return suppress("duplicate")
+		}
+	}
+	if rl := n.RateLimit; rl.Count > 0 && rl.Window > 0 {
+		cnt := 0
+		for _, t := range st.Sends {
+			if now.Sub(t) < rl.Window {
+				cnt++
+			}
+		}
+		if cnt >= rl.Count {
+			return suppress("rate-limited")
+		}
+	}
+	return send("ok")
+}
+
+// Record stores the dedupe key and send time for an alert that is about to be
+// delivered. Call it under the state lock after Check (and Away) passed.
+func Record(st *state.State, a event.Alert, now time.Time) {
+	if st.Dedupe == nil {
+		st.Dedupe = map[string]time.Time{}
+	}
+	st.Dedupe[dedupeKey(a)] = now
+	st.Sends = append(st.Sends, now)
+}
+
+// ReasonIdleUnknown prefixes the Decision reason when idle time could not be
+// determined and the alert is sent anyway (fail open).
+const ReasonIdleUnknown = "ok (idle unknown"
+
+// Away applies the only_when_away setting using the idle detector.
+func Away(ctx context.Context, cfg config.Config, d idle.Detector) Decision {
+	if !cfg.Noise.OnlyWhenAway {
+		return send("ok")
+	}
+	got, err := d.Idle(ctx)
+	if err != nil {
+		return send(ReasonIdleUnknown + ": " + err.Error() + ")")
+	}
+	if got < cfg.Noise.AwayIdleThreshold.D() {
+		return suppress("user-active")
+	}
+	return send("ok")
+}

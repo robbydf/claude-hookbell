@@ -1,0 +1,93 @@
+# hookbell example configuration.
+#
+# Copy this file to the default location, or point HOOKBELL_CONFIG at it:
+#   Linux / WSL   ~/.config/hookbell/config.toml
+#   macOS         ~/Library/Application Support/hookbell/config.toml
+#   Windows       %AppData%\hookbell\config.toml
+#
+# Precedence: HOOKBELL_* environment variables > this file > built-in defaults.
+# HOOKBELL_CONFIG is the one variable that sets the path of this file instead of
+# overriding a setting. Every key below has a HOOKBELL_* override, for example
+# HOOKBELL_CONTENT_LEVEL, HOOKBELL_EVENTS_IDLE, HOOKBELL_SLACK_CHANNEL.
+#
+# !!! NEVER PUT SECRETS IN THIS FILE !!!
+# Tokens and webhook URLs are not read from here. They live in the OS keychain
+# (macOS Keychain, Windows Credential Manager, Linux Secret Service), or in the
+# environment variables HOOKBELL_SLACK_BOT_TOKEN, HOOKBELL_SLACK_WEBHOOK_URL and
+# HOOKBELL_TELEGRAM_BOT_TOKEN. Do not commit or share a config file that holds a
+# secret.
+
+[general]
+# What an alert contains: minimal | summary | full.
+# This is the default for every channel; a channel may override it below.
+content_level = "summary"
+
+# Log file path. "" uses the default location, os.UserCacheDir()/hookbell/hookbell.log.
+# On Windows use single quotes or forward slashes, e.g. 'C:\Users\me\hb.log':
+# in a double-quoted TOML string a backslash starts an escape and breaks the path.
+log_file = ""
+
+# Timeout for each outbound request to a channel. Go duration string, e.g. "3s".
+http_timeout = "3s"
+
+# Path to a PEM bundle of extra root CAs (e.g. for a TLS-intercepting proxy).
+# Added to the OS trust store. Env: HOOKBELL_CA_BUNDLE. If unset,
+# NODE_EXTRA_CA_CERTS (as used by Claude Code) is honoured.
+# A relative path here (and for log_file) is relative to the folder of this config file.
+# HTTPS_PROXY/NO_PROXY are honoured. A leading ~/ or ~\ is expanded.
+# On Windows use a TOML literal string (single quotes) or forward slashes,
+# because "C:\certs\ca.pem" fails to load (\c and \U are escapes):
+#   ca_bundle = 'C:\certs\ca.pem'
+#   ca_bundle = "C:/certs/ca.pem"
+ca_bundle = ""
+
+[events]
+# Enable or disable each alert kind. Set to false to silence that kind everywhere.
+permission = true   # Claude is asking for permission to run a tool
+question   = true   # Claude is asking you a question
+plan       = true   # Claude has a plan ready for review
+idle       = true   # Claude is waiting for input
+finished   = true   # A turn has finished
+
+[noise]
+# Suppress a "finished" alert if the turn was shorter than this.
+min_task_duration = "30s"
+
+# Collapse identical alerts (same session and kind) that arrive within this window.
+dedupe_window = "60s"
+
+# Maximum number of alerts across all channels, written as N/duration.
+rate_limit = "10/5m"
+
+# Send alerts only while you appear to be away from the machine.
+only_when_away = true
+
+# OS input idle time that must elapse before an alert is sent (used with only_when_away).
+# If idle time cannot be determined, the alert is sent anyway.
+away_idle_threshold = "2m"
+
+[channels.slack]
+# Set to true once a token or webhook URL is stored (keychain or env var).
+enabled = false
+
+# bot | webhook
+#   bot:     uses a bot token; posts to the channel or DM below.
+#   webhook: posts to an incoming-webhook URL. The "channel" setting is ignored.
+mode = "bot"
+
+# Bot mode only: a DM or channel ID, e.g. "D0123456". Not a secret.
+channel = "D0123456"
+
+# Optional per-channel content level override: minimal | summary | full.
+# Empty means "use general.content_level".
+content_level = ""
+
+[channels.telegram]
+# Set to true once a bot token is stored (keychain or env var).
+enabled = false
+
+# Chat ID to send to. Not a secret; find it with `init`.
+chat_id = "123456789"
+
+# Optional per-channel content level override: minimal | summary | full.
+content_level = "minimal"

@@ -1,0 +1,146 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+
+	"github.com/robbydf/claude-hookbell/internal/channel"
+	"github.com/robbydf/claude-hookbell/internal/channel/slack"
+	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
+	"github.com/robbydf/claude-hookbell/internal/config"
+	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/httpx"
+	"github.com/robbydf/claude-hookbell/internal/logx"
+	"github.com/robbydf/claude-hookbell/internal/secrets"
+)
+
+// enabledChannels lists the enabled channel names in a stable order.
+func enabledChannels(cfg config.Config) []string {
+	var out []string
+	if cfg.Channels.Slack.Enabled {
+		out = append(out, "slack")
+	}
+	if cfg.Channels.Telegram.Enabled {
+		out = append(out, "telegram")
+	}
+	return out
+}
+
+func secretErr(key string, err error) error {
+	if errors.Is(err, secrets.ErrNotFound) {
+		return fmt.Errorf("secret not found: run `hookbell init` or set %s", secrets.EnvName(key))
+	}
+	return err
+}
+
+// buildNotifier creates the notifier for a channel name from cfg and the
+// secret store, whether or not the channel is enabled.
+func buildNotifier(cfg config.Config, name string, store *secrets.Store, hc *http.Client) (channel.Notifier, error) {
+	switch name {
+	case "slack":
+		if cfg.Channels.Slack.Mode == "webhook" {
+			u, _, err := store.Get(secrets.KeySlackWebhookURL)
+			if err != nil {
+				return nil, secretErr(secrets.KeySlackWebhookURL, err)
+			}
+			return slack.NewWebhook(u, slackOptsWith(hc)...), nil
+		}
+		tok, _, err := store.Get(secrets.KeySlackBotToken)
+		if err != nil {
+			return nil, secretErr(secrets.KeySlackBotToken, err)
+		}
+		if cfg.Channels.Slack.Channel == "" {
+			return nil, errors.New("channels.slack.channel is not set")
+		}
+		return slack.NewBot(tok, cfg.Channels.Slack.Channel, slackOptsWith(hc)...), nil
+	case "telegram":
+		tok, _, err := store.Get(secrets.KeyTelegramBotToken)
+		if err != nil {
+			return nil, secretErr(secrets.KeyTelegramBotToken, err)
+		}
+		if cfg.Channels.Telegram.ChatID == "" {
+			return nil, errors.New("channels.telegram.chat_id is not set")
+		}
+		return telegram.New(tok, string(cfg.Channels.Telegram.ChatID), telegramOptsWith(hc)...), nil
+	}
+	return nil, fmt.Errorf("unknown channel %q", name)
+}
+
+// sendResult is the outcome of sending to one channel.
+type sendResult struct {
+	Name string
+	Ref  channel.MessageRef
+	Err  error
+}
+
+// sendAll sends a to every named channel concurrently, each bounded by the
+// configured HTTP timeout. Channels that cannot be built yield an error result.
+func sendAll(ctx context.Context, cfg config.Config, a event.Alert, names []string, hc *http.Client) []sendResult {
+	store := secretStore()
+	results := make([]sendResult, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		results[i].Name = name
+		n, err := buildNotifier(cfg, name, store, hc)
+		if err != nil {
+			results[i].Err = err
+			continue
+		}
+		lvl, err := channel.ParseLevel(cfg.LevelFor(name))
+		if err != nil {
+			lvl = channel.LevelMinimal
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if p := recover(); p != nil {
+					results[i].Err = fmt.Errorf("panic sending to %s: %v", names[i], p)
+				}
+			}()
+			cctx, cancel := contextWithTimeout(ctx, cfg)
+			defer cancel()
+			ref, err := n.Send(cctx, a, lvl)
+			results[i].Ref, results[i].Err = ref, err
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func contextWithTimeout(ctx context.Context, cfg config.Config) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, cfg.General.HTTPTimeout.D())
+}
+
+func cleanText(err error) string { return strings.TrimSpace(logx.Redact(err.Error())) }
+
+func slackOptsWith(hc *http.Client) []slack.Option {
+	return append(slackOpts(), slack.WithHTTPClient(hc))
+}
+
+func telegramOptsWith(hc *http.Client) []telegram.Option {
+	return append(telegramOpts(), telegram.WithHTTPClient(hc))
+}
+
+// newHTTPClient builds the one HTTP client used by every notifier in this
+// process, honouring the configured CA bundle. An inherited
+// NODE_EXTRA_CA_CERTS that cannot be loaded is reported through warn and the
+// system trust store is used instead (as Node does); an explicit bundle that
+// cannot be loaded is an error.
+func newHTTPClient(cfg config.Config, warn func(msg string)) (*http.Client, error) {
+	path, src, explicit := httpx.ResolveCABundle(cfg.General.CABundle, os.Getenv)
+	timeout := cfg.General.HTTPTimeout.D()
+	hc, err := httpx.NewClient(path, timeout)
+	if err != nil && !explicit && path != "" {
+		if warn != nil {
+			warn(fmt.Sprintf("ignoring %s=%s, using the system trust store: %s", src, path, cleanText(err)))
+		}
+		return httpx.NewClient("", timeout)
+	}
+	return hc, err
+}

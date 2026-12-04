@@ -1,0 +1,488 @@
+// Package config loads hookbell's single global TOML configuration.
+//
+// Precedence is environment variables > config file > built-in defaults.
+// The file never holds secrets.
+//
+// Environment overrides (all optional):
+//
+//	HOOKBELL_CONFIG                 path of the config file (not a setting)
+//	HOOKBELL_CONTENT_LEVEL          minimal | summary | full
+//	HOOKBELL_LOG_FILE               log file path
+//	HOOKBELL_HTTP_TIMEOUT           duration, e.g. 3s
+//	HOOKBELL_CA_BUNDLE              path of a PEM file of extra root CAs
+//	HOOKBELL_MIN_TASK_DURATION      duration
+//	HOOKBELL_DEDUPE_WINDOW          duration
+//	HOOKBELL_RATE_LIMIT             N/duration, e.g. 10/5m
+//	HOOKBELL_ONLY_WHEN_AWAY         true/false
+//	HOOKBELL_AWAY_IDLE_THRESHOLD    duration
+//	HOOKBELL_EVENTS_<KIND>          true/false; KIND is PERMISSION, QUESTION,
+//	                                PLAN, IDLE or FINISHED
+//	HOOKBELL_SLACK_ENABLED          true/false
+//	HOOKBELL_SLACK_MODE             bot | webhook
+//	HOOKBELL_SLACK_CHANNEL          channel or DM ID
+//	HOOKBELL_SLACK_CONTENT_LEVEL    per-channel level override
+//	HOOKBELL_TELEGRAM_ENABLED       true/false
+//	HOOKBELL_TELEGRAM_CHAT_ID       chat ID
+//	HOOKBELL_TELEGRAM_CONTENT_LEVEL per-channel level override
+package config
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/robbydf/claude-hookbell/internal/fsutil"
+)
+
+// Duration is a time.Duration that (un)marshals as a string such as "30s".
+type Duration time.Duration
+
+// D returns the value as a time.Duration.
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// MarshalText implements encoding.TextMarshaler.
+func (d Duration) MarshalText() ([]byte, error) { return []byte(time.Duration(d).String()), nil }
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (d *Duration) UnmarshalText(b []byte) error {
+	v, err := time.ParseDuration(strings.TrimSpace(string(b)))
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// RateLimit allows at most Count alerts per Window. Written as "N/duration".
+type RateLimit struct {
+	Count  int
+	Window time.Duration
+}
+
+// String returns the "N/duration" form.
+func (r RateLimit) String() string { return fmt.Sprintf("%d/%s", r.Count, r.Window) }
+
+// MarshalText implements encoding.TextMarshaler.
+func (r RateLimit) MarshalText() ([]byte, error) { return []byte(r.String()), nil }
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (r *RateLimit) UnmarshalText(b []byte) error {
+	n, w, ok := strings.Cut(strings.TrimSpace(string(b)), "/")
+	if !ok {
+		return fmt.Errorf("rate_limit %q: want N/duration, e.g. 10/5m", b)
+	}
+	count, err := strconv.Atoi(strings.TrimSpace(n))
+	if err != nil || count < 0 {
+		return fmt.Errorf("rate_limit %q: bad count", b)
+	}
+	win, err := time.ParseDuration(strings.TrimSpace(w))
+	if err != nil || win <= 0 {
+		return fmt.Errorf("rate_limit %q: bad window", b)
+	}
+	r.Count, r.Window = count, win
+	return nil
+}
+
+// Config is the full configuration.
+type Config struct {
+	General  General  `toml:"general"`
+	Events   Events   `toml:"events"`
+	Noise    Noise    `toml:"noise"`
+	Channels Channels `toml:"channels"`
+}
+
+// General holds global settings.
+type General struct {
+	ContentLevel string   `toml:"content_level"` // minimal | summary | full
+	LogFile      string   `toml:"log_file"`      // "" = default location
+	HTTPTimeout  Duration `toml:"http_timeout"`
+	CABundle     string   `toml:"ca_bundle"` // PEM file of extra root CAs; "" = none
+}
+
+// Events enables or disables each alert kind.
+type Events struct {
+	Permission bool `toml:"permission"`
+	Question   bool `toml:"question"`
+	Plan       bool `toml:"plan"`
+	Idle       bool `toml:"idle"`
+	Finished   bool `toml:"finished"`
+}
+
+// Enabled reports whether the alert kind (e.g. "permission") is enabled.
+// Unknown kinds are reported as disabled.
+func (e Events) Enabled(kind string) bool {
+	switch kind {
+	case "permission":
+		return e.Permission
+	case "question":
+		return e.Question
+	case "plan":
+		return e.Plan
+	case "idle":
+		return e.Idle
+	case "finished":
+		return e.Finished
+	}
+	return false
+}
+
+// Noise holds the noise-control settings.
+type Noise struct {
+	MinTaskDuration   Duration  `toml:"min_task_duration"`
+	DedupeWindow      Duration  `toml:"dedupe_window"`
+	RateLimit         RateLimit `toml:"rate_limit"`
+	OnlyWhenAway      bool      `toml:"only_when_away"`
+	AwayIdleThreshold Duration  `toml:"away_idle_threshold"`
+}
+
+// Channels groups per-channel settings.
+type Channels struct {
+	Slack    Slack    `toml:"slack"`
+	Telegram Telegram `toml:"telegram"`
+}
+
+// Slack settings. The token or webhook URL live in the secret store.
+type Slack struct {
+	Enabled      bool   `toml:"enabled"`
+	Mode         string `toml:"mode"`    // bot | webhook
+	Channel      string `toml:"channel"` // bot mode: DM or channel ID
+	ContentLevel string `toml:"content_level"`
+}
+
+// ChatID is a Telegram chat id. It is written as a TOML string or integer
+// (group ids are negative integers such as -1001234567890).
+type ChatID string
+
+// UnmarshalTOML implements toml.Unmarshaler.
+func (c *ChatID) UnmarshalTOML(v any) error {
+	switch x := v.(type) {
+	case string:
+		*c = ChatID(strings.TrimSpace(x))
+	case int64:
+		*c = ChatID(strconv.FormatInt(x, 10))
+	default:
+		return fmt.Errorf("chat_id must be a string or integer, got %T", v)
+	}
+	return nil
+}
+
+// Telegram settings. The bot token lives in the secret store.
+type Telegram struct {
+	Enabled      bool   `toml:"enabled"`
+	ChatID       ChatID `toml:"chat_id"`
+	ContentLevel string `toml:"content_level"`
+}
+
+// Defaults returns the built-in configuration.
+func Defaults() Config {
+	return Config{
+		General: General{ContentLevel: "summary", HTTPTimeout: Duration(3 * time.Second)},
+		Events:  Events{Permission: true, Question: true, Plan: true, Idle: true, Finished: true},
+		Noise: Noise{
+			MinTaskDuration:   Duration(30 * time.Second),
+			DedupeWindow:      Duration(60 * time.Second),
+			RateLimit:         RateLimit{Count: 10, Window: 5 * time.Minute},
+			OnlyWhenAway:      true,
+			AwayIdleThreshold: Duration(2 * time.Minute),
+		},
+		Channels: Channels{
+			Slack: Slack{Mode: "bot"},
+		},
+	}
+}
+
+// Path returns the config file location: $HOOKBELL_CONFIG, else
+// os.UserConfigDir()/hookbell/config.toml.
+func Path() string {
+	if p := os.Getenv("HOOKBELL_CONFIG"); p != "" {
+		return fsutil.ExpandCwd(p)
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		dir = "."
+	}
+	return filepath.Join(dir, "hookbell", "config.toml")
+}
+
+// Load reads Path() and applies the process environment. A missing file
+// yields the defaults.
+func Load() (Config, error) { return LoadFrom(Path(), os.Getenv) }
+
+// LoadFrom is Load with an explicit path and environment lookup.
+func LoadFrom(path string, env func(string) string) (Config, error) {
+	cfg, _, err := loadFrom(path, env, false)
+	return cfg, err
+}
+
+// LoadFileOnly decodes just the config file at path onto the defaults: no
+// environment overlay, no path resolution, no validation. Values are exactly
+// as written, so a read-modify-write (init) never persists environment-sourced
+// settings or rewrites the user's paths. A missing or unreadable file yields
+// the defaults.
+func LoadFileOnly(path string) Config {
+	cfg := Defaults()
+	if _, err := toml.DecodeFile(path, &cfg); err != nil {
+		return Defaults()
+	}
+	return cfg
+}
+
+// LoadLenient is Load for the hook path: an invalid content level (general
+// or per-channel) is replaced by "minimal", the safest level for privacy, and
+// reported in warnings instead of failing the load, so alerts are not dropped.
+func LoadLenient() (cfg Config, warnings []string, err error) {
+	return loadFrom(Path(), os.Getenv, true)
+}
+
+func loadFrom(path string, env func(string) string, lenient bool) (Config, []string, error) {
+	var warnings []string
+	cfg := Defaults()
+	if _, err := toml.DecodeFile(path, &cfg); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Defaults(), nil, fmt.Errorf("config %s: %w%s", path, err, escapeHint(err))
+	}
+	pw, err := resolveFilePaths(&cfg, path, lenient)
+	if err != nil {
+		return Defaults(), nil, err
+	}
+	warnings = append(warnings, pw...)
+	if err := applyEnv(&cfg, env); err != nil {
+		return Defaults(), nil, err
+	}
+	cfg.normalize()
+	if lenient {
+		fix := func(what string, lvl *string, allowEmpty bool) {
+			if (allowEmpty && *lvl == "") || validLevels[*lvl] {
+				return
+			}
+			warnings = append(warnings, fmt.Sprintf("%s %q: want minimal, summary or full; using minimal", what, *lvl))
+			*lvl = "minimal"
+		}
+		fix("general.content_level", &cfg.General.ContentLevel, false)
+		fix("channels.slack.content_level", &cfg.Channels.Slack.ContentLevel, true)
+		fix("channels.telegram.content_level", &cfg.Channels.Telegram.ContentLevel, true)
+	}
+	skipCA := false
+	if lenient {
+		// A bad log_file only costs the custom location; a bad ca_bundle stays
+		// fatal for delivery (an explicit bundle must not be ignored), but the
+		// load itself succeeds so the clear error is raised and logged there.
+		if hasControl(cfg.General.LogFile) {
+			warnings = append(warnings, fmt.Sprintf("general.log_file %q contains control characters; using the default log location. %s", cfg.General.LogFile, winPathHint))
+			cfg.General.LogFile = ""
+		}
+		skipCA = true
+	}
+	if err := cfg.validate(skipCA); err != nil {
+		return Defaults(), nil, err
+	}
+	return cfg, warnings, nil
+}
+
+// resolveFilePaths makes the relative general.log_file and general.ca_bundle
+// read from the config file relative to the config file's directory (and
+// expands a leading ~), so every process (the hook parent, the detached
+// child, doctor) sees the same file whatever its working directory.
+// Environment-sourced values are applied afterwards and keep their
+// process-cwd semantics.
+//
+// In lenient mode a log_file that cannot be resolved only costs the custom
+// location (warning, default log), and an unresolvable ca_bundle is kept
+// verbatim so the explicit-bundle error is raised and logged at delivery.
+func resolveFilePaths(c *Config, cfgPath string, lenient bool) (warnings []string, err error) {
+	dir, derr := filepath.Abs(filepath.Dir(cfgPath))
+	if derr != nil {
+		return nil, nil
+	}
+	for _, f := range []struct {
+		name string
+		p    *string
+	}{{"general.log_file", &c.General.LogFile}, {"general.ca_bundle", &c.General.CABundle}} {
+		v, rerr := fsutil.ExpandPath(*f.p, dir)
+		if rerr != nil {
+			if !lenient {
+				return nil, fmt.Errorf("%s %q: %w", f.name, *f.p, rerr)
+			}
+			if f.p == &c.General.LogFile {
+				warnings = append(warnings, fmt.Sprintf("%s %q: %v; using the default log location", f.name, *f.p, rerr))
+				*f.p = ""
+			}
+			continue
+		}
+		*f.p = v
+	}
+	return warnings, nil
+}
+
+const winPathHint = `On Windows, write paths in single quotes, e.g. ca_bundle = 'C:\certs\ca.pem'.`
+
+// escapeHint explains the usual cause of a TOML escape error: a Windows path
+// in a double-quoted string.
+func escapeHint(err error) string {
+	m := strings.ToLower(err.Error())
+	if strings.Contains(m, "escape") || strings.Contains(m, "hexadecimal") {
+		return " (" + strings.ToLower(winPathHint[:1]) + winPathHint[1:len(winPathHint)-1] + ")"
+	}
+	return ""
+}
+
+func hasControl(s string) bool {
+	return strings.ContainsFunc(s, unicode.IsControl)
+}
+
+// normalize lower-cases and trims the enumerated string settings so that
+// "Full" or " summary " are accepted.
+func (c *Config) normalize() {
+	c.General.ContentLevel = normEnum(c.General.ContentLevel)
+	c.Channels.Slack.ContentLevel = normEnum(c.Channels.Slack.ContentLevel)
+	c.Channels.Telegram.ContentLevel = normEnum(c.Channels.Telegram.ContentLevel)
+	c.Channels.Slack.Mode = normEnum(c.Channels.Slack.Mode)
+}
+
+func normEnum(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+// Write stores cfg at path as TOML (mode 0600), creating parent directories.
+func Write(path string, cfg Config) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	if err := toml.NewEncoder(tmp).Encode(cfg); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
+		return err
+	}
+	return fsutil.Rename(tmp.Name(), path)
+}
+
+var validLevels = map[string]bool{"minimal": true, "summary": true, "full": true}
+
+// Validate checks enumerated values and ranges. general.ca_bundle is accepted
+// as is: whether the file exists and parses is reported by doctor.
+func (c Config) Validate() error { return c.validate(false) }
+
+func (c Config) validate(skipCA bool) error {
+	c.normalize()
+	if hasControl(c.General.LogFile) {
+		return fmt.Errorf("general.log_file %q contains control characters. %s", c.General.LogFile, winPathHint)
+	}
+	if !skipCA && hasControl(c.General.CABundle) {
+		return fmt.Errorf("general.ca_bundle %q contains control characters. %s", c.General.CABundle, winPathHint)
+	}
+	if !validLevels[c.General.ContentLevel] {
+		return fmt.Errorf("general.content_level %q: want minimal, summary or full", c.General.ContentLevel)
+	}
+	for name, lvl := range map[string]string{"slack": c.Channels.Slack.ContentLevel, "telegram": c.Channels.Telegram.ContentLevel} {
+		if lvl != "" && !validLevels[lvl] {
+			return fmt.Errorf("channels.%s.content_level %q: want minimal, summary or full", name, lvl)
+		}
+	}
+	if m := c.Channels.Slack.Mode; m != "bot" && m != "webhook" {
+		return fmt.Errorf("channels.slack.mode %q: want bot or webhook", m)
+	}
+	if c.General.HTTPTimeout <= 0 {
+		return errors.New("general.http_timeout must be positive")
+	}
+	if c.Noise.MinTaskDuration < 0 || c.Noise.DedupeWindow < 0 || c.Noise.AwayIdleThreshold < 0 {
+		return errors.New("noise durations must not be negative")
+	}
+	if c.Noise.RateLimit.Count < 0 || c.Noise.RateLimit.Window <= 0 {
+		return errors.New("noise.rate_limit must be N/duration with a positive window")
+	}
+	return nil
+}
+
+// LevelFor returns the content level for a channel ("slack", "telegram"):
+// the per-channel override if set, else the general level.
+func (c Config) LevelFor(channelName string) string {
+	var override string
+	switch channelName {
+	case "slack":
+		override = c.Channels.Slack.ContentLevel
+	case "telegram":
+		override = c.Channels.Telegram.ContentLevel
+	}
+	if override = normEnum(override); override != "" {
+		return override
+	}
+	return normEnum(c.General.ContentLevel)
+}
+
+func applyEnv(c *Config, env func(string) string) error {
+	var errs []error
+	str := func(name string, dst *string) {
+		if v := env(name); v != "" {
+			*dst = v
+		}
+	}
+	boolean := func(name string, dst *bool) {
+		if v := env(name); v != "" {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: %q is not a boolean", name, v))
+				return
+			}
+			*dst = b
+		}
+	}
+	dur := func(name string, dst *Duration) {
+		if v := env(name); v != "" {
+			if err := dst.UnmarshalText([]byte(v)); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			}
+		}
+	}
+
+	str("HOOKBELL_CONTENT_LEVEL", &c.General.ContentLevel)
+	if v := env("HOOKBELL_LOG_FILE"); v != "" {
+		c.General.LogFile = fsutil.ExpandCwd(v)
+	}
+	dur("HOOKBELL_HTTP_TIMEOUT", &c.General.HTTPTimeout)
+	if v := env("HOOKBELL_CA_BUNDLE"); v != "" {
+		c.General.CABundle = fsutil.ExpandCwd(v)
+	}
+
+	dur("HOOKBELL_MIN_TASK_DURATION", &c.Noise.MinTaskDuration)
+	dur("HOOKBELL_DEDUPE_WINDOW", &c.Noise.DedupeWindow)
+	dur("HOOKBELL_AWAY_IDLE_THRESHOLD", &c.Noise.AwayIdleThreshold)
+	boolean("HOOKBELL_ONLY_WHEN_AWAY", &c.Noise.OnlyWhenAway)
+	if v := env("HOOKBELL_RATE_LIMIT"); v != "" {
+		if err := c.Noise.RateLimit.UnmarshalText([]byte(v)); err != nil {
+			errs = append(errs, fmt.Errorf("HOOKBELL_RATE_LIMIT: %w", err))
+		}
+	}
+
+	boolean("HOOKBELL_EVENTS_PERMISSION", &c.Events.Permission)
+	boolean("HOOKBELL_EVENTS_QUESTION", &c.Events.Question)
+	boolean("HOOKBELL_EVENTS_PLAN", &c.Events.Plan)
+	boolean("HOOKBELL_EVENTS_IDLE", &c.Events.Idle)
+	boolean("HOOKBELL_EVENTS_FINISHED", &c.Events.Finished)
+
+	boolean("HOOKBELL_SLACK_ENABLED", &c.Channels.Slack.Enabled)
+	str("HOOKBELL_SLACK_MODE", &c.Channels.Slack.Mode)
+	str("HOOKBELL_SLACK_CHANNEL", &c.Channels.Slack.Channel)
+	str("HOOKBELL_SLACK_CONTENT_LEVEL", &c.Channels.Slack.ContentLevel)
+	boolean("HOOKBELL_TELEGRAM_ENABLED", &c.Channels.Telegram.Enabled)
+	if v := env("HOOKBELL_TELEGRAM_CHAT_ID"); v != "" {
+		c.Channels.Telegram.ChatID = ChatID(strings.TrimSpace(v))
+	}
+	str("HOOKBELL_TELEGRAM_CONTENT_LEVEL", &c.Channels.Telegram.ContentLevel)
+
+	return errors.Join(errs...)
+}

@@ -1,0 +1,6 @@
+/dist/
+/hookbell
+/hookbell.exe
+*.test
+*.out
+coverage.*

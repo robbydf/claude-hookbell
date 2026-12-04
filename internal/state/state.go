@@ -1,0 +1,196 @@
+// Package state is a small file-locked JSON store shared by concurrent hook
+// processes: turn start times, session titles, dedupe and rate-limit records,
+// and sent-message references (for future two-way replies).
+package state
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/gofrs/flock"
+
+	"github.com/robbydf/claude-hookbell/internal/fsutil"
+)
+
+// MaxAge is how long entries are kept before Prune removes them.
+const MaxAge = 24 * time.Hour
+
+// maxMessages is how many MessageRecords Prune keeps.
+const maxMessages = 200
+
+// SessionTitle is a cached custom session title.
+type SessionTitle struct {
+	Title string    `json:"title"`
+	Seen  time.Time `json:"seen"`
+}
+
+// MessageRecord maps a delivered message back to its session.
+type MessageRecord struct {
+	SessionID string    `json:"session_id"`
+	Kind      string    `json:"kind"`
+	Channel   string    `json:"channel"`
+	ChatID    string    `json:"chat_id"`
+	MessageID string    `json:"message_id"`
+	Time      time.Time `json:"time"`
+}
+
+// State is the persisted document.
+type State struct {
+	TurnStarts    map[string]time.Time    `json:"turn_starts"`
+	SessionTitles map[string]SessionTitle `json:"session_titles"`
+	Dedupe        map[string]time.Time    `json:"dedupe"`
+	Sends         []time.Time             `json:"sends"`
+	Messages      []MessageRecord         `json:"messages"`
+}
+
+func (s *State) init() {
+	if s.TurnStarts == nil {
+		s.TurnStarts = map[string]time.Time{}
+	}
+	if s.SessionTitles == nil {
+		s.SessionTitles = map[string]SessionTitle{}
+	}
+	if s.Dedupe == nil {
+		s.Dedupe = map[string]time.Time{}
+	}
+}
+
+// Prune drops entries older than maxAge (use MaxAge for the default) and
+// keeps only the most recent 200 messages.
+func (s *State) Prune(now time.Time, maxAge time.Duration) {
+	s.init()
+	cutoff := now.Add(-maxAge)
+	for k, t := range s.TurnStarts {
+		if t.Before(cutoff) {
+			delete(s.TurnStarts, k)
+		}
+	}
+	for k, v := range s.SessionTitles {
+		if v.Seen.Before(cutoff) {
+			delete(s.SessionTitles, k)
+		}
+	}
+	for k, t := range s.Dedupe {
+		if t.Before(cutoff) {
+			delete(s.Dedupe, k)
+		}
+	}
+	s.Sends = filterTimes(s.Sends, cutoff)
+	var msgs []MessageRecord
+	for _, m := range s.Messages {
+		if !m.Time.Before(cutoff) {
+			msgs = append(msgs, m)
+		}
+	}
+	if len(msgs) > maxMessages {
+		msgs = msgs[len(msgs)-maxMessages:]
+	}
+	s.Messages = msgs
+}
+
+func filterTimes(ts []time.Time, cutoff time.Time) []time.Time {
+	var out []time.Time
+	for _, t := range ts {
+		if !t.Before(cutoff) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// Store is a file-backed State guarded by a lock file.
+type Store struct {
+	dir string
+}
+
+// Dir returns the default state directory: $HOOKBELL_STATE_DIR, else
+// os.UserCacheDir()/hookbell/state.
+func Dir() string {
+	if d := os.Getenv("HOOKBELL_STATE_DIR"); d != "" {
+		return fsutil.ExpandCwd(d)
+	}
+	base, err := os.UserCacheDir()
+	if err != nil {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "hookbell", "state")
+}
+
+// Open returns a Store rooted at dir (use Dir() for the default). The
+// directory is created lazily.
+func Open(dir string) *Store { return &Store{dir: dir} }
+
+// OpenDefault is Open(Dir()).
+func OpenDefault() *Store { return Open(Dir()) }
+
+func (s *Store) file() string { return filepath.Join(s.dir, "state.json") }
+
+// Update locks the store, loads the state, calls fn, and (if fn returns nil)
+// prunes and atomically writes it back. A corrupt file is treated as empty.
+func (s *Store) Update(fn func(*State) error) error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	lock := flock.New(filepath.Join(s.dir, "state.lock"))
+	if err := lock.Lock(); err != nil {
+		return err
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	st := s.load()
+	if err := fn(&st); err != nil {
+		return err
+	}
+	st.Prune(time.Now(), MaxAge)
+	return s.save(st)
+}
+
+// Read returns a snapshot of the state without modifying it.
+func (s *Store) Read() (State, error) {
+	if _, err := os.Stat(s.dir); errors.Is(err, fs.ErrNotExist) {
+		var st State
+		st.init()
+		return st, nil
+	}
+	lock := flock.New(filepath.Join(s.dir, "state.lock"))
+	if err := lock.RLock(); err != nil {
+		return State{}, err
+	}
+	defer func() { _ = lock.Unlock() }()
+	return s.load(), nil
+}
+
+func (s *Store) load() State {
+	var st State
+	if data, err := os.ReadFile(s.file()); err == nil {
+		if json.Unmarshal(data, &st) != nil {
+			st = State{} // corrupt: start fresh
+		}
+	}
+	st.init()
+	return st
+}
+
+func (s *Store) save(st State) error {
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(s.dir, "state-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }() // no-op after a successful rename
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return fsutil.Rename(tmp.Name(), s.file())
+}

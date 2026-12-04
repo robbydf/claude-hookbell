@@ -1,0 +1,1 @@
+{"session_id":"sess-1","cwd":"/home/u/proj","hook_event_name":"PreToolUse","tool_name":"ExitPlanMode","tool_use_id":"toolu_2","tool_input":{"plan":"1. Do A\n2. Do B","planFilePath":"/home/u/.claude/plans/p.md"}}

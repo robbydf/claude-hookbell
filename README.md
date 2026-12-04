@@ -1,2 +1,294 @@
-# claude-hookbell
-Send to notification to Slack or Telegram when Claude needs you
+# hookbell
+
+Phone alerts for [Claude Code](https://code.claude.com) via Slack and/or Telegram.
+
+hookbell is a small, static Go binary that plugs into Claude Code's hooks and pushes a short message to your phone when Claude needs a permission decision, asks a question, presents a plan, sits idle, or finishes a turn. It is meant for setups where Claude Code remote control and mobile access are unavailable, for example if your organisation disables them. Alerts are one-way in v1. Hooks run asynchronously, never block or deny anything, and always exit 0, so hookbell cannot slow down or break a session.
+
+Example alert (Slack or Telegram):
+
+```
+🔐 Permission
+Project: claude-hookbell
+Branch: main
+Session: refactor-config
+Claude needs your permission to use Bash
+```
+
+Every alert kind has a fixed prefix so you can scan a lock screen:
+
+| Prefix | Kind | Meaning |
+|---|---|---|
+| 🔐 Permission | `permission` | Claude needs approval for a tool |
+| ❓ Question | `question` | Claude asks you a question (`AskUserQuestion` or an MCP elicitation) |
+| 📋 Plan | `plan` | A plan is waiting for approval (`ExitPlanMode`) |
+| 💤 Waiting | `idle` | Claude is waiting for your next prompt |
+| ✅ Done | `finished` | The turn completed |
+
+## Install the binary
+
+Pick one:
+
+- Download the archive for your platform from [GitHub Releases](https://github.com/robbydf/claude-hookbell/releases) (darwin, windows, linux; amd64 and arm64; `.tar.gz`, `.zip` on Windows), verify it against `checksums.txt`, and extract `hookbell`.
+- With Go 1.24 or newer:
+  ```sh
+  go install github.com/robbydf/claude-hookbell/cmd/hookbell@latest
+  ```
+  The binary is named `hookbell` and lands in `$(go env GOPATH)/bin` (or `GOBIN`).
+
+`hookbell` must be on your `PATH`, because the default hooks call it by name (check with `hookbell version`), or pass `--binary` to `hookbell install`. On Windows see [Windows](#windows).
+
+### Unsigned binaries
+
+Release binaries are not code-signed yet. Signing is deferred until a team rollout. Until then:
+
+- **macOS:** remove the quarantine flag: `xattr -d com.apple.quarantine /path/to/hookbell`
+- **Windows:** in the SmartScreen dialog choose "More info", then "Run anyway". Or right-click the file, Properties, tick "Unblock". Or in PowerShell: `Unblock-File .\hookbell.exe`
+- Building from source with `go install` avoids both.
+
+## Quick start
+
+```sh
+hookbell init      # wizard: channels, secrets, content level, noise defaults; writes config.toml
+hookbell test      # sends a test alert to each enabled channel
+# choose ONE Claude Code integration path (see below):
+hookbell install   #   (a) merge hooks into ~/.claude/settings.json
+#                  #   (b) or install the plugin from inside Claude Code
+hookbell doctor    # checks config, secrets, connectivity, idle detection and installed hooks
+```
+
+`hookbell test --channel slack|telegram` sends to one channel only. Test alerts bypass all filters.
+
+## Slack setup
+
+Bot mode (recommended; the only mode that can support replies later):
+
+1. Go to <https://api.slack.com/apps>, choose "Create New App", then "From an app manifest", pick your workspace and paste:
+
+   ```yaml
+   display_information:
+     name: hookbell
+   features:
+     bot_user:
+       display_name: hookbell
+       always_online: false
+   oauth_config:
+     scopes:
+       bot:
+         - chat:write
+         - im:write
+   settings:
+     org_deploy_enabled: false
+     socket_mode_enabled: false
+     token_rotation_enabled: false
+   ```
+
+   There are no event subscriptions.
+2. Install the app to your workspace and copy the Bot User OAuth Token (`xoxb-...`). Your workspace may require admin approval for the app.
+3. Run `hookbell init`, choose Slack, paste the token. Then choose where alerts go:
+   - **DM to yourself:** enter your Slack member ID (Profile, then "...", then "Copy member ID"). `init` opens the DM through `conversations.open`, which is why `im:write` is needed, and stores the resulting DM ID.
+   - **A channel:** enter the channel ID (`C...`) and invite the bot to that channel first (`/invite @hookbell`).
+
+Webhook mode (alternative): create an app with "Incoming Webhooks" enabled, add a webhook to a channel, and give `init` the URL. This is send-only and does not need a bot token or scopes. The `channel` setting is ignored.
+
+## Telegram setup
+
+1. In Telegram, message [@BotFather](https://t.me/BotFather), send `/newbot`, follow the prompts and copy the token.
+2. Run `hookbell init`, choose Telegram, paste the token.
+3. When asked, open your new bot in Telegram and send `/start`. `init` polls the Bot API, discovers your `chat_id`, and asks you to confirm it.
+
+Check that your organisation's policy allows Telegram on a work machine before using it.
+
+## Claude Code integration
+
+Use exactly one of the two paths.
+
+**Do not enable both. Every alert would be sent twice.** `hookbell doctor` detects this and warns.
+
+### (a) Plugin
+
+In Claude Code:
+
+```
+/plugin marketplace add robbydf/claude-plugins
+/plugin install hookbell@robbydf-plugins
+```
+
+The plugin only wires the hooks. The `hookbell` binary still has to be on `PATH` and configured (`hookbell init`).
+
+### (b) `hookbell install`
+
+```sh
+hookbell install [--dry-run] [--binary PATH] [--settings PATH]
+hookbell uninstall [--dry-run] [--settings PATH]
+```
+
+- Merges hook entries into `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`), preserving every other key and hook.
+- Writes a timestamped backup (`settings.json.hookbell-backup-<time>`) before changing anything.
+- Idempotent: running it again changes nothing.
+- `--dry-run` shows what would change. `--binary` sets the executable used in the hooks (default `hookbell`, which is looked up on `PATH`). The path is made absolute and must exist (on Windows `.exe` is added if you leave it off), and the hooks then use Claude Code's exec form (`"command": "<path>", "args": ["hook", "<kind>"]`), which involves no shell, so spaces, backslashes and UNC paths work in Git Bash, PowerShell and cmd. The binary must be named `hookbell` (or `hookbell.exe`), so rename it or copy it to a file with that name (a symlink works on Linux and macOS; on Windows creating one needs Developer Mode or admin rights). `--settings` targets another settings file. `--settings` and `--binary` accept `~` and relative paths on every shell.
+- `uninstall` removes only hookbell's own entries (either the exec form above or a command that is exactly `<path>/hookbell hook <kind>`; compound or hand-written commands are left untouched). Re-running `install` with or without `--binary` replaces the old form instead of adding to it.
+
+### Hooks wired
+
+All entries are `async: true` with `timeout: 10` (seconds). The hooks print nothing to stdout, never block or deny a tool, and always exit 0.
+
+| Event | Matcher | Command | Kind |
+|---|---|---|---|
+| `Notification` | `permission_prompt` | `hookbell hook permission` | 🔐 Permission |
+| `Notification` | `idle_prompt` | `hookbell hook idle` | 💤 Waiting |
+| `Notification` | `elicitation_dialog` | `hookbell hook question` | ❓ Question |
+| `PreToolUse` | `AskUserQuestion` | `hookbell hook question` | ❓ Question |
+| `PreToolUse` | `ExitPlanMode` | `hookbell hook plan` | 📋 Plan |
+| `Stop` | none | `hookbell hook finished` | ✅ Done |
+| `UserPromptSubmit` | none | `hookbell hook turn-start` | internal: records turn start and session name, no alert |
+| `SessionStart` | none | `hookbell hook session-start` | internal: caches session name, no alert |
+
+## Configuration
+
+One global TOML file; there are no per-project overrides.
+
+| OS | Default path |
+|---|---|
+| macOS | `~/Library/Application Support/hookbell/config.toml` |
+| Linux / WSL | `~/.config/hookbell/config.toml` |
+| Windows | `%AppData%\hookbell\config.toml` |
+
+Set `HOOKBELL_CONFIG` to use another path. Precedence: environment variables, then the file, then built-in defaults. A fully commented example is in [`config.example.toml`](config.example.toml). The file never holds secrets.
+
+| Key | Env var | Default | Meaning |
+|---|---|---|---|
+| `general.content_level` | `HOOKBELL_CONTENT_LEVEL` | `summary` | `minimal`, `summary` or `full` |
+| `general.log_file` | `HOOKBELL_LOG_FILE` | cache dir (see below) | Log file path |
+| `general.http_timeout` | `HOOKBELL_HTTP_TIMEOUT` | `3s` | Per-request timeout |
+| `events.permission` | `HOOKBELL_EVENTS_PERMISSION` | `true` | Enable the kind |
+| `events.question` | `HOOKBELL_EVENTS_QUESTION` | `true` | |
+| `events.plan` | `HOOKBELL_EVENTS_PLAN` | `true` | |
+| `events.idle` | `HOOKBELL_EVENTS_IDLE` | `true` | |
+| `events.finished` | `HOOKBELL_EVENTS_FINISHED` | `true` | |
+| `noise.min_task_duration` | `HOOKBELL_MIN_TASK_DURATION` | `30s` | Skip `finished` for shorter turns |
+| `noise.dedupe_window` | `HOOKBELL_DEDUPE_WINDOW` | `60s` | Collapse identical alerts (same session and kind) |
+| `noise.rate_limit` | `HOOKBELL_RATE_LIMIT` | `10/5m` | Max alerts per window, all channels |
+| `noise.only_when_away` | `HOOKBELL_ONLY_WHEN_AWAY` | `true` | Send only if you are idle |
+| `noise.away_idle_threshold` | `HOOKBELL_AWAY_IDLE_THRESHOLD` | `2m` | Idle time required |
+| `channels.slack.enabled` | `HOOKBELL_SLACK_ENABLED` | `false` | |
+| `channels.slack.mode` | `HOOKBELL_SLACK_MODE` | `bot` | `bot` or `webhook` |
+| `channels.slack.channel` | `HOOKBELL_SLACK_CHANNEL` | none | Bot mode: DM or channel ID |
+| `channels.slack.content_level` | `HOOKBELL_SLACK_CONTENT_LEVEL` | inherit | Per-channel override |
+| `channels.telegram.enabled` | `HOOKBELL_TELEGRAM_ENABLED` | `false` | |
+| `channels.telegram.chat_id` | `HOOKBELL_TELEGRAM_CHAT_ID` | none | Found by `init` |
+| `channels.telegram.content_level` | `HOOKBELL_TELEGRAM_CONTENT_LEVEL` | inherit | Per-channel override |
+
+Path environment variables (`HOOKBELL_CONFIG`, `HOOKBELL_STATE_DIR`, `HOOKBELL_LOG_FILE`) accept `~` and absolute paths. A relative value resolves against the directory Claude Code runs the hook in (the project), which would put state, spool and log files inside each repository, so use absolute paths. `HOOKBELL_STATE_DIR` sets where the dedupe and rate-limit state lives (default `os.UserCacheDir()/hookbell/state`). Relative paths inside `config.toml` resolve against the config file's folder.
+
+Every enabled channel receives every alert that passes the filters (event enabled, min duration, dedupe, rate limit, away check, in that order). Delivery to each channel is independent.
+
+### Content levels
+
+Every alert includes the kind, project name, git branch and session name (when known).
+
+| Level | Adds | Notes |
+|---|---|---|
+| `minimal` | nothing | No prompts, code, paths, commands or Claude's text |
+| `summary` (default) | Claude's notification message and the tool name | e.g. "Claude needs your permission to use Bash" |
+| `full` | a preview of the question, plan or tool input, truncated to 300 characters | Most useful, most revealing |
+
+Alerts travel through Slack's or Telegram's servers, which you may not control. If you work with sensitive code, use `minimal`, or set `minimal` per channel (for example on Telegram) and a richer level elsewhere.
+
+## Secrets
+
+Secrets are never written to `config.toml`. They are stored in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service) under these keys, and can be overridden by environment variables:
+
+| Keychain key | Env override |
+|---|---|
+| `slack-bot-token` | `HOOKBELL_SLACK_BOT_TOKEN` |
+| `slack-webhook-url` | `HOOKBELL_SLACK_WEBHOOK_URL` |
+| `telegram-bot-token` | `HOOKBELL_TELEGRAM_BOT_TOKEN` |
+
+WSL and headless Linux often have no Secret Service. There, `init` cannot save to the keychain; export the env vars in your shell profile instead (on Windows see [Windows](#windows)). hookbell never falls back to plaintext storage, and `doctor` tells you when the keychain is unavailable. Secrets are redacted in logs, errors and `doctor` output. Note that the env vars must be visible to the process Claude Code starts the hooks from.
+
+## Windows
+
+Windows is a first-class platform; everything below is PowerShell.
+
+- **Where to put it.** Copy `hookbell.exe` to `%LOCALAPPDATA%\Programs\hookbell` and unblock it:
+  ```powershell
+  $dir = "$env:LOCALAPPDATA\Programs\hookbell"
+  New-Item -ItemType Directory -Force $dir | Out-Null
+  Copy-Item .\hookbell.exe "$dir\hookbell.exe"
+  Unblock-File "$dir\hookbell.exe"
+  ```
+  **Option A — add the folder to your user `PATH`** (recommended; needed for the plugin route):
+  ```powershell
+  [Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + ";$dir", 'User')
+  ```
+  Avoid `setx PATH "%PATH%;..."`: it copies the machine PATH into your user PATH and truncates at 1024 characters. Open a new terminal afterwards. After that, `hookbell init`, `hookbell test`, `hookbell doctor` work by name.
+  **Option B — no `PATH`:** call it by full path everywhere (`install`, `init`, `test`, `doctor`):
+  ```powershell
+  $hb = "$env:LOCALAPPDATA\Programs\hookbell\hookbell.exe"
+  & $hb install --binary $hb
+  & $hb init; & $hb test; & $hb doctor
+  ```
+  If you accept `init`'s offer to install the hooks, it keeps the binary already used by your hooks; otherwise it uses the bare `hookbell` when it is on `PATH`, or the path of the running executable when it is not (the file must be named `hookbell.exe`). The plugin route needs `hookbell` on `PATH`; without `PATH` use `install --binary`.
+- **Environment variables** (needed only when the Credential Manager is unavailable, or for `HOOKBELL_CONFIG`, `HOOKBELL_DEBUG`). For the current session: `$env:HOOKBELL_TELEGRAM_BOT_TOKEN = '...'`. Persistent: `[Environment]::SetEnvironmentVariable('HOOKBELL_TELEGRAM_BOT_TOKEN', '...', 'User')`. After changing user environment variables, close and reopen your terminal (and fully quit and restart VS Code or your IDE if Claude Code runs inside it) so Claude Code inherits them; it passes its own environment to hooks, and a Git Bash profile export is not seen.
+- **Locations.** Config `%AppData%\hookbell\config.toml`, log `%LocalAppData%\hookbell\hookbell.log`. Secrets go to the Windows Credential Manager. Idle detection uses `GetLastInputInfo`.
+- **Paths in `config.toml`** use single quotes (`'C:\Users\you\hookbell.log'`) or forward slashes: in a double-quoted TOML string `\U` is an escape and the file fails to load.
+
+## Restricted environments
+
+- **Proxies:** `HTTPS_PROXY` and `NO_PROXY` are honoured.
+- **Managed settings can block hooks.** `allowManagedHooksOnly` in managed settings stops user hooks and non-force-enabled plugin hooks from running, and `disableAllHooks` disables hooks entirely. If alerts never arrive, run `hookbell doctor`: it reads user and managed settings and explains which of these applies.
+- Telegram may not be permitted by policy on work machines. Check first.
+
+## "Only when away"
+
+With `noise.only_when_away = true` (default), alerts are sent only when OS input idle time is at least `away_idle_threshold` (default 2m), so you are not pinged while at the keyboard. If idle time cannot be determined, hookbell **fails open** and sends the alert.
+
+| Platform | Method |
+|---|---|
+| macOS | `ioreg -c IOHIDSystem` (`HIDIdleTime`) |
+| Windows | `GetLastInputInfo` |
+| WSL | `powershell.exe` calling Windows `GetLastInputInfo` |
+| Linux, X11 | `xprintidle` (must be installed) |
+| Linux, Wayland or headless | unknown, so alerts are always sent |
+
+`hookbell doctor` shows the active method and the current idle time. Set `only_when_away = false` to always send.
+
+## How it works
+
+- `hookbell hook <kind>` reads the hook JSON from stdin, applies the filters, then re-executes itself as a detached child to deliver. The hook returns in milliseconds, and delivery survives Claude Code's teardown (including `claude -p`).
+- Per-request HTTP timeout is `http_timeout` (3s). There are no retries and no spool: if the network is down, the alert is lost and a line goes to the log.
+- The hook always exits 0 and prints nothing, so it cannot affect Claude Code.
+- Log file (JSON lines, rotated at 1 MiB): `os.UserCacheDir()/hookbell/hookbell.log`, i.e. `~/.cache/hookbell/` on Linux, `~/Library/Caches/hookbell/` on macOS, `%LocalAppData%\hookbell\` on Windows. Override with `general.log_file`. Set `HOOKBELL_DEBUG=1` for debug lines (for example the idle-detection fallback).
+- State (turn start times, dedupe and rate-limit records, session names, sent-message references) is a small locked JSON file in `os.UserCacheDir()/hookbell/state/`. `doctor` prints the exact paths.
+- The full session ID is used internally only and never appears in an alert.
+
+## Known limitations
+
+- **Session name.** It is shown only when you set one with `/rename` or `--name`; otherwise the field is omitted. The name comes from `session_title` in the `UserPromptSubmit` and `SessionStart` hook input (documented), with a fallback that reads the transcript's `custom-title` record. That record is undocumented and may change. Auto-generated titles are not exposed to hooks. The session ID is never shown as a substitute.
+- **Permission alerts are delayed.** They use the `Notification` event with `permission_prompt`, which Claude Code fires only after the prompt has waited about 6 seconds. `idle_prompt` fires about 60 seconds after Claude finishes.
+- **`claude -p` (non-interactive).** Hooks run, but Claude Code tears them down at exit. hookbell detaches its delivery to cope; very short runs may still be missed.
+- **No retries or spool.** A failed delivery is logged, not re-sent.
+- **One-way only.** You cannot respond from the phone yet.
+- Hook events and the notification message text are Claude Code's, and can change between versions.
+
+## Roadmap
+
+Two-way replies (approve, deny or answer from your phone) are not implemented. The design leaves room for them: a future `Responder` (Slack Socket Mode, Telegram long polling) plus the `PermissionRequest` hook, which fires instantly and can return a decision. Each delivered message's reference is already persisted together with its session ID so a reply can be mapped back to the waiting session. Slack webhook mode will stay send-only.
+
+Two-way is effectively remote control. If your organisation has disabled remote control, get IT/security approval before using it.
+
+## Development
+
+```sh
+go test -race ./...
+golangci-lint run
+goreleaser release --snapshot --clean   # local snapshot build
+```
+
+CI runs vet, tests with the race detector, lint and cross-compilation for all six targets. Idle detection and keychain access avoid cgo; releases are built with `CGO_ENABLED=0`. Homebrew and Scoop publishing are stubbed and disabled until binaries are signed.
+
+Troubleshooting: run `hookbell doctor` first. It checks the config, secrets, connectivity to each channel, idle detection, installed hooks (duplicates, `disableAllHooks`, managed settings), and prints the log and state locations. Then read the log, with `HOOKBELL_DEBUG=1` if needed.
+
+## License
+
+MIT. Copyright (c) Robenie Fernandez. See [LICENSE](LICENSE).

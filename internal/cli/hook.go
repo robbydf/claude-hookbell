@@ -1,0 +1,357 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/robbydf/claude-hookbell/internal/config"
+	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/filter"
+	"github.com/robbydf/claude-hookbell/internal/fsutil"
+	"github.com/robbydf/claude-hookbell/internal/logx"
+	"github.com/robbydf/claude-hookbell/internal/state"
+)
+
+const (
+	kindSessionStart = "session-start"
+	deliverDeadline  = 20 * time.Second
+	// gitTimeout bounds the project/branch lookup. It runs only in the
+	// detached child, so it can be generous (slow disks, WSL, AV scanners).
+	gitTimeout = 1500 * time.Millisecond
+)
+
+// spool is the on-disk hand-off from the hook parent to the detached child.
+type spool struct {
+	Alert          event.Alert `json:"alert"`
+	TranscriptPath string      `json:"transcript_path,omitempty"`
+}
+
+// runHook is the hot path. It never writes to stdout or stderr and always
+// returns 0: its stdout can be injected into Claude's context.
+func runHook(args []string, stdin io.Reader) int {
+	log := logger(fsutil.ExpandCwd(os.Getenv("HOOKBELL_LOG_FILE")))
+	defer func() {
+		if r := recover(); r != nil {
+			log.Error("panic in hook", "panic", fmt.Sprint(r))
+		}
+	}()
+
+	var kind, deliverFile string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--deliver" && i+1 < len(args):
+			deliverFile = args[i+1]
+			i++
+		case kind == "":
+			kind = args[i]
+		}
+	}
+
+	if deliverFile != "" && !inSpoolDir(deliverFile) {
+		log.Error("refusing spool file outside the spool directory")
+		return 0
+	}
+
+	cfg, warnings, err := config.LoadLenient()
+	if err != nil {
+		log.Error("load config", "err", err)
+		if deliverFile != "" {
+			_ = os.Remove(deliverFile)
+		}
+		return 0
+	}
+	log = logger(cfg.General.LogFile)
+	for _, w := range warnings {
+		log.Error("config warning", "detail", w)
+	}
+
+	if deliverFile != "" {
+		deliverFromFile(cfg, log, deliverFile)
+		return 0
+	}
+	hookParent(cfg, log, kind, stdin)
+	return 0
+}
+
+func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reader) {
+	switch kind {
+	case "permission", "idle", "question", "plan", "finished", "turn-start", kindSessionStart:
+	default:
+		log.Error("unknown hook kind", "kind", kind)
+		return
+	}
+	in, err := readInput(stdin)
+	if err != nil {
+		log.Error("parse hook input", "kind", kind, "err", err)
+		return
+	}
+	st := state.OpenDefault()
+	now := time.Now()
+
+	switch kind {
+	case "turn-start", kindSessionStart:
+		err := st.Update(func(s *state.State) error {
+			if kind == "turn-start" && in.SessionID != "" {
+				filter.RecordTurnStart(s, in.SessionID, now)
+			}
+			if in.SessionTitle != "" && in.SessionID != "" {
+				s.SessionTitles[in.SessionID] = state.SessionTitle{Title: in.SessionTitle, Seen: now}
+			}
+			return nil
+		})
+		if err != nil {
+			log.Error("update state", "kind", kind, "err", err)
+		}
+		return
+	}
+
+	if len(enabledChannels(cfg)) == 0 {
+		log.Debug("no channels enabled")
+		return
+	}
+	a := event.Build(event.Kind(kind), in, now)
+	snap, err := st.Read()
+	if err != nil {
+		log.Error("read state", "err", err)
+		return
+	}
+	if d := filter.Check(cfg, &snap, a, now); !d.Send {
+		log.Debug("suppressed", "kind", kind, "reason", d.Reason)
+		return
+	}
+	sp := spool{Alert: a, TranscriptPath: in.TranscriptPath}
+	if os.Getenv("HOOKBELL_NO_DETACH") == "1" {
+		deliver(cfg, log, sp)
+		return
+	}
+	if err := spawnDeliver(sp); err != nil {
+		log.Error("spawn delivery", "err", err)
+	}
+}
+
+// stdinTimeout bounds how long the hook waits for Claude Code's JSON; a stdin
+// that never closes (a manual run on a terminal) must not hang forever.
+const stdinTimeout = 5 * time.Second
+
+func readInput(r io.Reader) (event.HookInput, error) {
+	type res struct {
+		in  event.HookInput
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				ch <- res{err: fmt.Errorf("panic reading input: %v", p)}
+			}
+		}()
+		in, err := event.ParseInput(r)
+		ch <- res{in, err}
+	}()
+	select {
+	case v := <-ch:
+		return v.in, v.err
+	case <-time.After(stdinTimeout):
+		return event.HookInput{}, errors.New("timed out reading hook input")
+	}
+}
+
+// cleanSpool removes spool files a crashed child never consumed.
+func cleanSpool(dir string) {
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Hour {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func spoolDir() string { return filepath.Join(filepath.Dir(state.Dir()), "spool") }
+
+// absSpoolDir is spoolDir made absolute, so the path handed to the detached
+// child (which runs in another cwd) means the same thing there.
+func absSpoolDir() (string, error) { return filepath.Abs(spoolDir()) }
+
+// canonDir returns an absolute, cleaned, symlink-resolved form of p when
+// possible.
+func canonDir(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = r
+	}
+	return filepath.Clean(abs)
+}
+
+// inSpoolDir reports whether file lives directly in the spool directory.
+func inSpoolDir(file string) bool {
+	a, b := canonDir(filepath.Dir(file)), canonDir(spoolDir())
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
+// spawnDeliver writes sp to the spool and starts a detached child to deliver it.
+func spawnDeliver(sp spool) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	dir, err := absSpoolDir()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	cleanSpool(dir)
+	f, err := os.CreateTemp(dir, "alert-*.json")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	if err := json.NewEncoder(f).Encode(sp); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	cmd := deliverCmd(exe, name, dir)
+	detach(cmd)
+	if err := cmd.Start(); err != nil {
+		_ = os.Remove(name)
+		return err
+	}
+	return cmd.Process.Release()
+}
+
+// deliverCmd builds the detached child. Its working directory is the spool
+// directory, so it never pins the project directory (on Windows a process's
+// cwd cannot be deleted). Relative path env vars are made absolute first.
+func deliverCmd(exe, name, dir string) *exec.Cmd {
+	cmd := exec.Command(exe, "hook", "--deliver", name)
+	cmd.Dir = dir
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	env := os.Environ()
+	for _, k := range []string{"HOOKBELL_CONFIG", "HOOKBELL_STATE_DIR", "HOOKBELL_CA_BUNDLE", "HOOKBELL_LOG_FILE", "NODE_EXTRA_CA_CERTS"} {
+		// The child runs in another cwd: hand it the normalised value.
+		if v := os.Getenv(k); v != "" {
+			if abs := fsutil.ExpandCwd(v); abs != v {
+				env = append(env, k+"="+abs)
+			}
+		}
+	}
+	cmd.Env = env
+	return cmd
+}
+
+func deliverFromFile(cfg config.Config, log *logx.Logger, path string) {
+	data, err := os.ReadFile(path)
+	_ = os.Remove(path)
+	if err != nil {
+		log.Error("read spool file", "err", err)
+		return
+	}
+	var sp spool
+	if err := json.Unmarshal(data, &sp); err != nil {
+		log.Error("decode spool file", "err", err)
+		return
+	}
+	deliver(cfg, log, sp)
+}
+
+// deliver completes an alert: enrich, away check, record, send, persist refs.
+func deliver(cfg config.Config, log *logx.Logger, sp spool) {
+	ctx, cancel := context.WithTimeout(context.Background(), deliverDeadline)
+	defer cancel()
+	a := sp.Alert
+	now := time.Now()
+	st := state.OpenDefault()
+	names := enabledChannels(cfg)
+	if len(names) == 0 {
+		log.Debug("no channels enabled")
+		return
+	}
+
+	det := idleDetector()
+	d := filter.Away(ctx, cfg, det)
+	if !d.Send {
+		log.Debug("suppressed", "kind", string(a.Kind), "reason", d.Reason)
+		return
+	}
+	if strings.HasPrefix(d.Reason, filter.ReasonIdleUnknown) {
+		log.Debug("idle unknown, failing open", "method", det.Method(), "reason", d.Reason)
+	}
+
+	gctx, gcancel := context.WithTimeout(ctx, gitTimeout)
+	a.Project, a.Branch = event.ProjectAndBranch(gctx, a.Cwd)
+	gcancel()
+	if snap, err := st.Read(); err == nil {
+		a.SessionName = snap.SessionTitles[a.SessionID].Title
+	}
+	if a.SessionName == "" && sp.TranscriptPath != "" {
+		a.SessionName = event.TranscriptTitle(sp.TranscriptPath, a.SessionID)
+	}
+
+	// Build the HTTP client first: an alert that cannot be delivered because
+	// of client setup must not consume dedupe and rate-limit slots.
+	hc, err := newHTTPClient(cfg, func(m string) { log.Info("CA bundle", "warning", m) })
+	if err != nil {
+		log.Error("http client (check ca_bundle)", "err", err)
+		return
+	}
+
+	err = st.Update(func(s *state.State) error {
+		if d = filter.Check(cfg, s, a, now); d.Send {
+			filter.Record(s, a, now)
+		}
+		return nil
+	})
+	if err != nil {
+		log.Error("update state", "err", err)
+		return
+	}
+	if !d.Send {
+		log.Debug("suppressed on re-check", "kind", string(a.Kind), "reason", d.Reason)
+		return
+	}
+
+	results := sendAll(ctx, cfg, a, names, hc)
+	var recs []state.MessageRecord
+	for _, r := range results {
+		if r.Err != nil {
+			log.Error("send failed", "channel", r.Name, "kind", string(a.Kind), "err", r.Err)
+			continue
+		}
+		log.Debug("sent", "channel", r.Name, "kind", string(a.Kind))
+		if r.Ref.MessageID != "" {
+			recs = append(recs, state.MessageRecord{
+				SessionID: a.SessionID, Kind: string(a.Kind), Channel: r.Ref.Channel,
+				ChatID: r.Ref.ChatID, MessageID: r.Ref.MessageID, Time: time.Now(),
+			})
+		}
+	}
+	if len(recs) > 0 {
+		if err := st.Update(func(s *state.State) error {
+			s.Messages = append(s.Messages, recs...)
+			return nil
+		}); err != nil {
+			log.Error("persist message refs", "err", err)
+		}
+	}
+}
