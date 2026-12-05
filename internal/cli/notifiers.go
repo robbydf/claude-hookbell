@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/slack"
@@ -79,14 +80,31 @@ func buildTelegram(cfg config.Config, store *secrets.Store, hc *http.Client) (*t
 
 // sendResult is the outcome of sending to one channel.
 type sendResult struct {
-	Name string
-	Ref  channel.MessageRef
-	Err  error
+	Name     string
+	Ref      channel.MessageRef
+	Err      error
+	Attempts int // sends made, including retries
 }
 
 // sendAll sends a to every named channel concurrently, each bounded by the
-// configured HTTP timeout. Channels that cannot be built yield an error result.
+// configured HTTP timeout, with a single attempt (no retries). Channels that
+// cannot be built yield an error result. It serves `hookbell test` and the
+// respond hook, which must stay synchronous and latency-sensitive.
 func sendAll(ctx context.Context, cfg config.Config, a event.Alert, names []string, hc *http.Client) []sendResult {
+	return sendAllRetry(ctx, cfg, a, names, hc, channel.RetryPolicy{}, nil)
+}
+
+// sendAllRetry is sendAll with a retry policy. Each channel runs in its own
+// goroutine and retries (and sleeps) on its own, so one channel's backoff never
+// delays the other. pol.Attempt is set from the configured HTTP timeout when
+// zero; onRetry may be nil. Only the detached delivery passes a policy with Retries > 0.
+// retryLogger is told about each retry about to happen on a channel.
+type retryLogger func(channel string, attempt int, wait time.Duration, err error)
+
+func sendAllRetry(ctx context.Context, cfg config.Config, a event.Alert, names []string, hc *http.Client, pol channel.RetryPolicy, onRetry retryLogger) []sendResult {
+	if pol.Attempt == 0 {
+		pol.Attempt = cfg.General.HTTPTimeout.D()
+	}
 	store := secretStore()
 	results := make([]sendResult, len(names))
 	var wg sync.WaitGroup
@@ -109,18 +127,23 @@ func sendAll(ctx context.Context, cfg config.Config, a event.Alert, names []stri
 					results[i].Err = fmt.Errorf("panic sending to %s: %v", names[i], p)
 				}
 			}()
-			cctx, cancel := contextWithTimeout(ctx, cfg)
-			defer cancel()
-			ref, err := n.Send(cctx, a, lvl)
-			results[i].Ref, results[i].Err = ref, err
+			p := pol
+			if onRetry != nil {
+				p.OnRetry = func(attempt int, wait time.Duration, err error) { onRetry(names[i], attempt, wait, err) }
+			}
+			var ref channel.MessageRef
+			results[i].Attempts, results[i].Err = p.Do(ctx, func(actx context.Context) error {
+				var serr error
+				ref, serr = n.Send(actx, a, lvl)
+				return serr
+			})
+			if results[i].Err == nil {
+				results[i].Ref = ref
+			}
 		}()
 	}
 	wg.Wait()
 	return results
-}
-
-func contextWithTimeout(ctx context.Context, cfg config.Config) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(ctx, cfg.General.HTTPTimeout.D())
 }
 
 func cleanText(err error) string { return strings.TrimSpace(logx.Redact(err.Error())) }

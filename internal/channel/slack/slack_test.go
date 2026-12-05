@@ -226,3 +226,128 @@ func TestRenderBoundedWithHugeMessage(t *testing.T) {
 		}
 	}
 }
+
+// retryOnce runs send through a RetryPolicy with instant, recorded sleeps.
+func retryOnce(t *testing.T, retries int, send func() error) (attempts int, waits []time.Duration, err error) {
+	t.Helper()
+	p := channel.RetryPolicy{
+		Retries: retries,
+		Sleep:   func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil },
+		Jitter:  func() time.Duration { return 0 },
+	}
+	attempts, err = p.Do(context.Background(), func(context.Context) error { return send() })
+	return attempts, waits, err
+}
+
+func TestSlackRetryClassification(t *testing.T) {
+	cases := []struct {
+		name      string
+		handler   http.HandlerFunc // response while failing
+		failFor   int              // failing requests before a success (-1 = always)
+		webhook   bool
+		retries   int
+		wantCalls int
+		wantErr   bool
+		wantWaits []time.Duration
+	}{
+		{"500 then ok", status(500, ""), 1, false, 2, 2, false, []time.Duration{time.Second}},
+		{"503 then 502 then ok", status(503, ""), 2, false, 2, 3, false, []time.Duration{time.Second, 3 * time.Second}},
+		{"429 honours Retry-After", status(429, "4"), 1, false, 2, 2, false, []time.Duration{4 * time.Second}},
+		{"429 huge Retry-After is capped", status(429, "60"), 1, false, 2, 2, false, []time.Duration{channel.MaxWait}},
+		{"ratelimited API error retried", apiErr("ratelimited"), 1, false, 2, 2, false, []time.Duration{time.Second}},
+		{"gives up after max", status(500, ""), -1, false, 2, 3, true, []time.Duration{time.Second, 3 * time.Second}},
+		{"retries=0 disables", status(500, ""), -1, false, 0, 1, true, nil},
+		{"400 not retried", status(400, ""), -1, false, 2, 1, true, nil},
+		{"403 not retried", status(403, ""), -1, false, 2, 1, true, nil},
+		{"invalid_auth not retried", apiErr("invalid_auth"), -1, false, 2, 1, true, nil},
+		{"channel_not_found not retried", apiErr("channel_not_found"), -1, false, 2, 1, true, nil},
+		{"webhook 503 then ok", status(503, ""), 1, true, 2, 2, false, []time.Duration{time.Second}},
+		{"webhook 429 Retry-After", status(429, "2"), 1, true, 2, 2, false, []time.Duration{2 * time.Second}},
+		{"webhook 404 not retried", status(404, ""), -1, true, 2, 1, true, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if tc.failFor < 0 || calls <= tc.failFor {
+					tc.handler(w, r)
+					return
+				}
+				if tc.webhook {
+					_, _ = io.WriteString(w, "ok")
+					return
+				}
+				_, _ = io.WriteString(w, `{"ok":true,"channel":"C1","ts":"1.2"}`)
+			}))
+			defer srv.Close()
+			var n channel.Notifier = NewBot(tok, "C1", WithBaseURL(srv.URL))
+			if tc.webhook {
+				n = NewWebhook(srv.URL + "/services/T/B/X")
+			}
+			_, waits, err := retryOnce(t, tc.retries, func() error {
+				_, err := n.Send(context.Background(), alert(), channel.LevelFull)
+				return err
+			})
+			if calls != tc.wantCalls || (err != nil) != tc.wantErr {
+				t.Errorf("calls=%d err=%v", calls, err)
+			}
+			if len(waits) != len(tc.wantWaits) {
+				t.Fatalf("waits=%v want %v", waits, tc.wantWaits)
+			}
+			for i := range waits {
+				if waits[i] != tc.wantWaits[i] {
+					t.Errorf("wait %d = %s want %s", i, waits[i], tc.wantWaits[i])
+				}
+			}
+			if err != nil && strings.Contains(err.Error(), tok) {
+				t.Errorf("token leaked: %v", err)
+			}
+		})
+	}
+}
+
+func status(code int, retryAfter string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
+		}
+		w.WriteHeader(code)
+	}
+}
+
+func apiErr(code string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":false,"error":"`+code+`"}`)
+	}
+}
+
+func TestSlackConnectionRefusedIsTransient(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	base := srv.URL
+	srv.Close()
+	_, err := NewBot(tok, "C", WithBaseURL(base)).Send(context.Background(), alert(), channel.LevelFull)
+	if _, ok := channel.IsTransient(err); !ok {
+		t.Errorf("dial error should be transient: %v", err)
+	}
+	// A cancelled context is not.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = NewBot(tok, "C", WithBaseURL(base)).Send(ctx, alert(), channel.LevelFull)
+	if _, ok := channel.IsTransient(err); ok {
+		t.Errorf("cancel should not be transient: %v", err)
+	}
+}
+
+func TestSlackTimeoutIsTransient(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-release }))
+	defer srv.Close()
+	defer close(release)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_, err := NewBot(tok, "C", WithBaseURL(srv.URL)).Send(ctx, alert(), channel.LevelFull)
+	if _, ok := channel.IsTransient(err); !ok {
+		t.Errorf("timeout should be transient: %v", err)
+	}
+}

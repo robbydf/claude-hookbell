@@ -68,9 +68,12 @@ func (n *Notifier) BotID() string {
 func (n *Notifier) Name() string { return "telegram" }
 
 type apiResponse struct {
-	OK          bool            `json:"ok"`
-	Description string          `json:"description"`
-	Result      json.RawMessage `json:"result"`
+	OK          bool   `json:"ok"`
+	Description string `json:"description"`
+	Parameters  struct {
+		RetryAfter int `json:"retry_after"` // seconds, on 429
+	} `json:"parameters"`
+	Result json.RawMessage `json:"result"`
 }
 
 // APIError is an error response from the Bot API. Its text never contains the
@@ -105,7 +108,7 @@ func (n *Notifier) call(ctx context.Context, method string, payload any) (json.R
 		if errors.As(err, &ue) {
 			err = ue.Err
 		}
-		return nil, fmt.Errorf("telegram %s: request failed: %s", method, n.clean(err))
+		return nil, channel.TransientIfRequest(ctx, err, fmt.Errorf("telegram %s: request failed: %s", method, n.clean(err)))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
@@ -117,6 +120,15 @@ func (n *Notifier) call(ctx context.Context, method string, payload any) (json.R
 	e := &APIError{Method: method, Status: resp.StatusCode}
 	if jerr == nil && ar.Description != "" {
 		e.Description = n.clean(errors.New(ar.Description))
+	}
+	if channel.TransientStatus(resp.StatusCode) {
+		hint := time.Duration(0)
+		if jerr == nil && ar.Parameters.RetryAfter > 0 && ar.Parameters.RetryAfter <= 3600 {
+			hint = time.Duration(ar.Parameters.RetryAfter) * time.Second
+		} else {
+			hint = channel.ParseRetryAfter(resp.Header.Get("Retry-After"))
+		}
+		return nil, channel.Transient(e, hint)
 	}
 	return nil, e
 }

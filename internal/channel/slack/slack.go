@@ -113,12 +113,12 @@ func (a *API) call(ctx context.Context, method string, payload any) (map[string]
 	req.Header.Set("Authorization", "Bearer "+a.Token)
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("slack %s: request failed: %s", method, cleanErr(err, a.Token))
+		return nil, channel.TransientIfRequest(ctx, err, fmt.Errorf("slack %s: request failed: %s", method, cleanErr(err, a.Token)))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if resp.StatusCode/100 != 2 {
-		return nil, fmt.Errorf("slack %s: HTTP %d", method, resp.StatusCode)
+		return nil, httpStatusErr(resp, fmt.Errorf("slack %s: HTTP %d", method, resp.StatusCode))
 	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
@@ -126,9 +126,22 @@ func (a *API) call(ctx context.Context, method string, payload any) (map[string]
 	}
 	if ok, _ := out["ok"].(bool); !ok {
 		e, _ := out["error"].(string)
-		return nil, &APIError{Method: method, Code: logx.Redact(e, a.Token)}
+		ae := &APIError{Method: method, Code: logx.Redact(e, a.Token)}
+		if e == "ratelimited" || e == "rate_limited" {
+			return nil, channel.Transient(ae, 0)
+		}
+		return nil, ae
 	}
 	return out, nil
+}
+
+// httpStatusErr marks err transient for HTTP 5xx and 429 (with Slack's
+// Retry-After hint); other statuses are returned unchanged.
+func httpStatusErr(resp *http.Response, err error) error {
+	if !channel.TransientStatus(resp.StatusCode) {
+		return err
+	}
+	return channel.Transient(err, channel.ParseRetryAfter(resp.Header.Get("Retry-After")))
 }
 
 func str(m map[string]any, k string) string { s, _ := m[k].(string); return s }
@@ -257,13 +270,13 @@ func (w *Webhook) Send(ctx context.Context, a event.Alert, lvl channel.Level) (c
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	resp, err := w.client.Do(req)
 	if err != nil {
-		return channel.MessageRef{}, fmt.Errorf("slack webhook: request failed: %s", cleanErr(err, w.url))
+		return channel.MessageRef{}, channel.TransientIfRequest(ctx, err, fmt.Errorf("slack webhook: request failed: %s", cleanErr(err, w.url)))
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	got := strings.TrimSpace(string(data))
 	if resp.StatusCode/100 != 2 {
-		return channel.MessageRef{}, fmt.Errorf("slack webhook: HTTP %d: %s", resp.StatusCode, logx.Redact(got, w.url))
+		return channel.MessageRef{}, httpStatusErr(resp, fmt.Errorf("slack webhook: HTTP %d: %s", resp.StatusCode, logx.Redact(got, w.url)))
 	}
 	if got != "ok" {
 		return channel.MessageRef{}, fmt.Errorf("slack webhook: unexpected response: %s", logx.Redact(got, w.url))
