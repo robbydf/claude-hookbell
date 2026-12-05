@@ -2,7 +2,7 @@
 
 Phone alerts for [Claude Code](https://code.claude.com) via Slack and/or Telegram.
 
-hookbell is a small, static Go binary that plugs into Claude Code's hooks and pushes a short message to your phone when Claude needs a permission decision, asks a question, presents a plan, sits idle, or finishes a turn. It is meant for setups where Claude Code remote control and mobile access are unavailable, for example if your organisation disables them. Alerts are one-way by default: the alert hooks run asynchronously, never block or deny anything, and always exit 0, so hookbell cannot slow down or break a session. Optionally, [Replies (Telegram)](#replies-telegram) lets you answer permission prompts, questions and plans from your phone.
+hookbell is a small, static Go binary that plugs into Claude Code's hooks and pushes a short message to your phone when Claude needs a permission decision, asks a question, presents a plan, sits idle, or finishes a turn. It is meant for setups where Claude Code remote control and mobile access are unavailable, for example if your organisation disables them. Alerts are one-way by default: the alert hooks run asynchronously, never block or deny anything, and always exit 0, so hookbell cannot slow down or break a session. Optionally, [Replies](#replies) (Telegram, or Slack bot mode) lets you answer permission prompts, questions and plans from your phone.
 
 Example alert (Slack or Telegram):
 
@@ -60,7 +60,7 @@ hookbell doctor    # checks config, secrets, connectivity, idle detection and in
 
 ## Slack setup
 
-Bot mode (recommended; replies for Slack are not implemented yet, see [Replies](#replies-telegram)):
+Bot mode (recommended; the only Slack mode that supports [replies](#slack-replies)):
 
 1. Go to <https://api.slack.com/apps>, choose "Create New App", then "From an app manifest", pick your workspace and paste:
 
@@ -78,11 +78,11 @@ Bot mode (recommended; replies for Slack are not implemented yet, see [Replies](
          - im:write
    settings:
      org_deploy_enabled: false
-     socket_mode_enabled: false
+     socket_mode_enabled: false   # set true, and add interactivity, for replies (see Slack replies)
      token_rotation_enabled: false
    ```
 
-   There are no event subscriptions.
+   There are no event subscriptions. For phone replies use the manifest under [Slack replies](#slack-replies) instead.
 2. Install the app to your workspace and copy the Bot User OAuth Token (`xoxb-...`). Your workspace may require admin approval for the app.
 3. Run `hookbell init`, choose Slack, paste the token. Then choose where alerts go:
    - **DM to yourself:** enter your Slack member ID (Profile, then "...", then "Copy member ID"). `init` opens the DM through `conversations.open`, which is why `im:write` is needed, and stores the resulting DM ID.
@@ -146,7 +146,7 @@ All entries are `async: true` with `timeout: 10` (seconds), except `respond`. Th
 | `PostToolUse` | `*` | `hookbell hook tool-done` | internal: tells a waiting `respond` hook that you answered in the terminal |
 | `PostToolUseFailure` | `*` | `hookbell hook tool-done` | internal: the same, when the tool you approved then fails |
 
-When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (Slack gets the normal plain alert), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. They stay silent only while `respond` has actually run within the last 7 days (it records that in the state file whenever it runs with replies active, even if it then exits early); until then the one-way alerts keep working, so nothing is lost if the hook is not installed. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the new entries exist (the plugin needs version 0.2.0 or newer). For settings.json installs `hookbell doctor` checks the entries; for the plugin it only reports that the hooks are provided by the plugin, without inspecting them. Do not use both the plugin and `hookbell install` with replies on: two `respond` hooks would each post their own Telegram message, and dedupe does not apply to them. `doctor` flags this.
+When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (a channel that is not set up for replies gets the normal plain alert; Slack gets interactive messages in bot mode with Slack replies set up), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. They stay silent only while `respond` has actually run within the last 7 days (it records that in the state file whenever it runs with replies active, even if it then exits early); until then the one-way alerts keep working, so nothing is lost if the hook is not installed. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the new entries exist (the plugin needs version 0.2.0 or newer). For settings.json installs `hookbell doctor` checks the entries; for the plugin it only reports that the hooks are provided by the plugin, without inspecting them. Do not use both the plugin and `hookbell install` with replies on: two `respond` hooks would each post their own message, and dedupe does not apply to them. `doctor` flags this.
 
 ## Configuration
 
@@ -179,11 +179,12 @@ Set `HOOKBELL_CONFIG` to use another path. Precedence: environment variables, th
 | `channels.slack.mode` | `HOOKBELL_SLACK_MODE` | `bot` | `bot` or `webhook` |
 | `channels.slack.channel` | `HOOKBELL_SLACK_CHANNEL` | none | Bot mode: DM or channel ID |
 | `channels.slack.content_level` | `HOOKBELL_SLACK_CONTENT_LEVEL` | inherit | Per-channel override |
+| `channels.slack.allowed_user_ids` | `HOOKBELL_SLACK_ALLOWED_USER_IDS` | none | Slack member IDs (`U...`/`W...`, comma-separated in the env) allowed to answer; bot mode only. Required for a channel; `init` sets it for a DM |
 | `channels.telegram.enabled` | `HOOKBELL_TELEGRAM_ENABLED` | `false` | |
 | `channels.telegram.chat_id` | `HOOKBELL_TELEGRAM_CHAT_ID` | none | Found by `init` |
 | `channels.telegram.content_level` | `HOOKBELL_TELEGRAM_CONTENT_LEVEL` | inherit | Per-channel override |
 | `channels.telegram.allowed_user_ids` | `HOOKBELL_TELEGRAM_ALLOWED_USER_IDS` | chat ID for a private chat, none for a group | Telegram user IDs allowed to answer (list of integers; env: comma-separated) |
-| `replies.enabled` | `HOOKBELL_REPLIES_ENABLED` | `false` | Turn on phone replies (Telegram only) |
+| `replies.enabled` | `HOOKBELL_REPLIES_ENABLED` | `false` | Turn on phone replies (Telegram and/or Slack bot mode) |
 | `replies.timeout` | `HOOKBELL_REPLIES_TIMEOUT` | `30m` | How long a hook waits for a phone answer, `30s` to `55m` |
 
 Path environment variables (`HOOKBELL_CONFIG`, `HOOKBELL_STATE_DIR`, `HOOKBELL_LOG_FILE`) accept `~` and absolute paths. A relative value resolves against the directory Claude Code runs the hook in (the project), which would put state, spool and log files inside each repository, so use absolute paths. `HOOKBELL_STATE_DIR` sets where the dedupe and rate-limit state lives (default `os.UserCacheDir()/hookbell/state`). Relative paths inside `config.toml` resolve against the config file's folder.
@@ -200,13 +201,15 @@ Every alert includes the kind, project name, git branch and session name (when k
 | `summary` (default) | Claude's notification message and the tool name | e.g. "Claude needs your permission to use Bash" |
 | `full` | a preview of the question, plan or tool input, truncated to 300 characters | Most useful, most revealing |
 
-The `full` preview is a compact, 300-character cut and is for awareness only. Phone approvals under [Replies](#replies-telegram) use a separate, uncut view of the command or plan, and only at `full`. In every level, control characters and Unicode bidirectional controls are stripped from text that comes from Claude or your repository before it is shown.
+The `full` preview is a compact, 300-character cut and is for awareness only. Phone approvals under [Replies](#replies) use a separate, uncut view of the command or plan, and only at `full`. In every level, control characters and Unicode bidirectional controls are stripped from text that comes from Claude or your repository before it is shown.
 
 Alerts travel through Slack's or Telegram's servers, which you may not control. If you work with sensitive code, use `minimal`, or set `minimal` per channel (for example on Telegram) and a richer level elsewhere.
 
-## Replies (Telegram)
+## Replies
 
-With `replies.enabled = true`, Telegram alerts for permission prompts, questions and plans carry buttons, and a tap answers Claude Code directly. It uses Claude Code's `PermissionRequest` hook. Slack replies are not implemented yet; Slack keeps receiving plain one-way alerts.
+This section describes Telegram; Slack works the same way, see [Slack replies](#slack-replies) for what differs.
+
+With `replies.enabled = true`, Telegram alerts for permission prompts, questions and plans carry buttons, and a tap answers Claude Code directly. It uses Claude Code's `PermissionRequest` hook.
 
 ```toml
 [replies]
@@ -254,6 +257,45 @@ Security:
 - The bot token can read what the bot sends. Anyone who can message your bot cannot answer unless their user ID is allowed, but treat the Telegram account that owns the chat as having approval power over your sessions.
 - This is effectively remote control. If your organisation has disabled remote control, get IT/security approval before turning replies on.
 
+### Slack replies
+
+Slack replies work in bot mode through [Socket Mode](https://api.slack.com/apis/socket-mode): hookbell opens an outbound WebSocket to Slack, so no public URL is needed. Everything in [Replies](#replies) applies (buttons for permission, question and plan alerts; whichever of terminal and phone answers first wins; nothing is allowed on a timeout) except where noted here.
+
+1. Use this manifest (it adds interactivity and Socket Mode; no new bot scopes):
+
+   ```yaml
+   display_information:
+     name: hookbell
+   features:
+     bot_user:
+       display_name: hookbell
+       always_online: false
+   oauth_config:
+     scopes:
+       bot:
+         - chat:write
+         - im:write
+   settings:
+     interactivity:
+       is_enabled: true
+     org_deploy_enabled: false
+     socket_mode_enabled: true
+     token_rotation_enabled: false
+   ```
+
+   For an existing app, enable "Interactivity & Shortcuts" and "Socket Mode" in its settings and reinstall the app (your workspace admin may have to approve it again).
+2. Create an app-level token: "Basic Information", "App-Level Tokens", "Generate Token and Scopes", scope `connections:write`. Copy the `xapp-...` token.
+3. `hookbell init`, choose Slack bot mode and answer yes to "Enable phone replies via Slack?". It asks for the `xapp-` token, stores it in the keychain (`slack-app-token`, or set `HOOKBELL_SLACK_APP_TOKEN`) and stores who may answer: for a DM, your member ID; for a channel, the member IDs you list. Or set `replies.enabled = true`, `channels.slack.allowed_user_ids` and `channels.slack.content_level = "full"` by hand.
+4. Re-run `hookbell install` if needed, then `hookbell doctor`. Its Slack replies section checks the token (it only opens a connection URL and does not connect), the allowed users and the content level, and reminds you that Interactivity and Socket Mode must be on.
+
+What differs from Telegram:
+
+- Allow and Approve appear only at content level `full` and only when the whole command or plan fits. The command, plan or JSON is shown in a preformatted block exactly as it is (nothing in it is interpreted as Slack markup); other text has `&`, `<` and `>` escaped. Otherwise the message offers Deny / Keep planning only, with the same explanation as on Telegram.
+- After a tap the message is edited to show the result and the buttons are removed. A refused tap (expired, already answered, not allowed) gets a short message visible only to the person who tapped, with no content.
+- With both Telegram and Slack set up, every request goes to both. The first answer wins, and the other message is edited to "Answered on Slack" or "Answered on Telegram" and loses its buttons. Terminal answers, timeouts and finished turns update both.
+- Security: a tap counts only if the user is in `channels.slack.allowed_user_ids` of both the request's configuration and the process that receives the tap, comes from the configured channel, and is on the exact message hookbell posted for that request. Anyone else is refused. The audit log line records the Slack user ID, never content. The app-level token and the temporary socket URL are redacted from logs and errors. In a channel, only the listed users can answer; other members see the buttons but are refused. Replies are inactive (and `doctor` shows a failure) for a channel without an explicit list.
+- The waiting hook holds a separate lock, `slack-poller.lock`, so one process keeps the socket open for all waiting sessions.
+
 ## Secrets
 
 Secrets are never written to `config.toml`. They are stored in the OS keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service) under these keys, and can be overridden by environment variables:
@@ -262,6 +304,7 @@ Secrets are never written to `config.toml`. They are stored in the OS keychain (
 |---|---|
 | `slack-bot-token` | `HOOKBELL_SLACK_BOT_TOKEN` |
 | `slack-webhook-url` | `HOOKBELL_SLACK_WEBHOOK_URL` |
+| `slack-app-token` (`xapp-...`, Slack replies only) | `HOOKBELL_SLACK_APP_TOKEN` |
 | `telegram-bot-token` | `HOOKBELL_TELEGRAM_BOT_TOKEN` |
 
 WSL and headless Linux often have no Secret Service. There, `init` cannot save to the keychain; export the env vars in your shell profile instead (on Windows see [Windows](#windows)). hookbell never falls back to plaintext storage, and `doctor` tells you when the keychain is unavailable. Secrets are redacted in logs, errors and `doctor` output. Note that the env vars must be visible to the process Claude Code starts the hooks from.
@@ -328,7 +371,8 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 - **Permission alerts are delayed.** They use the `Notification` event with `permission_prompt`, which Claude Code fires only after the prompt has waited about 6 seconds. `idle_prompt` fires about 60 seconds after Claude finishes.
 - **`claude -p` (non-interactive).** Hooks run, but Claude Code tears them down at exit. hookbell detaches its delivery to cope; very short runs may still be missed.
 - **No retries or spool.** A failed delivery is logged, not re-sent.
-- **Replies are Telegram only.** Slack alerts are one-way.
+- **Slack replies need bot mode and Socket Mode.** Slack webhook mode is send-only. If the socket cannot connect (wrong or revoked app-level token, Socket Mode or Interactivity off, no network), the buttons stay on the message until the timeout and the terminal dialog is the only way to answer; `doctor` checks the token. Slack spreads interactions over all open connections of an app, so run hookbell for one app on one machine only: with two machines, taps can arrive at the machine whose request it is not and are then refused.
+- **Slack content size.** Allow/Approve needs the whole command or plan in one message: more than 3000 characters (or Slack's block limits) means Deny only. Slack may collapse long messages behind "Show more"; the content is still all there. Slack's documented limits for `rich_text` blocks could not be verified when this was written, so hookbell keeps preformatted content to 3000 characters.
 - **Windows and the terminal answer.** On Windows only `os.Interrupt` can be caught, so a `respond` hook that Claude Code terminates (you pressed No or Esc) cannot clean up. Its Telegram message may keep its buttons until the next hook or the request times out; a late tap answers "Expired" and does nothing. A Yes in the terminal is still detected by the `PostToolUse` and `PostToolUseFailure` hooks.
 - **Questions.** Multi-select questions and messages with several questions cannot be answered from the phone (the alert says so); neither can the free-text "Other" answer. Answer those in the terminal.
 - **Plans.** Approving from the phone always switches to `default` permission mode for the session, whatever mode you would pick in the terminal. Plan text is shown only at content level `full`, in full up to the 3000-character review limit; a longer plan offers only Deny / Keep planning and must be approved in the terminal. The 300-character cut applies only to the one-way alert previews.
@@ -338,7 +382,8 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 
 ## Roadmap
 
-Slack replies (Socket Mode) and answering multi-select or multi-question prompts from the phone are not implemented. Slack webhook mode will stay send-only.
+Answering multi-select or multi-question prompts from the phone are not implemented. Slack webhook mode will stay send-only.
+
 
 ## Development
 
