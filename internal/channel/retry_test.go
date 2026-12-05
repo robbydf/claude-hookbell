@@ -121,3 +121,14 @@ func TestTransientStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryPolicyWaitCapIncludesJitter(t *testing.T) {
+	p := RetryPolicy{Jitter: func() time.Duration { return MaxJitter - 1 }}
+	if w := p.Wait(0, time.Hour); w != MaxWait {
+		t.Fatalf("wait %v, want cap %v", w, MaxWait)
+	}
+	p.Jitter = func() time.Duration { return -time.Hour }
+	if w := p.Wait(0, 0); w < time.Second {
+		t.Fatalf("negative jitter shortened wait to %v", w)
+	}
+}

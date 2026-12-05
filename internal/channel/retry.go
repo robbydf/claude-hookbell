@@ -103,17 +103,20 @@ type RetryPolicy struct {
 }
 
 // Wait returns how long to wait before retry number i (0-based): the server's
-// hint if there is one, else the backoff step, capped at MaxWait, plus jitter.
+// hint if there is one, else the backoff step, plus jitter, capped at MaxWait.
 func (p RetryPolicy) Wait(i int, hint time.Duration) time.Duration {
 	w := hint
 	if w <= 0 {
 		w = defaultBackoff[min(i, len(defaultBackoff)-1)]
 	}
-	w = min(w, MaxWait)
+	var j time.Duration
 	if p.Jitter != nil {
-		return w + p.Jitter()
+		j = max(p.Jitter(), 0)
+	} else {
+		j = time.Duration(rand.Int64N(int64(MaxJitter)))
 	}
-	return w + time.Duration(rand.Int64N(int64(MaxJitter)))
+	// The cap applies to the final wait, jitter included.
+	return min(w+j, MaxWait)
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

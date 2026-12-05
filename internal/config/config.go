@@ -422,6 +422,10 @@ func loadFrom(path string, env func(string) string, lenient bool) (Config, []str
 		fix("channels.slack.content_level", &cfg.Channels.Slack.ContentLevel, true)
 		fix("channels.telegram.content_level", &cfg.Channels.Telegram.ContentLevel, true)
 	}
+	if lenient && (cfg.General.Retries < 0 || cfg.General.Retries > MaxRetries) {
+		warnings = append(warnings, fmt.Sprintf("general.retries %d: want between 0 and %d; using %d", cfg.General.Retries, MaxRetries, DefaultRetries))
+		cfg.General.Retries = DefaultRetries
+	}
 	if lenient {
 		if t := cfg.Replies.Timeout.D(); t < MinRepliesTimeout || t > MaxRepliesTimeout {
 			warnings = append(warnings, fmt.Sprintf("replies.timeout %s: want 30s to 55m; using 30m", t))

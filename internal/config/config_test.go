@@ -619,3 +619,14 @@ func TestRetriesConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestLenientRetriesOutOfRangeKeepsAlerts(t *testing.T) {
+	p := writeTOML(t, "[general]\nretries = 9\n")
+	if _, err := LoadFrom(p, envMap(nil)); err == nil {
+		t.Error("strict load accepted retries = 9")
+	}
+	cfg, warns, err := loadFrom(p, envMap(nil), true)
+	if err != nil || cfg.General.Retries != DefaultRetries || len(warns) != 1 || !strings.Contains(warns[0], "general.retries") {
+		t.Errorf("lenient: %v %d %v", err, cfg.General.Retries, warns)
+	}
+}
