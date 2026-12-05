@@ -141,7 +141,7 @@ func TestDoctorReplies(t *testing.T) {
 			env:  map[string]string{"HOOKBELL_TELEGRAM_CHAT_ID": "-100123", "HOOKBELL_TELEGRAM_ALLOWED_USER_IDS": "5,6"},
 			want: []string{"allowed to answer: 5, 6"}},
 		{name: "telegram not configured", extra: repliesOn, settings: good, env: map[string]string{"HOOKBELL_TELEGRAM_ENABLED": "false"},
-			want: []string{"Telegram is not enabled and configured"}},
+			want: []string{"no channel is set up for them", "replies are off"}},
 		{name: "chat id not numeric", extra: repliesOn, settings: good, env: map[string]string{"HOOKBELL_TELEGRAM_CHAT_ID": "@mychannel"},
 			want: []string{"not a numeric chat ID"}},
 	}

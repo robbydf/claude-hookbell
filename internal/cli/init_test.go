@@ -25,7 +25,7 @@ func TestInitWizardBoth(t *testing.T) {
 
 	script := strings.Join([]string{
 		"both",
-		"bot", "xoxb-wizard-token-9999", "dm", "U123",
+		"bot", "xoxb-wizard-token-9999", "dm", "U123", "n", // no Slack replies
 		"123456:WIZARDtokenABCdef", "y",
 		"full",
 		"",  // keep noise defaults

@@ -104,7 +104,7 @@ func initInstallRun(t *testing.T) (settings, out string) {
 
 func runInitInstall(t *testing.T) string {
 	t.Helper()
-	script := strings.Join([]string{"both", "bot", "xoxb-wizard-token-9999", "dm", "U123",
+	script := strings.Join([]string{"both", "bot", "xoxb-wizard-token-9999", "dm", "U123", "n",
 		"123456:WIZARDtokenABCdef", "y", "full", "", "y", "n"}, "\n") + "\n"
 	var out bytes.Buffer
 	if code := Run([]string{"init"}, strings.NewReader(script), &out, &out); code != 0 {
