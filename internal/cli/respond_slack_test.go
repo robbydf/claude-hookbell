@@ -785,3 +785,42 @@ func TestLegacyAlertsWhenOnlySlackRepliesAreActive(t *testing.T) {
 		})
 	}
 }
+
+func TestSlackSendFallsBackWhenSlackRejectsTheBlocks(t *testing.T) {
+	for _, code := range []string{"invalid_blocks", "msg_too_long", "invalid_blocks_format", "too_many_blocks"} {
+		t.Run(code+" once", func(t *testing.T) {
+			sl := slackRig(t, map[string]string{"HOOKBELL_SLACK_CONTENT_LEVEL": "full"})
+			sl.APIErrorSeq["chat.postMessage"] = []string{code}
+			slackAutoTap(sl, func(ids []string) string { return ids[0] })
+			respondRun(t, permReq("Bash", bashReq))
+			calls := sl.Calls("chat.postMessage")
+			if len(calls) != 2 {
+				t.Fatalf("%d posts, want 2", len(calls))
+			}
+			ids := actionIDs(slackBlocksOf(calls[1].Body))
+			if len(ids) != 1 || suffixOf(ids[0]) != "d" {
+				t.Errorf("retry buttons: %v, want Deny only", ids)
+			}
+		})
+		t.Run(code+" twice", func(t *testing.T) {
+			sl := slackRig(t, map[string]string{"HOOKBELL_SLACK_CONTENT_LEVEL": "full"})
+			sl.APIErrorSeq["chat.postMessage"] = []string{code, code}
+			respondRun(t, permReq("Bash", bashReq))
+			calls := sl.Calls("chat.postMessage")
+			if len(calls) != 3 {
+				t.Fatalf("%d posts, want 3", len(calls))
+			}
+			if ids := actionIDs(slackBlocksOf(calls[2].Body)); len(ids) != 0 {
+				t.Errorf("plain alert has buttons: %v", ids)
+			}
+		})
+	}
+	t.Run("other errors are not retried", func(t *testing.T) {
+		sl := slackRig(t, nil)
+		sl.APIErrorSeq["chat.postMessage"] = []string{"channel_not_found"}
+		respondRun(t, permReq("Bash", bashReq))
+		if n := sl.Count("chat.postMessage"); n != 1 {
+			t.Errorf("%d posts", n)
+		}
+	})
+}

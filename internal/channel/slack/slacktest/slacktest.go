@@ -49,6 +49,8 @@ type Tap struct {
 	User, Channel, TS, ActionID string
 	// Value defaults to ActionID.
 	Value string
+	// RetryAttempt, when positive, is sent as the envelope's retry_attempt.
+	RetryAttempt int
 	// MessageTS, when set, is sent as message.ts while container.message_ts is TS.
 	MessageTS string
 }
@@ -83,6 +85,10 @@ type Server struct {
 	OnPost func(channel, ts string, blocks []any)
 	// APIError makes the named Web API method fail with the code.
 	APIError map[string]string
+	// APIErrorSeq makes the next calls of a method fail with the codes in
+	// order (one per call; an empty code lets that call succeed), before
+	// APIError applies.
+	APIErrorSeq map[string][]string
 	// ExtraEnvelopes are sent to every new connection after hello.
 	ExtraEnvelopes []string
 }
@@ -90,7 +96,7 @@ type Server struct {
 // New starts the fake and stops it with the test.
 func New(t testing.TB) *Server {
 	t.Helper()
-	s := &Server{wake: make(chan struct{}, 1), APIError: map[string]string{}}
+	s := &Server{wake: make(chan struct{}, 1), APIError: map[string]string{}, APIErrorSeq: map[string][]string{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/", s.api)
 	mux.HandleFunc("/ws", s.ws)
@@ -126,6 +132,10 @@ func (s *Server) api(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.calls = append(s.calls, Call{Method: method, Auth: auth, Body: body})
 	apiErr := s.APIError[method]
+	if seq := s.APIErrorSeq[method]; len(seq) > 0 {
+		apiErr = seq[0]
+		s.APIErrorSeq[method] = seq[1:]
+	}
 	openErr := s.OpenError
 	openURL := s.OpenURL
 	chOver := s.ChannelOverride
@@ -392,6 +402,10 @@ func (s *Server) deliver(c *websocket.Conn, t Tap) error {
 			"message":   map[string]any{"ts": mts, "blocks": []any{}},
 			"actions":   []any{map[string]any{"action_id": t.ActionID, "value": val, "type": "button"}},
 		},
+	}
+	if t.RetryAttempt > 0 {
+		env["retry_attempt"] = t.RetryAttempt
+		env["retry_reason"] = "timeout"
 	}
 	b, _ := json.Marshal(env)
 	s.mu.Lock()

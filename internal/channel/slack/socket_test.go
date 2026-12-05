@@ -358,3 +358,52 @@ func TestSocketRefusesForeignURLWithoutConnecting(t *testing.T) {
 		t.Errorf("connections %d", srv.Connections())
 	}
 }
+
+func TestSocketRecoverLogSwallowsPanic(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "log")
+	s := &Socket{Log: logx.New(logPath, true)}
+	func() {
+		defer s.recoverLog("in the test")
+		panic("boom")
+	}()
+	b, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(b), "panic in the test") {
+		t.Errorf("log: %s", b)
+	}
+}
+
+func TestSocketMarksRedeliveredTaps(t *testing.T) {
+	srv := slacktest.New(t)
+	sink := newSink()
+	stop := runSocket(t, newSocket(srv, nil), sink.handle)
+	defer stop()
+	waitFor(t, "connection", srv.Connected)
+	srv.Tap(slacktest.Tap{User: "U1", Channel: "C1", TS: "1.2", ActionID: "hb:abcdef:a"})
+	if tap := sink.wait(t); tap.Retry {
+		t.Error("first delivery marked as retry")
+	}
+	srv.Tap(slacktest.Tap{User: "U1", Channel: "C1", TS: "1.2", ActionID: "hb:abcdef:a", RetryAttempt: 1})
+	if tap := sink.wait(t); !tap.Retry {
+		t.Error("redelivery not marked as retry")
+	}
+}
+
+func TestSocketDropsTapsWhenHandlersAreBusyButKeepsAcking(t *testing.T) {
+	srv := slacktest.New(t)
+	release := make(chan struct{})
+	var started atomic.Int32
+	stop := runSocket(t, newSocket(srv, nil), func(ctx context.Context, _ Tap) {
+		started.Add(1)
+		<-release
+	})
+	defer func() { close(release); stop() }()
+	waitFor(t, "connection", srv.Connected)
+	total := maxHandlers + 5
+	for i := 0; i < total; i++ {
+		srv.Tap(slacktest.Tap{User: "U1", Channel: "C1", TS: "1.2", ActionID: "hb:abcdef:a"})
+	}
+	waitFor(t, "every envelope acked", func() bool { return len(srv.Acks()) == total })
+	if n := int(started.Load()); n > maxHandlers {
+		t.Errorf("%d handlers ran at once, limit %d", n, maxHandlers)
+	}
+}

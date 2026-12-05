@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/channel/slack"
@@ -29,6 +30,34 @@ type SlackDispatcher struct {
 	Allowed []string   // Slack user IDs allowed to answer (this process's configuration)
 	Log     *logx.Logger
 	Now     func() time.Time // time.Now when nil
+
+	mu      sync.Mutex
+	noticed map[string]time.Time // last refusal notice per user
+}
+
+// noticeEvery is the least time between two refusal notices to one user.
+const noticeEvery = 10 * time.Second
+
+// allowNotice reports whether a notice to the user may go out now, and records it.
+func (d *SlackDispatcher) allowNotice(user string) bool {
+	now := d.now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.noticed == nil {
+		d.noticed = map[string]time.Time{}
+	}
+	if last, ok := d.noticed[user]; ok && now.Sub(last) < noticeEvery {
+		return false
+	}
+	if len(d.noticed) > 256 {
+		for u, at := range d.noticed {
+			if now.Sub(at) >= noticeEvery {
+				delete(d.noticed, u)
+			}
+		}
+	}
+	d.noticed[user] = now
+	return true
 }
 
 func (d *SlackDispatcher) now() time.Time {
@@ -111,7 +140,8 @@ func (d *SlackDispatcher) Handle(ctx context.Context, t slack.Tap) (accepted boo
 }
 
 func (d *SlackDispatcher) notice(ctx context.Context, t slack.Tap, text string) {
-	if t.ChannelID == "" || t.UserID == "" {
+	// A redelivered envelope was already processed; its notice went out then.
+	if t.Retry || t.ChannelID == "" || t.UserID == "" || !d.allowNotice(t.UserID) {
 		return
 	}
 	nctx, cancel := context.WithTimeout(ctx, apiTimeout)

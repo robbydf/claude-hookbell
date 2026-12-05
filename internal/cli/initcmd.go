@@ -291,9 +291,16 @@ func (w *wizard) slack(cfg *config.Config, hc *http.Client, save func(key, value
 		return err
 	}
 	if target == "channel" {
-		id, err := w.required("Channel ID (e.g. C0123456789; invite the bot to the channel first)")
-		if err != nil {
-			return err
+		var id string
+		for {
+			id, err = w.required("Channel ID (e.g. C0123456789; invite the bot to the channel first)")
+			if err != nil {
+				return err
+			}
+			if config.ValidSlackChannelID(id) {
+				break
+			}
+			pf(w.out, "✗ %q is not a channel ID. Use the ID (C... or G...), not the name: open the channel, then Copy link or View channel details.\n", id)
 		}
 		cfg.Channels.Slack.Channel = id
 		return w.slackReplies(cfg, hc, save, "")

@@ -79,13 +79,16 @@ type Tap struct {
 	MessageTS string // timestamp of the message the button belongs to
 	ActionID  string
 	Value     string
+	// Retry is set for an envelope Slack redelivered (retry_attempt > 0).
+	Retry bool
 }
 
 type envelope struct {
-	Type       string          `json:"type"`
-	EnvelopeID string          `json:"envelope_id"`
-	Reason     string          `json:"reason"`
-	Payload    json.RawMessage `json:"payload"`
+	Type         string          `json:"type"`
+	EnvelopeID   string          `json:"envelope_id"`
+	Reason       string          `json:"reason"`
+	RetryAttempt int             `json:"retry_attempt"`
+	Payload      json.RawMessage `json:"payload"`
 }
 
 type interactivePayload struct {
@@ -261,6 +264,8 @@ func (s *Socket) session(ctx context.Context, wg *sync.WaitGroup, sem chan struc
 
 	// A half-open connection never errors on its own; ping to find out.
 	go func() {
+		// A panic must never take the hook process down (exit 2 denies the tool).
+		defer s.recoverLog("in the socket ping loop")
 		t := time.NewTicker(pingEvery)
 		defer t.Stop()
 		for {
@@ -308,19 +313,29 @@ func (s *Socket) session(ctx context.Context, wg *sync.WaitGroup, sem chan struc
 			if !ok {
 				continue
 			}
-			sem <- struct{}{}
+			tap.Retry = env.RetryAttempt > 0
+			select {
+			case sem <- struct{}{}:
+			default:
+				s.Log.Error("slack socket: too many taps in flight; dropping one", "user", tap.UserID)
+				continue
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				defer func() { <-sem }()
-				defer func() {
-					if r := recover(); r != nil {
-						s.Log.Error("panic handling a tap", "panic", fmt.Sprint(r))
-					}
-				}()
+				defer s.recoverLog("handling a tap")
 				handle(ctx, tap)
 			}()
 		}
+	}
+}
+
+// recoverLog is deferred at the top of every goroutine: a panic is logged and
+// swallowed instead of ending the process.
+func (s *Socket) recoverLog(what string) {
+	if r := recover(); r != nil {
+		s.Log.Error("panic "+what, "panic", fmt.Sprint(r))
 	}
 }
 

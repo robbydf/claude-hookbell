@@ -78,9 +78,17 @@ func (s *slackReply) send(ctx context.Context, cfg config.Config, log *logx.Logg
 	defer cancel()
 	ref, blocks, fb, serr := s.bot.SendWith(sctx, primary.alert, lvl, primary.opts)
 	plan := primary
-	if errors.Is(serr, slack.ErrTooLong) {
+	// A review that does not fit, or that Slack refuses, is retried as the
+	// deny-only form and then as the plain alert; Allow never comes back.
+	if slackRejected(serr) {
 		ref, blocks, fb, serr = s.bot.SendWith(sctx, fallback.alert, lvl, fallback.opts)
 		plan = fallback
+		if slackRejected(serr) {
+			log.Error("send failed, retrying as a plain alert", "channel", "slack", "kind", string(kind), "err", serr)
+			plain := slackPlan{alert: a, opts: slack.SendOptions{Footer: footerTerminal}}
+			ref, blocks, fb, serr = s.bot.SendWith(sctx, plain.alert, lvl, plain.opts)
+			plan = plain
+		}
 	}
 	if serr != nil {
 		log.Error("send failed", "channel", "slack", "kind", string(kind), "err", serr)
@@ -88,6 +96,23 @@ func (s *slackReply) send(ctx context.Context, cfg config.Config, log *logx.Logg
 	}
 	return replySent{ref: ref, text: fb, blocks: json.RawMessage(blocks), options: len(plan.opts.Buttons),
 		interactive: plan.interactive, sent: true}
+}
+
+// slackRejected reports whether a send failed because the message does not fit
+// Slack's limits or Slack refused its blocks, so a simpler form may succeed.
+func slackRejected(err error) bool {
+	if errors.Is(err, slack.ErrTooLong) {
+		return true
+	}
+	var ae *slack.APIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	switch ae.Code {
+	case "invalid_blocks", "invalid_blocks_format", "msg_too_long", "too_many_blocks":
+		return true
+	}
+	return false
 }
 
 // maxSlackButtonLabel is Slack's limit on a button label.

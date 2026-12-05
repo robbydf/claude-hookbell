@@ -575,3 +575,67 @@ func waitUntil(t *testing.T, what string, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+func TestSlackRefusalNoticesAreRateLimitedPerUser(t *testing.T) {
+	s := newSEnv(t)
+	s.addSlack(t, "abcdef", "permission", "1.1", 0, time.Minute)
+	now := time.Now()
+	s.disp.Now = func() time.Time { return now }
+	bad := tapOf("U9", slChan, "1.1", "hb:abcdef:a")
+	for i := 0; i < 5; i++ {
+		s.disp.Handle(context.Background(), bad)
+	}
+	if n := len(s.ephemerals()); n != 1 {
+		t.Fatalf("%d notices for one user in 10s, want 1", n)
+	}
+	other := tapOf("U8", slChan, "1.1", "hb:abcdef:a")
+	s.disp.Handle(context.Background(), other)
+	if n := len(s.ephemerals()); n != 2 {
+		t.Errorf("another user got no notice: %d", n)
+	}
+	now = now.Add(11 * time.Second)
+	s.disp.Handle(context.Background(), bad)
+	if n := len(s.ephemerals()); n != 3 {
+		t.Errorf("no notice after the interval: %d", n)
+	}
+}
+
+func TestSlackRedeliveredTapGetsNoNotice(t *testing.T) {
+	s := newSEnv(t)
+	r := s.addSlack(t, "abcdef", "permission", "1.1", 0, time.Minute)
+	if !s.disp.Handle(context.Background(), tapOf(slUser, slChan, "1.1", "hb:abcdef:d")) {
+		t.Fatal("first tap refused")
+	}
+	redo := tapOf(slUser, slChan, "1.1", "hb:abcdef:a")
+	redo.Retry = true
+	if s.disp.Handle(context.Background(), redo) {
+		t.Error("redelivered tap accepted again")
+	}
+	redo.UserID = "U9"
+	s.disp.Handle(context.Background(), redo)
+	if eph := s.ephemerals(); len(eph) != 0 {
+		t.Errorf("notices for a redelivery: %v", eph)
+	}
+	if got := s.pending(t, r.ID).Answer; got == nil || got.Choice != "d" {
+		t.Errorf("answer: %+v", got)
+	}
+}
+
+func TestStopPollSharesOneDeadline(t *testing.T) {
+	// Receivers that never end: stopping them all takes stopWait in total,
+	// not stopWait per receiver.
+	var ps []*poller
+	for i := 0; i < 3; i++ {
+		p := &poller{}
+		p.start(context.Background(), func(ctx context.Context) { select {} })
+		ps = append(ps, p)
+	}
+	start := time.Now()
+	for _, p := range ps {
+		p.cancel()
+	}
+	stopAll(ps, 300*time.Millisecond)
+	if d := time.Since(start); d > 450*time.Millisecond {
+		t.Errorf("took %v for three stuck receivers, want about 300ms", d)
+	}
+}

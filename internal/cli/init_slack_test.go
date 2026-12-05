@@ -182,3 +182,24 @@ func TestInitClearsOldSlackAllowedUsers(t *testing.T) {
 		t.Errorf("an old allowed user outlived the new DM: %v", got)
 	}
 }
+
+func TestInitSlackChannelRejectsNamesAndReprompts(t *testing.T) {
+	be := &fakeBackend{}
+	cfgPath, out, code := initSlack(t, be, []string{
+		"slack", "bot", slacktest.BotToken, "channel", "#general", "C0123ABC",
+		"y", slacktest.AppToken, "U5",
+		"summary", "", "n", "n",
+	})
+	if code != 0 {
+		t.Fatalf("code %d\n%s", code, out)
+	}
+	if !strings.Contains(out, `"#general" is not a channel ID`) || !strings.Contains(out, "C... or G...") {
+		t.Errorf("no hint:\n%s", out)
+	}
+	if cfg := config.LoadFileOnly(cfgPath); cfg.Channels.Slack.Channel != "C0123ABC" {
+		t.Errorf("channel %q", cfg.Channels.Slack.Channel)
+	}
+	if n := strings.Count(out, "Replies enabled"); n != 1 {
+		t.Errorf("Replies enabled printed %d times", n)
+	}
+}

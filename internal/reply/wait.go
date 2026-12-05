@@ -111,9 +111,13 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 	// process is about to exit otherwise, which releases it too).
 	stopPoll := func() {
 		abortAll()
-		for _, l := range leads {
-			if l.p.stop(stopWait) {
-				_ = l.lock.Unlock()
+		ps := make([]*poller, len(leads))
+		for i, l := range leads {
+			ps[i] = &l.p
+		}
+		for i, ended := range stopAll(ps, stopWait) {
+			if ended {
+				_ = leads[i].lock.Unlock()
 			}
 		}
 	}
@@ -213,14 +217,27 @@ func (p *poller) stop(wait time.Duration) bool {
 		return false
 	}
 	p.cancel()
+	t := time.NewTimer(max(wait, 0))
+	defer t.Stop()
 	select {
 	case <-p.done:
 		p.cancel = nil
 		return true
-	case <-time.After(wait):
+	case <-t.C:
 		p.cancel = nil
 		return false
 	}
+}
+
+// stopAll stops every poller against one shared deadline of total and reports
+// which ones really ended.
+func stopAll(ps []*poller, total time.Duration) []bool {
+	deadline := time.Now().Add(total)
+	ended := make([]bool, len(ps))
+	for i, p := range ps {
+		ended[i] = p.stop(time.Until(deadline))
+	}
+	return ended
 }
 
 // check reads the request and reports a final outcome when there is one.
