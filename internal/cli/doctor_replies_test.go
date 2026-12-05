@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -84,17 +86,32 @@ func TestDoctorReplies(t *testing.T) {
 		{name: "no settings file", extra: repliesOn, want: []string{"cannot read"}},
 		{name: "plugin provides hooks", extra: repliesOn,
 			settings: func(*testing.T) string { return `{"enabledPlugins":{"hookbell@x":true}}` },
-			want:     []string{"comes from the plugin"}},
+			want:     []string{"provided by the plugin (not inspected)", "0.2.0 or newer"}},
+		{name: "plugin plus settings respond", extra: repliesOn, wantExit: 1,
+			settings: func(t *testing.T) string {
+				return strings.Replace(installedSettings(t), "{\n  \"hooks\"", "{\n  \"enabledPlugins\": {\"hookbell@x\": true},\n  \"hooks\"", 1)
+			},
+			want: []string{"✗ replies: the plugin is enabled", "two respond hooks run", "dedupe does not apply"}},
 		{name: "async respond hook", extra: repliesOn, wantExit: 1,
 			settings: func(t *testing.T) string {
 				return strings.Replace(installedSettings(t), `"async": false`, `"async": true`, 1)
 			},
-			want: []string{"✗ replies: the PermissionRequest hook", "is async"}},
+			want: []string{"✗ replies: the PermissionRequest hook", "is async"}, notWant: []string{"installed (not async)"}},
 		{name: "timeout too short", extra: repliesOn,
 			settings: func(t *testing.T) string {
 				return strings.Replace(installedSettings(t), `"timeout": 3600`, `"timeout": 600`, 1)
 			},
 			want: []string{"hook timeout is 600s, below replies.timeout + 1m (31m0s)"}},
+		{name: "no timeout key, default too short", extra: repliesOn,
+			settings: func(t *testing.T) string {
+				return strings.Replace(installedSettings(t), `"timeout": 3600`, `"async": false`, 1)
+			},
+			want: []string{"no timeout set (Claude Code's default of 10m0s applies)", "below replies.timeout + 1m"}, notWant: []string{"timeout is 0s"}},
+		{name: "no timeout key, default enough", extra: repliesOn, env: map[string]string{"HOOKBELL_REPLIES_TIMEOUT": "5m"},
+			settings: func(t *testing.T) string {
+				return strings.Replace(installedSettings(t), `"timeout": 3600`, `"async": false`, 1)
+			},
+			notWant: []string{"no timeout set", "! replies"}},
 		{name: "timeout just enough", extra: repliesOn, env: map[string]string{"HOOKBELL_REPLIES_TIMEOUT": "55m"},
 			settings: good, notWant: []string{"hook timeout is"}},
 		{name: "duplicate wiring", extra: repliesOn,
@@ -103,7 +120,8 @@ func TestDoctorReplies(t *testing.T) {
 					`{"matcher":"*","hooks":[{"type":"command","command":"hookbell hook respond","timeout":3600}]},` +
 					`{"matcher":"*","hooks":[{"type":"command","command":"hookbell hook respond","timeout":3600}]}]}}`
 			},
-			want: []string{"2 PermissionRequest hooks are installed"}},
+			wantExit: 1,
+			want:     []string{"2 PermissionRequest respond hooks are installed", "dedupe does not apply"}},
 		{name: "no PostToolUse", extra: repliesOn,
 			settings: func(t *testing.T) string {
 				s := installedSettings(t)
@@ -155,6 +173,44 @@ func TestDoctorReplies(t *testing.T) {
 			}
 			if (code != 0) != (tc.wantExit != 0) {
 				t.Errorf("exit = %d, want %d\n%s", code, tc.wantExit, out)
+			}
+		})
+	}
+}
+
+func TestDoctorRepliesWebhook(t *testing.T) {
+	const msg = "a webhook is set on this bot, so replies can't be received (getUpdates returns 409); remove it with deleteWebhook"
+	for _, tc := range []struct {
+		name, body string
+		wantExit   int
+		want       string
+	}{
+		{"no webhook", `{"ok":true,"result":{"url":""}}`, 0, ""},
+		{"webhook set", `{"ok":true,"result":{"url":"https://example.com/h"}}`, 1, msg},
+		{"check fails", `{"ok":false,"description":"boom"}`, 0, "could not check for a Telegram webhook"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/getWebhookInfo"):
+					_, _ = w.Write([]byte(tc.body))
+				case strings.HasSuffix(r.URL.Path, "/getMe"):
+					_, _ = w.Write([]byte(`{"ok":true,"result":{"username":"hb_bot"}}`))
+				default:
+					_, _ = w.Write([]byte(`{"ok":false}`))
+				}
+			}))
+			defer srv.Close()
+			code, out := doctorReplyRun(t, repliesOn, installedSettings(t),
+				map[string]string{"HOOKBELL_TELEGRAM_CONTENT_LEVEL": "full", "HOOKBELL_TELEGRAM_API_URL": srv.URL})
+			if (code != 0) != (tc.wantExit != 0) {
+				t.Errorf("exit %d\n%s", code, out)
+			}
+			if tc.want != "" && !strings.Contains(out, tc.want) {
+				t.Errorf("missing %q in\n%s", tc.want, out)
+			}
+			if tc.want == "" && (strings.Contains(out, "webhook is set") || strings.Contains(out, "check for a Telegram webhook")) {
+				t.Errorf("unexpected webhook output\n%s", out)
 			}
 		})
 	}

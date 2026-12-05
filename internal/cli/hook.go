@@ -68,6 +68,8 @@ func runHook(args []string, stdin io.Reader, stdout io.Writer) int {
 		log.Error("load config", "err", err)
 		if deliverFile != "" {
 			_ = os.Remove(deliverFile)
+		} else if kind == kindRespond || kind == kindToolDone {
+			drainInput(stdin)
 		}
 		return 0
 	}
@@ -207,6 +209,26 @@ func readInput(r io.Reader) (event.HookInput, error) {
 		return v.in, v.err
 	case <-time.After(stdinTimeout):
 		return event.HookInput{}, errors.New("timed out reading hook input")
+	}
+}
+
+// drainInput discards what Claude Code writes to stdin (up to the 1 MiB cap)
+// so an early return never leaves it with a broken pipe. It returns as soon as
+// stdin reaches EOF and gives up after stdinTimeout, so a stdin that never
+// closes cannot hang the hook.
+func drainInput(r io.Reader) {
+	if r == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		_, _ = io.Copy(io.Discard, io.LimitReader(r, 1<<20))
+	}()
+	select {
+	case <-done:
+	case <-time.After(stdinTimeout):
 	}
 }
 

@@ -263,6 +263,34 @@ func doctorOverrides(r *report) {
 	}
 }
 
+// claudeDefaultHookTimeout is Claude Code's timeout for a command hook that
+// sets none.
+const claudeDefaultHookTimeout = 600 * time.Second
+
+// doctorWebhook warns when the bot has a webhook set: Telegram then rejects
+// getUpdates with a 409 conflict, so replies could never be received.
+func doctorWebhook(r *report, cfg config.Config) {
+	tok, _, err := secretStore().Get(secrets.KeyTelegramBotToken)
+	if err != nil {
+		return // doctorChannels already reported the missing token
+	}
+	probeCfg := cfg
+	probeCfg.General.HTTPTimeout = config.Duration(3 * time.Second)
+	hc, err := newHTTPClient(probeCfg, nil)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	u, err := telegram.New(tok, string(cfg.Channels.Telegram.ChatID), telegramOptsWith(hc)...).WebhookURL(ctx)
+	switch {
+	case err != nil:
+		r.warn("replies: could not check for a Telegram webhook: %s", cleanText(err))
+	case u != "":
+		r.fail("replies: a webhook is set on this bot, so replies can't be received (getUpdates returns 409); remove it with deleteWebhook")
+	}
+}
+
 // doctorReplies checks the two-way reply setup.
 func doctorReplies(r *report, cfg config.Config) {
 	if !cfg.Replies.Enabled {
@@ -293,6 +321,7 @@ func doctorReplies(r *report, cfg config.Config) {
 	if lvl := cfg.LevelFor("telegram"); channel.Level(lvl) != channel.LevelFull {
 		r.warn("replies: the telegram content level is %s: phone approval is disabled and permissions and plans get only Deny / Keep planning buttons (set content_level = \"full\" for Telegram to approve from your phone)", lvl)
 	}
+	doctorWebhook(r, cfg)
 	if _, err := state.ReplyStore(); err != nil {
 		r.warn("replies: the state directory cannot be trusted, so replies are inactive: %s", cleanText(err))
 	}
@@ -305,6 +334,7 @@ func doctorReplies(r *report, cfg config.Config) {
 	}
 	st := install.Inspect(data)
 	var respond int
+	var asyncRespond bool
 	done := map[string]int{}
 	for _, h := range st.Handlers {
 		switch h.Entry.Kind {
@@ -313,21 +343,30 @@ func doctorReplies(r *report, cfg config.Config) {
 		case install.KindRespond:
 			respond++
 			if h.Async {
+				asyncRespond = true
 				r.fail("replies: the PermissionRequest hook in %s is async, so it cannot answer; re-run `hookbell install`", path)
 			}
-			if need := cfg.Replies.Timeout.D() + time.Minute; time.Duration(h.Timeout*float64(time.Second)) < need {
+			need := cfg.Replies.Timeout.D() + time.Minute
+			switch {
+			case h.Timeout <= 0:
+				if claudeDefaultHookTimeout < need {
+					r.warn("replies: the PermissionRequest hook has no timeout set (Claude Code's default of %s applies), below replies.timeout + 1m (%s); re-run `hookbell install`", claudeDefaultHookTimeout, need)
+				}
+			case time.Duration(h.Timeout*float64(time.Second)) < need:
 				r.warn("replies: the PermissionRequest hook timeout is %.0fs, below replies.timeout + 1m (%s); re-run `hookbell install`", h.Timeout, need)
 			}
 		}
 	}
 	switch {
 	case respond == 0 && st.PluginEnabled:
-		r.ok("replies: PermissionRequest hook comes from the plugin")
+		r.ok("replies: the PermissionRequest and tool-done hooks are provided by the plugin (not inspected); plugin version 0.2.0 or newer is required for replies")
 	case respond == 0:
 		r.fail("replies: no PermissionRequest hook is installed, so phone replies cannot work; run `hookbell install`")
+	case st.PluginEnabled:
+		r.fail("replies: the plugin is enabled and %s also has %d respond hook(s), so two respond hooks run: each posts its own Telegram message and polls for answers, and dedupe does not apply; remove one integration path (`hookbell uninstall` or disable the plugin)", path, respond)
 	case respond > 1:
-		r.warn("replies: %d PermissionRequest hooks are installed (duplicate wiring); re-run `hookbell install`", respond)
-	default:
+		r.fail("replies: %d PermissionRequest respond hooks are installed (duplicate wiring): each posts its own Telegram message and polls for answers, and dedupe does not apply; re-run `hookbell install`", respond)
+	case !asyncRespond:
 		r.ok("replies: PermissionRequest hook installed (not async)")
 	}
 	if snap, err := state.OpenDefault().Read(); err == nil {

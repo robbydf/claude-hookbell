@@ -158,3 +158,44 @@ func TestInitReflectsOnlyThisRunsChoices(t *testing.T) {
 		t.Errorf("config: %+v", got)
 	}
 }
+
+func TestInitKeepsTelegramLevelAndWarnsForReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name, level string
+		wantWarn    bool
+		wantLevel   string
+	}{
+		{"minimal override kept, warns", "minimal", true, "minimal"},
+		{"full override kept, no warning", "full", false, "full"},
+		{"no override, summary general warns", "", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setup(t, "")
+			cfgPath := filepath.Join(t.TempDir(), "config.toml")
+			old := "[replies]\nenabled = true\n[channels.telegram]\nenabled = true\nchat_id = \"42\"\n"
+			if tc.level != "" {
+				old += "content_level = \"" + tc.level + "\"\n"
+			}
+			if err := os.WriteFile(cfgPath, []byte(old), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("HOOKBELL_CONFIG", cfgPath)
+			t.Setenv("HOOKBELL_TELEGRAM_BOT_TOKEN", "")
+			be := &fakeBackend{}
+			secretStore = func() *secrets.Store { return secrets.NewWith(be, func(string) string { return "" }) }
+			telegramDiscoverTimeout = 5 * time.Second
+			script := strings.Join([]string{"y", "telegram", "123456:WIZARDtokenABCdef", "y", "summary", "", "n", "n"}, "\n") + "\n"
+			var out bytes.Buffer
+			if code := Run([]string{"init"}, strings.NewReader(script), &out, &out); code != 0 {
+				t.Fatalf("code %d\n%s", code, out.String())
+			}
+			got := config.LoadFileOnly(cfgPath)
+			if got.Channels.Telegram.ContentLevel != tc.wantLevel || !got.Replies.Enabled {
+				t.Errorf("telegram=%+v replies=%+v", got.Channels.Telegram, got.Replies)
+			}
+			if has := strings.Contains(out.String(), `needs content_level = "full"`); has != tc.wantWarn {
+				t.Errorf("warning present = %v, want %v\n%s", has, tc.wantWarn, out.String())
+			}
+		})
+	}
+}

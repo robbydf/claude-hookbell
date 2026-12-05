@@ -140,6 +140,9 @@ func (w *wizard) run() error {
 	// (such as a telegram "full" level) silently outlives the new choices.
 	// Non-secret channel settings stay for convenience.
 	cfg.Noise = config.Defaults().Noise
+	// A channel that is set up again keeps its existing override (restored
+	// below); channels left out lose it.
+	prevSlackLevel, prevTelegramLevel := cfg.Channels.Slack.ContentLevel, cfg.Channels.Telegram.ContentLevel
 	cfg.Channels.Slack.Enabled, cfg.Channels.Slack.ContentLevel = false, ""
 	cfg.Channels.Telegram.Enabled, cfg.Channels.Telegram.ContentLevel = false, ""
 	// Honour a configured CA bundle (file or env) for init's own client; use
@@ -178,11 +181,13 @@ func (w *wizard) run() error {
 		if err := w.slack(&cfg, hc, save); err != nil {
 			return err
 		}
+		w.keepLevel("slack", prevSlackLevel, &cfg.Channels.Slack.ContentLevel)
 	}
 	if which == "telegram" || which == "both" {
 		if err := w.telegram(&cfg, hc, save); err != nil {
 			return err
 		}
+		w.keepLevel("telegram", prevTelegramLevel, &cfg.Channels.Telegram.ContentLevel)
 	}
 
 	lvl, err := w.choice("Content level (minimal: no text, summary: message and tool, full: adds previews)",
@@ -201,6 +206,9 @@ func (w *wizard) run() error {
 		return err
 	}
 	pf(w.out, "✓ Wrote %s\n", path)
+	if cfg.Replies.Enabled && cfg.Channels.Telegram.Enabled && cfg.LevelFor("telegram") != "full" {
+		pf(w.out, "! Replies are enabled: approving from your phone needs content_level = \"full\" for Telegram (otherwise you only get Deny / Keep planning buttons). Set it under [channels.telegram] in %s.\n", path)
+	}
 
 	if ok, err := w.yesNo("Install the hooks into Claude Code's settings.json now?", false); err != nil {
 		return err
@@ -220,6 +228,16 @@ func (w *wizard) run() error {
 	}
 	pf(w.out, "Done. Run `hookbell doctor` to verify everything.\n")
 	return nil
+}
+
+// keepLevel restores a channel's previous content_level override when the
+// channel is set up again, so pressing enter never drops it silently.
+func (w *wizard) keepLevel(name, prev string, dst *string) {
+	if prev == "" {
+		return
+	}
+	*dst = prev
+	pf(w.out, "Keeping channels.%s.content_level = %q from your existing config.\n", name, prev)
 }
 
 func (w *wizard) slack(cfg *config.Config, hc *http.Client, save func(key, value string)) error {

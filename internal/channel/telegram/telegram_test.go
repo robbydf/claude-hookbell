@@ -374,3 +374,29 @@ func TestSendStripsControlAndBidiFromEveryField(t *testing.T) {
 		t.Errorf("unsanitized text: %q", text)
 	}
 }
+
+func TestWebhookURL(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+		wantErr          bool
+	}{
+		{"none", `{"ok":true,"result":{"url":"","pending_update_count":0}}`, "", false},
+		{"set", `{"ok":true,"result":{"url":"https://example.com/hook"}}`, "https://example.com/hook", false},
+		{"api error", `{"ok":false,"description":"nope"}`, "", true},
+		{"bad result", `{"ok":true,"result":"x"}`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !strings.HasSuffix(r.URL.Path, "/getWebhookInfo") {
+					t.Errorf("path %s", r.URL.Path)
+				}
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			got, err := New(tok, "", WithBaseURL(srv.URL)).WebhookURL(context.Background())
+			if (err != nil) != tc.wantErr || got != tc.want {
+				t.Errorf("got %q, %v", got, err)
+			}
+		})
+	}
+}

@@ -221,6 +221,22 @@ func (n *Notifier) GetMe(ctx context.Context) (string, error) {
 	return m.Username, nil
 }
 
+// WebhookURL returns the webhook URL set on the bot ("" when none). While a
+// webhook is set, getUpdates fails with a 409 conflict.
+func (n *Notifier) WebhookURL(ctx context.Context) (string, error) {
+	res, err := n.call(ctx, "getWebhookInfo", map[string]any{})
+	if err != nil {
+		return "", err
+	}
+	var m struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(res, &m); err != nil {
+		return "", errors.New("telegram getWebhookInfo: invalid result")
+	}
+	return m.URL, nil
+}
+
 // Update is a simplified incoming message update.
 type Update struct {
 	UpdateID  int64

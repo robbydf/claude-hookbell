@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -73,12 +74,13 @@ func (f *fakeBackend) Delete(_, k string) error {
 
 // fakes records request bodies sent to fake Slack and Telegram servers.
 type fakes struct {
-	mu     sync.Mutex
-	slack  []string
-	tg     []string
-	reqs   []string
-	slackS *httptest.Server
-	tgS    *httptest.Server
+	mu      sync.Mutex
+	slack   []string
+	tg      []string
+	webhook string // URL returned by getWebhookInfo
+	reqs    []string
+	slackS  *httptest.Server
+	tgS     *httptest.Server
 }
 
 func (f *fakes) bodies() string {
@@ -118,6 +120,8 @@ func newFakes(t *testing.T) *fakes {
 			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":7,"chat":{"id":42}}}`))
 		case strings.HasSuffix(r.URL.Path, "/getMe"):
 			_, _ = w.Write([]byte(`{"ok":true,"result":{"username":"hb_bot"}}`))
+		case strings.HasSuffix(r.URL.Path, "/getWebhookInfo"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"url":` + strconv.Quote(f.webhook) + `}}`))
 		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
 			_, _ = w.Write([]byte(`{"ok":true,"result":[{"update_id":1,"message":{"text":"/start","chat":{"id":42,"type":"private"},"from":{"username":"alice","first_name":"Alice"}}}]}`))
 		default:

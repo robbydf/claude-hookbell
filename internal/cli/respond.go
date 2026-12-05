@@ -48,11 +48,13 @@ func runRespond(cfg config.Config, log *logx.Logger, stdin io.Reader, stdout io.
 // when the terminal won the race.
 func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.Reader) []byte {
 	if !cfg.RepliesActive() {
+		drainInput(stdin)
 		log.Debug("replies not active")
 		return nil
 	}
 	st := replyStore(cfg, log)
 	if st == nil {
+		drainInput(stdin)
 		return nil
 	}
 	// Prove the hook is wired up before anything can make it exit early (not
@@ -396,6 +398,7 @@ func resolveSession(cfg config.Config, log *logx.Logger, sessionID string, now t
 // nothing.
 func runToolDone(cfg config.Config, log *logx.Logger, stdin io.Reader) {
 	if !cfg.RepliesActive() {
+		drainInput(stdin)
 		return
 	}
 	in, err := readInput(stdin)

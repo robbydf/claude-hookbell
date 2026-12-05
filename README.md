@@ -130,7 +130,7 @@ hookbell uninstall [--dry-run] [--settings PATH]
 
 ### Hooks wired
 
-All entries are `async: true` with `timeout: 10` (seconds), except `respond`. The alert hooks print nothing to stdout, never block or deny a tool, and always exit 0. The two reply hooks (last two rows) do nothing unless `replies.enabled` is on.
+All entries are `async: true` with `timeout: 10` (seconds), except `respond`. The alert hooks print nothing to stdout, never block or deny a tool, and always exit 0. The three reply hooks (`respond` and the two `tool-done` rows) do nothing unless replies are active: `replies.enabled` is on, Telegram is enabled with a `chat_id`, and at least one user is allowed to answer.
 
 | Event | Matcher | Command | Kind |
 |---|---|---|---|
@@ -146,7 +146,7 @@ All entries are `async: true` with `timeout: 10` (seconds), except `respond`. Th
 | `PostToolUse` | `*` | `hookbell hook tool-done` | internal: tells a waiting `respond` hook that you answered in the terminal |
 | `PostToolUseFailure` | `*` | `hookbell hook tool-done` | internal: the same, when the tool you approved then fails |
 
-When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (Slack gets the normal plain alert), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. They stay silent only while `respond` has actually run within the last 7 days (it records that in the state file whenever it runs with replies active, even if it then exits early); until then the one-way alerts keep working, so nothing is lost if the hook is not installed. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the two new entries exist; `hookbell doctor` checks this.
+When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (Slack gets the normal plain alert), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. They stay silent only while `respond` has actually run within the last 7 days (it records that in the state file whenever it runs with replies active, even if it then exits early); until then the one-way alerts keep working, so nothing is lost if the hook is not installed. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the new entries exist (the plugin needs version 0.2.0 or newer). For settings.json installs `hookbell doctor` checks the entries; for the plugin it only reports that the hooks are provided by the plugin, without inspecting them. Do not use both the plugin and `hookbell install` with replies on: two `respond` hooks would each post their own Telegram message, and dedupe does not apply to them. `doctor` flags this.
 
 ## Configuration
 
@@ -238,7 +238,7 @@ How the race with the terminal works:
 - The terminal dialog stays fully live. The `respond` hook runs at the same time, and whichever answer comes first wins.
 - Answer in the terminal: pressing No or Esc terminates the hook, which edits the Telegram message to "↩️ Answered in terminal" and removes the buttons. Pressing Yes lets the tool run; the `PostToolUse` hook (`tool-done`), or `PostToolUseFailure` if the tool fails, then tells the waiting hook, which does the same cleanup. As a fallback, the `finished` and `turn-start` hooks resolve every open request of their session, so a stale request never outlives the turn.
 - Answer on the phone: the message is edited ("✅ Allowed from phone 14:02"), the buttons disappear and the dialog in the terminal is dismissed.
-- Nobody answers within `replies.timeout`: the message is edited ("⌛ Timed out") and hookbell makes no decision, so the terminal dialog keeps waiting. **hookbell never allows anything on a timeout.**
+- Nobody answers within `replies.timeout`: the message is edited ("⌛ Timed out — answer in terminal") and hookbell makes no decision, so the terminal dialog keeps waiting. **hookbell never allows anything on a timeout.**
 - Nothing is printed on any error (Telegram down, bad config, rate limit, you are at the keyboard with `only_when_away`), so the terminal dialog is simply the only way to answer.
 - Several sessions can wait at once. Whichever waiting hook currently holds a lock file in the state directory long-polls Telegram for all of them and hands over when it finishes; the poll offset is kept in the state file so no tap is lost or replayed.
 - `noise.only_when_away` and the rate limit apply as for alerts; the dedupe window and minimum task duration do not, because a request blocks Claude.
@@ -331,9 +331,9 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 - **Replies are Telegram only.** Slack alerts are one-way.
 - **Windows and the terminal answer.** On Windows only `os.Interrupt` can be caught, so a `respond` hook that Claude Code terminates (you pressed No or Esc) cannot clean up. Its Telegram message may keep its buttons until the next hook or the request times out; a late tap answers "Expired" and does nothing. A Yes in the terminal is still detected by the `PostToolUse` and `PostToolUseFailure` hooks.
 - **Questions.** Multi-select questions and messages with several questions cannot be answered from the phone (the alert says so); neither can the free-text "Other" answer. Answer those in the terminal.
-- **Plans.** Approving from the phone always switches to `default` permission mode for the session, whatever mode you would pick in the terminal. Plan text is only shown at content level `full`, truncated to 300 characters.
+- **Plans.** Approving from the phone always switches to `default` permission mode for the session, whatever mode you would pick in the terminal. Plan text is shown only at content level `full`, in full up to the 3000-character review limit; a longer plan offers only Deny / Keep planning and must be approved in the terminal. The 300-character cut applies only to the one-way alert previews.
 - **Terminal answer detection.** For ordinary tools the `PostToolUse` and `PostToolUseFailure` hooks match the waiting request by session, tool name and a hash of the tool input. If Claude Code ever changes the input between the two hooks, the buttons stay until the timeout (a late tap is still harmless: the dialog is gone, and the decision is ignored).
-- **Wiring.** Replies need the new `PermissionRequest`, `PostToolUse` and `PostToolUseFailure` entries. With replies on but the entries missing, replies cannot work; the one-way permission, question and plan alerts keep being sent until `respond` has run (and again if it has not run for 7 days). `doctor` reports the missing entry as a failure and says when `respond` last ran.
+- **Wiring.** Replies need the new `PermissionRequest`, `PostToolUse` and `PostToolUseFailure` entries. With replies on but the entries missing, replies cannot work; the one-way permission, question and plan alerts keep being sent until `respond` has run (and again if it has not run for 7 days). For settings.json installs `doctor` reports a missing entry as a failure and says when `respond` last ran; for the plugin it cannot inspect the hooks.
 - Hook events and the notification message text are Claude Code's, and can change between versions.
 
 ## Roadmap
@@ -350,7 +350,7 @@ goreleaser release --snapshot --clean   # local snapshot build
 
 CI runs vet, tests with the race detector, lint and cross-compilation for all six targets. Idle detection and keychain access avoid cgo; releases are built with `CGO_ENABLED=0`. Homebrew and Scoop publishing are stubbed and disabled until binaries are signed.
 
-Troubleshooting: run `hookbell doctor` first. It checks the config, secrets, connectivity to each channel, idle detection, installed hooks (duplicates, `disableAllHooks`, managed settings), and prints the log and state locations. Then read the log, with `HOOKBELL_DEBUG=1` if needed.
+Troubleshooting: run `hookbell doctor` first. It checks the config, secrets, connectivity to each channel, idle detection, installed hooks (duplicates, `disableAllHooks`, managed settings), and prints the log and state locations. If replies never arrive, `doctor` also asks Telegram whether a webhook is set on the bot: a webhook makes `getUpdates` fail with a 409 conflict, so remove it with the Bot API `deleteWebhook` method. Then read the log, with `HOOKBELL_DEBUG=1` if needed.
 
 ## License
 

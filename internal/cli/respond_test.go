@@ -736,3 +736,36 @@ func TestRespondDoesNotRecordSeenWhenRepliesInactive(t *testing.T) {
 		t.Errorf("RespondSeen = %v with replies off", st.RespondSeen)
 	}
 }
+
+func TestInactiveRepliesDrainStdin(t *testing.T) {
+	setup(t, "") // replies disabled
+	payload := strings.Repeat("x", 600*1024)
+	for _, kind := range []string{"respond", "tool-done"} {
+		t.Run(kind, func(t *testing.T) {
+			r := strings.NewReader(payload)
+			var out, errb bytes.Buffer
+			start := time.Now()
+			if code := Run([]string{"hook", kind}, r, &out, &errb); code != 0 {
+				t.Fatalf("code %d", code)
+			}
+			if r.Len() != 0 {
+				t.Errorf("%d bytes left unread", r.Len())
+			}
+			if d := time.Since(start); d > 2*time.Second {
+				t.Errorf("took %s on a stdin at EOF", d)
+			}
+			if out.Len() != 0 {
+				t.Errorf("stdout %q", out.String())
+			}
+		})
+	}
+}
+
+func TestDrainInputNilAndCapped(t *testing.T) {
+	drainInput(nil)
+	r := strings.NewReader(strings.Repeat("y", 3<<20))
+	drainInput(r)
+	if left := r.Len(); left != 2<<20 {
+		t.Errorf("left %d, want exactly the 1 MiB cap consumed", left)
+	}
+}
