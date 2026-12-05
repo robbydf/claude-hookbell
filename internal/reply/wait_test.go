@@ -175,8 +175,10 @@ func (e *env) pending(t *testing.T, id string) state.PendingRequest {
 }
 
 func (e *env) waiter(id string, r state.PendingRequest) *Waiter {
-	return &Waiter{ID: id, Text: r.Text, Expires: r.Expires, Store: e.store, TG: e.f.notifier(), Disp: e.disp,
-		LockPath: filepath.Join(e.dir, PollerLockName), Log: e.log, Timing: fastTiming}
+	ch := &TelegramChannel{Store: e.store, TG: e.f.notifier(), Disp: e.disp, Log: e.log,
+		ChatID: r.ChatID, MessageID: r.MessageID, Text: r.Text}
+	return &Waiter{ID: id, Expires: r.Expires, Store: e.store, Channels: []Channel{ch},
+		LockDir: e.dir, Log: e.log, Timing: fastTiming}
 }
 
 func (e *env) logText() string {
@@ -474,7 +476,7 @@ func TestWaitCancelAfterAnswerKeepsAnswer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	w := e.waiter("abcdef", r)
-	w.TG = nil // no polling: only the finish race matters
+	w.Channels = nil // no polling: only the finish race matters
 	out := w.Wait(ctx)
 	if out.Resolved != state.ResolvedPhone || out.Answer == nil || out.Answer.Choice != "a" {
 		t.Fatalf("an accepted answer must win over cancellation: %+v", out)
@@ -615,7 +617,6 @@ func TestWaitClosingEditWhenRequestVanishes(t *testing.T) {
 	e := newEnv(t)
 	r := e.addPending(t, "abcdef", "permission", 7, time.Hour)
 	w := e.waiter("abcdef", r)
-	w.ChatID, w.MessageID = r.ChatID, r.MessageID
 	done := make(chan Outcome, 1)
 	go func() { done <- w.Wait(context.Background()) }()
 	time.Sleep(50 * time.Millisecond)
@@ -773,7 +774,7 @@ func TestPanicInDispatcherDoesNotEscape(t *testing.T) {
 	r := e.addPending(t, "abcdef", "permission", 7, 400*time.Millisecond)
 	e.f.tap(testUser, testChat, 7, "hb:abcdef:a")
 	w := e.waiter("abcdef", r)
-	w.Disp = &Dispatcher{Store: nil, TG: e.f.notifier(), ChatID: testChat, Allowed: []int64{testUser}, Log: e.log} // nil store panics
+	w.Channels[0].(*TelegramChannel).Disp = &Dispatcher{Store: nil, TG: e.f.notifier(), ChatID: testChat, Allowed: []int64{testUser}, Log: e.log} // nil store panics
 	out := w.Wait(context.Background())
 	if out.Resolved != state.ResolvedExpired {
 		t.Fatalf("outcome: %+v", out)

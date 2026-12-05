@@ -519,3 +519,64 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Errorf("example replies: %+v", cfg.Replies)
 	}
 }
+
+func TestSlackRepliesActiveAndAllowedUsers(t *testing.T) {
+	mk := func(mutate func(*Config)) Config {
+		c := Defaults()
+		c.Replies.Enabled = true
+		c.Channels.Slack = Slack{Enabled: true, Mode: "bot", Channel: "D123ABC", AllowedUserIDs: UserIDs{"U1ABC"}}
+		if mutate != nil {
+			mutate(&c)
+		}
+		return c
+	}
+	tests := []struct {
+		name   string
+		cfg    Config
+		active bool
+	}{
+		{"active", mk(nil), true},
+		{"replies off", mk(func(c *Config) { c.Replies.Enabled = false }), false},
+		{"slack off", mk(func(c *Config) { c.Channels.Slack.Enabled = false }), false},
+		{"webhook mode", mk(func(c *Config) { c.Channels.Slack.Mode = "webhook" }), false},
+		{"channel name", mk(func(c *Config) { c.Channels.Slack.Channel = "#general" }), false},
+		{"no users", mk(func(c *Config) { c.Channels.Slack.AllowedUserIDs = nil }), false},
+		{"garbage users", mk(func(c *Config) { c.Channels.Slack.AllowedUserIDs = UserIDs{"bob"} }), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.SlackRepliesActive(); got != tc.active {
+				t.Errorf("SlackRepliesActive = %v, want %v", got, tc.active)
+			}
+			if got := tc.cfg.RepliesActive(); got != tc.active {
+				t.Errorf("RepliesActive = %v, want %v", got, tc.active)
+			}
+		})
+	}
+	c := mk(func(c *Config) { c.Channels.Slack.AllowedUserIDs = UserIDs{" U1ABC ", "bad", "W2DEF"} })
+	if got := c.AllowedSlackUsers(); !reflect.DeepEqual(got, []string{"U1ABC", "W2DEF"}) {
+		t.Errorf("allowed = %v", got)
+	}
+}
+
+func TestSlackAllowedUserIDsLoad(t *testing.T) {
+	p := writeTOML(t, "[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C123ABC\"\nallowed_user_ids = [\"U1ABC\", \"U2DEF\"]\n")
+	cfg, err := LoadFrom(p, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual([]string(cfg.Channels.Slack.AllowedUserIDs), []string{"U1ABC", "U2DEF"}) {
+		t.Errorf("got %v", cfg.Channels.Slack.AllowedUserIDs)
+	}
+	cfg, err = LoadFrom(p, envMap(map[string]string{"HOOKBELL_SLACK_ALLOWED_USER_IDS": "U9XYZ"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual([]string(cfg.Channels.Slack.AllowedUserIDs), []string{"U9XYZ"}) {
+		t.Errorf("env: got %v", cfg.Channels.Slack.AllowedUserIDs)
+	}
+	bad := writeTOML(t, "[channels.slack]\nallowed_user_ids = [\"bob\"]\n")
+	if _, err := LoadFrom(bad, envMap(nil)); err == nil {
+		t.Error("invalid Slack user ID accepted by strict load")
+	}
+}

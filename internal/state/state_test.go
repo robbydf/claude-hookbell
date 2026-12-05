@@ -172,3 +172,62 @@ func TestRespondActive(t *testing.T) {
 		}
 	}
 }
+
+func TestPruneDropsSlackText(t *testing.T) {
+	s := Open(t.TempDir())
+	now := time.Now()
+	mk := func(id, res string, exp time.Time) PendingRequest {
+		return PendingRequest{ID: id, Created: now, Expires: exp, Resolved: res,
+			Slack: &SlackMessage{Channel: "C1", TS: "1.2", Blocks: []byte(`[{"type":"section"}]`), Fallback: "secret"}}
+	}
+	err := s.Update(func(st *State) error {
+		st.Pending["live01"] = mk("live01", "", now.Add(time.Hour))
+		st.Pending["res001"] = mk("res001", ResolvedTerminal, now.Add(time.Hour))
+		st.Pending["exp001"] = mk("exp001", "", now.Add(-time.Minute))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Read()
+	if !got.Pending["live01"].HasText() {
+		t.Error("live request lost its Slack text")
+	}
+	for _, id := range []string{"res001", "exp001"} {
+		if got.Pending[id].HasText() {
+			t.Errorf("%s kept Slack text", id)
+		}
+	}
+}
+
+func TestOldPendingJSONAndAnswerAllowed(t *testing.T) {
+	dir := t.TempDir()
+	old := `{"pending":{"abc123":{"id":"abc123","kind":"permission","chat_id":"5","message_id":"7","allowed_users":[5],"auth_chat_id":5,"answer":{"choice":"allow","by":5}}}}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := Open(dir).Read()
+	r := st.Pending["abc123"]
+	if r.Slack != nil || r.Answer == nil || r.Answer.Via() != ChannelTelegram || !r.AnswerAllowed() {
+		t.Fatalf("old state not read as telegram answer: %+v", r)
+	}
+	r.Answer.By = 6
+	if r.AnswerAllowed() {
+		t.Error("telegram answer from a user outside the request list allowed")
+	}
+	sl := PendingRequest{Slack: &SlackMessage{AllowedUsers: []string{"U1"}}, Answer: &Answer{Choice: "allow", ByID: "U1", Channel: ChannelSlack}}
+	if !sl.AnswerAllowed() {
+		t.Error("slack answer by listed user refused")
+	}
+	sl.Answer.ByID = "U2"
+	if sl.AnswerAllowed() {
+		t.Error("slack answer by unlisted user allowed")
+	}
+	sl.Answer.ByID = ""
+	if sl.AnswerAllowed() {
+		t.Error("slack answer without user allowed")
+	}
+	if (PendingRequest{Answer: &Answer{ByID: "U1", Channel: ChannelSlack}}).AnswerAllowed() {
+		t.Error("slack answer without slack message allowed")
+	}
+}

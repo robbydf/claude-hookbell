@@ -143,17 +143,9 @@ type Review struct {
 }
 
 // descriptionMax caps Claude's own description, which is only a hint.
-const descriptionMax = 200
+const descriptionMax = channel.DescriptionMax
 
-// oneLine collapses every whitespace run (newlines included) to one space and
-// caps the result, so text from Claude cannot fake extra lines.
-func oneLine(s string, max int) string {
-	s = strings.Join(strings.Fields(channel.Sanitize(s)), " ")
-	if max > 0 {
-		s = channel.Truncate(s, max)
-	}
-	return s
-}
+func oneLine(s string, max int) string { return channel.OneLine(s, max) }
 
 // SendOptions customises SendWith.
 type SendOptions struct {

@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os/signal"
 	"strconv"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,7 +27,7 @@ const (
 	kindToolDone = "tool-done" // PostToolUse hook: the terminal answered
 )
 
-// sendOthers delivers the plain alert to the non-Telegram channels; tests
+// sendOthers delivers the plain alert to the channels that take no part in replies; tests
 // replace it to inject failures.
 var sendOthers = sendAll
 
@@ -55,12 +57,6 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	if !cfg.RepliesActive() {
 		drainInput(stdin)
 		log.Debug("replies not active")
-		return nil
-	}
-	chatID, ok := cfg.ChatIDInt()
-	if !ok {
-		drainInput(stdin)
-		log.Error("replies need a numeric channels.telegram.chat_id")
 		return nil
 	}
 	st := replyStore(cfg, log)
@@ -138,19 +134,36 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Error("http client (check ca_bundle)", "err", err)
 		return nil
 	}
-	tg, err := buildTelegram(cfg, secretStore(), lhc)
-	if err != nil {
-		scancel()
-		log.Error("telegram", "err", err)
-		return nil
+
+	// Which channels can take part in replies: those that are configured for
+	// it and whose secrets resolve. Every other enabled channel gets the plain
+	// alert.
+	var tg *telegram.Notifier
+	var chatID int64
+	if cfg.TelegramRepliesActive() {
+		chatID, _ = cfg.ChatIDInt()
+		if tg, err = buildTelegram(cfg, secretStore(), lhc); err != nil {
+			log.Error("telegram", "err", err)
+			tg = nil
+		}
 	}
+	var sl *slackReply
+	if cfg.SlackRepliesActive() {
+		if sl, err = newSlackReply(cfg, secretStore(), st, hc, lhc, log); err != nil {
+			log.Error("slack replies unavailable; sending the plain alert", "err", err)
+			sl = nil
+		}
+	}
+	// With neither channel usable (a missing secret, say) every enabled
+	// channel gets the plain alert below and nothing waits.
 
 	// Other channels get the plain alert, concurrently.
 	var others []string
 	for _, n := range enabledChannels(cfg) {
-		if n != "telegram" {
-			others = append(others, n)
+		if (n == "telegram" && tg != nil) || (n == "slack" && sl != nil) {
+			continue
 		}
+		others = append(others, n)
 	}
 	otherDone := make(chan struct{})
 	var otherRes []sendResult
@@ -169,10 +182,6 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		}
 	}()
 
-	lvl, err := channel.ParseLevel(cfg.LevelFor("telegram"))
-	if err != nil {
-		lvl = channel.LevelMinimal
-	}
 	var id string
 	if err := st.Update(func(s *state.State) error {
 		id = reply.ReserveID(s, now)
@@ -183,34 +192,67 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Error("reserve request id", "err", err)
 		return nil
 	}
-	primary, fallback := telegramMessage(a, in, kind, lvl, id)
-	tctx, tcancel := context.WithTimeout(sctx, cfg.General.HTTPTimeout.D())
-	ref, text, serr := tg.SendWith(tctx, primary.alert, lvl, primary.opts)
-	interactive := primary.interactive
-	if errors.Is(serr, telegram.ErrTooLong) || telegram.IsTooLong(serr) {
-		ref, text, serr = tg.SendWith(tctx, fallback.alert, lvl, fallback.opts)
-		interactive = fallback.interactive
+
+	// The interactive messages go out concurrently.
+	var tgSent, slSent replySent
+	var sendWG sync.WaitGroup
+	if tg != nil {
+		sendWG.Add(1)
+		go func() {
+			defer sendWG.Done()
+			defer func() {
+				if p := recover(); p != nil {
+					log.Error("panic sending to telegram", "panic", fmt.Sprint(p))
+					tgSent = replySent{err: errors.New("panic")}
+				}
+			}()
+			tgSent = sendTelegramReply(sctx, cfg, log, tg, a, in, kind, id)
+		}()
 	}
-	tcancel()
+	if sl != nil {
+		sendWG.Add(1)
+		go func() {
+			defer sendWG.Done()
+			defer func() {
+				if p := recover(); p != nil {
+					log.Error("panic sending to slack", "panic", fmt.Sprint(p))
+					slSent = replySent{err: errors.New("panic")}
+				}
+			}()
+			slSent = sl.send(sctx, cfg, log, a, in, kind, id)
+		}()
+	}
+	sendWG.Wait()
+
 	var recs []state.MessageRecord
-	if serr != nil {
-		log.Error("send failed", "channel", "telegram", "kind", string(kind), "err", serr)
-	} else {
-		recs = append(recs, messageRecord(a, ref))
+	for _, s := range []replySent{tgSent, slSent} {
+		if s.sent {
+			recs = append(recs, messageRecord(a, s.ref))
+		}
 	}
 
 	req := state.PendingRequest{
 		ID: id, SessionID: in.SessionID, Kind: string(kind), Tool: in.ToolName,
 		InputHash: reply.InputHash(in.ToolInput), Created: now, Expires: now.Add(cfg.Replies.Timeout.D()),
-		ChatID: ref.ChatID, MessageID: ref.MessageID, Text: text,
-		AllowedUsers: cfg.AllowedTelegramUsers(), AuthChatID: chatID,
 	}
-	if kind == event.KindQuestion {
-		if interactive {
-			req.Options = len(primary.opts.Keyboard)
-		}
+	var channels []reply.Channel
+	if tgSent.waiting() {
+		req.ChatID, req.MessageID, req.Text = tgSent.ref.ChatID, tgSent.ref.MessageID, tgSent.text
+		req.AllowedUsers, req.AuthChatID = cfg.AllowedTelegramUsers(), chatID
+		req.Options = tgSent.options
+		channels = append(channels, &reply.TelegramChannel{
+			Store: st, TG: tg, Log: log, ChatID: req.ChatID, MessageID: req.MessageID, Text: req.Text,
+			Disp: &reply.Dispatcher{Store: st, TG: tg, ChatID: chatID, Allowed: cfg.AllowedTelegramUsers(), Log: log},
+		})
 	}
-	waiting := serr == nil && interactive
+	if slSent.waiting() {
+		req.Slack = &state.SlackMessage{Channel: slSent.ref.ChatID, TS: slSent.ref.MessageID,
+			Blocks: slSent.blocks, Fallback: slSent.text, AuthChannel: cfg.Channels.Slack.Channel,
+			AllowedUsers: cfg.AllowedSlackUsers()}
+		req.Options = slSent.options
+		channels = append(channels, sl.channel(log, req.Slack, cfg))
+	}
+	waiting := len(channels) > 0
 	// The ID was reserved with a placeholder: fill it in, or drop it.
 	if err := st.Update(func(s *state.State) error {
 		if waiting {
@@ -246,11 +288,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		return nil
 	}
 
-	w := &reply.Waiter{
-		ID: id, Text: text, Expires: req.Expires, ChatID: req.ChatID, MessageID: req.MessageID, Store: st, TG: tg, Log: log, Timing: replyTiming,
-		LockPath: reply.LockPathIn(st.Path()),
-		Disp:     &reply.Dispatcher{Store: st, TG: tg, ChatID: chatID, Allowed: cfg.AllowedTelegramUsers(), Log: log},
-	}
+	w := &reply.Waiter{ID: id, Expires: req.Expires, Channels: channels, Store: st, LockDir: st.Path(), Log: log, Timing: replyTiming}
 	out := w.Wait(ctx)
 	log.Debug("reply wait ended", "id", id, "resolved", out.Resolved)
 	if out.Resolved != state.ResolvedPhone || out.Answer == nil {
@@ -261,8 +299,45 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Error("build decision", "id", id, "err", err)
 		return nil
 	}
-	log.Info("decision emitted", "id", id, "choice", out.Answer.Choice)
+	log.Info("decision emitted", "id", id, "choice", out.Answer.Choice, "channel", out.Answer.Via())
 	return dec
+}
+
+// replySent is the outcome of sending a request's message to one channel.
+type replySent struct {
+	ref         channel.MessageRef
+	text        string          // the sent text (Telegram HTML) or fallback text (Slack)
+	blocks      json.RawMessage // Slack only
+	options     int             // number of answer buttons of a question
+	interactive bool            // whether a phone answer can come back
+	sent        bool
+	err         error
+}
+
+// waiting reports whether the message is on the channel and can be answered.
+func (s replySent) waiting() bool { return s.sent && s.interactive }
+
+// sendTelegramReply sends the request's message to Telegram, falling back to
+// the deny-only form when the review does not fit one message.
+func sendTelegramReply(ctx context.Context, cfg config.Config, log *logx.Logger, tg *telegram.Notifier, a event.Alert, in event.HookInput, kind event.Kind, id string) replySent {
+	lvl, err := channel.ParseLevel(cfg.LevelFor("telegram"))
+	if err != nil {
+		lvl = channel.LevelMinimal
+	}
+	primary, fallback := telegramMessage(a, in, kind, lvl, id)
+	tctx, tcancel := context.WithTimeout(ctx, cfg.General.HTTPTimeout.D())
+	defer tcancel()
+	ref, text, serr := tg.SendWith(tctx, primary.alert, lvl, primary.opts)
+	plan := primary
+	if errors.Is(serr, telegram.ErrTooLong) || telegram.IsTooLong(serr) {
+		ref, text, serr = tg.SendWith(tctx, fallback.alert, lvl, fallback.opts)
+		plan = fallback
+	}
+	if serr != nil {
+		log.Error("send failed", "channel", "telegram", "kind", string(kind), "err", serr)
+		return replySent{err: serr}
+	}
+	return replySent{ref: ref, text: text, options: len(plan.opts.Keyboard), interactive: plan.interactive, sent: true}
 }
 
 // replyPlan is one way to send a request to Telegram.
@@ -274,10 +349,13 @@ type replyPlan struct {
 
 // Footers of messages that offer no approval.
 const (
-	footerNeedFull = `Set content_level = "full" for Telegram to approve from your phone`
 	footerTooLong  = "Too long to review here — approve in the terminal"
 	footerTerminal = "Answer in the terminal"
 )
+
+func footerNeedFull(channelName string) string {
+	return `Set content_level = "full" for ` + channelName + ` to approve from your phone`
+}
 
 // maxButtonLabel is how many runes of an option label fit on its button.
 const maxButtonLabel = 40
@@ -305,7 +383,7 @@ func telegramMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl cha
 		}
 		fallback = safe(footerTooLong)
 		if lvl != channel.LevelFull {
-			p := safe(footerNeedFull)
+			p := safe(footerNeedFull("Telegram"))
 			return p, p
 		}
 		rv, ok := reply.Reviewable(in.ToolName, in.ToolInput)

@@ -84,9 +84,9 @@ func (d *Dispatcher) Handle(ctx context.Context, cb telegram.Callback) (accepted
 		case !optionInRange(r, choice):
 			toast = toastDenied
 		default:
-			r.Answer = &state.Answer{Choice: choice, By: cb.FromID, At: now}
+			r.Answer = &state.Answer{Choice: choice, By: cb.FromID, At: now, Channel: state.ChannelTelegram}
 			job = &editJob{r.ChatID, r.MessageID, telegram.Closing(r.Text, ResultLine(r.Kind, choice, now))}
-			r.Text = ""
+			r.DropText()
 			kind, tool, session, inputHash = r.Kind, r.Tool, r.SessionID, r.InputHash
 			toast = Toast(r.Kind, choice)
 			s.Pending[id] = r

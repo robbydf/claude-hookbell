@@ -170,3 +170,17 @@ func Shrink(r Rendered) (Rendered, bool) {
 	*best = Truncate(*best, bl/2)
 	return r, true
 }
+
+// DescriptionMax caps Claude's own description of an action, which is only a hint.
+const DescriptionMax = 200
+
+// OneLine collapses every whitespace run (newlines included) to one space,
+// strips what Sanitize strips and caps the result at max runes (0 = no cap),
+// so text from Claude cannot fake extra lines.
+func OneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(Sanitize(s)), " ")
+	if max > 0 {
+		s = Truncate(s, max)
+	}
+	return s
+}

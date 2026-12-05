@@ -4,7 +4,8 @@
 //
 //	HOOKBELL_NO_DETACH=1         deliver inline instead of re-exec'ing a detached child
 //	HOOKBELL_DEBUG=1             write debug lines to the log file
-//	HOOKBELL_SLACK_API_URL       override the Slack Web API base URL (loopback hosts only)
+//	HOOKBELL_SLACK_API_URL       override the Slack Web API base URL (loopback hosts only); a
+//	                             loopback Socket Mode URL is accepted along with it
 //	HOOKBELL_TELEGRAM_API_URL    override the Telegram Bot API base URL (loopback hosts only)
 package cli
 
@@ -106,7 +107,7 @@ func logIgnoredOverrides(log *logx.Logger) {
 
 func slackOpts() []slack.Option {
 	if u, ok := apiOverride(envSlackAPI); ok {
-		return []slack.Option{slack.WithBaseURL(u)}
+		return []slack.Option{slack.WithBaseURL(u), slack.WithLoopbackSocket()}
 	}
 	return nil
 }

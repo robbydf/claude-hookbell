@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/gofrs/flock"
@@ -38,11 +39,43 @@ type MessageRecord struct {
 	Time      time.Time `json:"time"`
 }
 
+// Channel names used in Answer.Channel.
+const (
+	ChannelTelegram = "telegram"
+	ChannelSlack    = "slack"
+)
+
 // Answer is a phone reply accepted for a pending request.
 type Answer struct {
 	Choice string    `json:"choice"`
-	By     int64     `json:"by"` // Telegram user ID
+	By     int64     `json:"by"`              // Telegram user ID (Channel telegram)
+	ByID   string    `json:"by_id,omitempty"` // Slack user ID (Channel slack)
 	At     time.Time `json:"at"`
+	// Channel is where the answer came from: ChannelTelegram or ChannelSlack.
+	// Empty means Telegram (answers written before Slack existed).
+	Channel string `json:"channel,omitempty"`
+}
+
+// Via returns the channel the answer came from.
+func (a Answer) Via() string {
+	if a.Channel == "" {
+		return ChannelTelegram
+	}
+	return a.Channel
+}
+
+// SlackMessage is the Slack half of a pending request: the message that was
+// sent, and the authorization of the process that sent it. A tap is accepted
+// only from a user in AllowedUsers, in AuthChannel, on the message Channel/TS.
+// Blocks (the sent Block Kit message, kept so any process can edit it) and
+// Fallback are cleared once the request is resolved.
+type SlackMessage struct {
+	Channel      string          `json:"channel"` // channel ID of the sent message (from the API response)
+	TS           string          `json:"ts"`
+	Blocks       json.RawMessage `json:"blocks,omitempty"`
+	Fallback     string          `json:"fallback,omitempty"`
+	AuthChannel  string          `json:"auth_channel"` // the configured channel
+	AllowedUsers []string        `json:"allowed_users,omitempty"`
 }
 
 // Request resolutions.
@@ -76,6 +109,41 @@ type PendingRequest struct {
 	AuthChatID   int64   `json:"auth_chat_id,omitempty"`
 	Answer       *Answer `json:"answer,omitempty"`
 	Resolved     string  `json:"resolved,omitempty"` // "", phone, terminal or expired
+
+	// Slack is the request's Slack message; nil when it was not sent there.
+	// The Telegram fields above are empty when it was not sent to Telegram.
+	Slack *SlackMessage `json:"slack,omitempty"`
+}
+
+// DropText forgets the stored message bodies, which are kept only while a tap
+// can still be accepted.
+func (r *PendingRequest) DropText() {
+	r.Text = ""
+	if r.Slack != nil {
+		r.Slack.Blocks, r.Slack.Fallback = nil, ""
+	}
+}
+
+// HasText reports whether any message body is still stored.
+func (r PendingRequest) HasText() bool {
+	return r.Text != "" || (r.Slack != nil && (len(r.Slack.Blocks) > 0 || r.Slack.Fallback != ""))
+}
+
+// AnswerAllowed reports whether the stored answer comes from a user that the
+// request itself allows. Only the dispatcher writes answers, and it checks the
+// request's own list; anything else was written by hand.
+func (r PendingRequest) AnswerAllowed() bool {
+	a := r.Answer
+	if a == nil {
+		return false
+	}
+	switch a.Via() {
+	case ChannelTelegram:
+		return slices.Contains(r.AllowedUsers, a.By)
+	case ChannelSlack:
+		return r.Slack != nil && a.ByID != "" && slices.Contains(r.Slack.AllowedUsers, a.ByID)
+	}
+	return false
 }
 
 // State is the persisted document.
@@ -149,8 +217,8 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 		}
 		// The message text is kept only while a tap can still be accepted; a
 		// request whose hook was killed before it cleaned up must not keep it.
-		if p.Text != "" && (p.Resolved != "" || !now.Before(p.Expires)) {
-			p.Text = ""
+		if p.HasText() && (p.Resolved != "" || !now.Before(p.Expires)) {
+			p.DropText()
 			s.Pending[k] = p
 		}
 	}

@@ -146,7 +146,7 @@ func fastReplies(t *testing.T) {
 	t.Helper()
 	old := replyTiming
 	replyTiming = reply.Timing{Tick: 10 * time.Millisecond, PollTimeout: 1, PollGap: 5 * time.Millisecond,
-		ErrBackoff: 10 * time.Millisecond, ConflictBackoff: 10 * time.Millisecond}
+		ErrBackoff: 10 * time.Millisecond, ConflictBackoff: 10 * time.Millisecond, SocketBackoff: 10 * time.Millisecond}
 	t.Cleanup(func() { replyTiming = old })
 }
 

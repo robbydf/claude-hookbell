@@ -87,3 +87,14 @@ func TestConcurrentWrites(t *testing.T) {
 		t.Errorf("lines = %d", n)
 	}
 }
+
+func TestRedactSlackAppTokenAndTicket(t *testing.T) {
+	in := "tok xapp-1-A0TEST-123456-secretvalue dial wss://wss-primary.slack.com/link/?ticket=TICKETSECRET&app_id=A1 " +
+		`Get "https://wss.slack.com/link?ticket=ABC123": EOF`
+	out := Redact(in)
+	for _, bad := range []string{"xapp-", "secretvalue", "TICKETSECRET", "ABC123"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("%q still in %q", bad, out)
+		}
+	}
+}

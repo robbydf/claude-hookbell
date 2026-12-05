@@ -2,22 +2,25 @@ package reply
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
+	"sync"
 	"time"
 
-	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
+	"github.com/gofrs/flock"
+
 	"github.com/robbydf/claude-hookbell/internal/logx"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
 
-// PollerLockName is the lock file (in the state directory) held by the one
-// process that is currently long-polling Telegram.
-const PollerLockName = "telegram-poller.lock"
+// Lock files (in the state directory), each held by the one process that is
+// currently receiving taps for that channel: long-polling Telegram, or holding
+// the Slack Socket Mode connection.
+const (
+	PollerLockName = "telegram-poller.lock"
+	SlackLockName  = "slack-poller.lock"
+)
 
 // cleanupTimeout bounds the closing message edit, and stopWait the wait for
 // the poll goroutine. Claude Code may SIGKILL a hook shortly after SIGTERM,
@@ -35,6 +38,7 @@ type Timing struct {
 	ErrBackoff      time.Duration // after a poll error
 	ConflictBackoff time.Duration // after HTTP 409 (another getUpdates consumer)
 	MinPollInterval time.Duration // least time between the starts of two getUpdates calls
+	SocketBackoff   time.Duration // first wait before reconnecting Slack Socket Mode (0 = 1s)
 }
 
 // DefaultTiming is the production timing.
@@ -50,23 +54,23 @@ type Outcome struct {
 }
 
 // Waiter waits for the answer to one pending request that is already stored in
-// state, and takes part in polling Telegram on behalf of all waiting requests.
+// state, and takes part in receiving taps (for every channel whose lock this
+// process can take) on behalf of all waiting requests.
 type Waiter struct {
 	ID      string
-	Text    string // the sent message (HTML), for the closing edit
 	Expires time.Time
 
-	// ChatID and MessageID address the sent message, so the closing edit works
-	// even when the request has vanished from state.
-	ChatID, MessageID string
+	// Channels are the channels the request's message was sent to. Each holds
+	// what it needs to edit that message even when the request has vanished
+	// from state.
+	Channels []Channel
 
-	Store    *state.Store
-	TG       *telegram.Notifier
-	Disp     *Dispatcher
-	LockPath string
-	Log      *logx.Logger
-	Timing   Timing
-	Now      func() time.Time // time.Now when nil
+	Store *state.Store
+	// LockDir is the directory of the leadership lock files.
+	LockDir string
+	Log     *logx.Logger
+	Timing  Timing
+	Now     func() time.Time // time.Now when nil
 }
 
 func (w *Waiter) now() time.Time {
@@ -91,15 +95,26 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 	if t.Tick <= 0 {
 		t = DefaultTiming()
 	}
-	lock := state.NewLock(w.LockPath)
+	_ = os.MkdirAll(w.LockDir, 0o700)
 	wake := make(chan struct{}, 1)
-	var p poller
-	// stopPoll aborts the long-poll at once and waits a bounded time for the
-	// goroutine; the lock is released only when it really ended (the process
-	// is about to exit otherwise, which releases it too).
+	leads := make([]*lead, len(w.Channels))
+	for i, ch := range w.Channels {
+		leads[i] = &lead{ch: ch, lock: state.NewLock(filepath.Join(w.LockDir, ch.LockName()))}
+	}
+	abortAll := func() {
+		for _, l := range leads {
+			l.p.abort()
+		}
+	}
+	// stopPoll aborts every receiver at once and waits a bounded time for each
+	// goroutine; a lock is released only when its goroutine really ended (the
+	// process is about to exit otherwise, which releases it too).
 	stopPoll := func() {
-		if p.stop(stopWait) {
-			_ = lock.Unlock()
+		abortAll()
+		for _, l := range leads {
+			if l.p.stop(stopWait) {
+				_ = l.lock.Unlock()
+			}
 		}
 	}
 	defer stopPoll()
@@ -110,22 +125,26 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 	defer tick.Stop()
 
 	for {
-		if !p.running() && w.TG != nil {
-			if ok, err := lock.TryLock(); err != nil {
-				w.Log.Debug("poller lock", "err", err)
+		for _, l := range leads {
+			if l.p.running() {
+				continue
+			}
+			if ok, err := l.lock.TryLock(); err != nil {
+				w.Log.Debug("poller lock", "channel", l.ch.Name(), "err", err)
 			} else if ok {
-				p.start(context.WithoutCancel(ctx), func(pctx context.Context) { w.poll(pctx, t, wake) })
+				ch := l.ch
+				l.p.start(context.WithoutCancel(ctx), func(pctx context.Context) { ch.Lead(pctx, t, wake) })
 			}
 		}
 		if out, done := w.check(); done {
-			p.abort()
+			abortAll()
 			w.cleanup(out)
 			stopPoll()
 			return out
 		}
 		if w.expired() {
 			out := w.finish(state.ResolvedExpired)
-			p.abort()
+			abortAll()
 			w.cleanup(out)
 			stopPoll()
 			return out
@@ -141,14 +160,21 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 		case <-tick.C:
 			continue
 		}
-		// Abort the poll before the edit (so nothing else competes for the
-		// short time Claude may leave us after a signal) and wait for the
-		// goroutine only afterwards.
-		p.abort()
+		// Abort the receivers before the edits (so nothing else competes for
+		// the short time Claude may leave us after a signal) and wait for the
+		// goroutines only afterwards.
+		abortAll()
 		w.cleanup(out)
 		stopPoll()
 		return out
 	}
+}
+
+// lead is one channel's receiver and its leadership lock.
+type lead struct {
+	ch   Channel
+	lock *flock.Flock
+	p    poller
 }
 
 // poller runs the long-polling goroutine while this process holds the lock.
@@ -226,10 +252,10 @@ func (w *Waiter) finish(how string) Outcome {
 			out = Outcome{}
 			return nil
 		}
-		if r.Answer != nil && !slices.Contains(r.AllowedUsers, r.Answer.By) {
+		if r.Answer != nil && !r.AnswerAllowed() {
 			// Only the dispatcher writes answers, and it checks the request's
 			// own list. Anything else was written by hand.
-			w.Log.Error("ignoring answer from a user the request does not allow", "id", w.ID, "user", r.Answer.By)
+			w.Log.Error("ignoring answer from a user the request does not allow", "id", w.ID, "channel", r.Answer.Via())
 			r.Answer = nil
 			if how == state.ResolvedPhone {
 				how = state.ResolvedTerminal
@@ -245,7 +271,7 @@ func (w *Waiter) finish(how string) Outcome {
 			r.Resolved = how
 			out = Outcome{Resolved: how}
 		}
-		r.Text = ""
+		r.DropText()
 		s.Pending[w.ID] = r
 		return nil
 	})
@@ -256,114 +282,56 @@ func (w *Waiter) finish(how string) Outcome {
 	return out
 }
 
-// cleanup edits the message for outcomes the waiter owns (a request that
-// vanished from state counts as answered elsewhere). A phone answer was
-// already edited by the dispatcher.
+// cleanup edits the messages for outcomes the waiter owns (a request that
+// vanished from state counts as answered elsewhere): every channel's message
+// gets the same closing line. After a phone answer the dispatcher already
+// edited the message of the channel that was answered; the other channels'
+// messages are closed here with the channel the answer came from.
 func (w *Waiter) cleanup(out Outcome) {
-	var line string
+	lines := make([]string, len(w.Channels))
 	switch out.Resolved {
 	case state.ResolvedTerminal, "": // "": the request vanished from state
-		line = LineTerminal
+		for i := range lines {
+			lines[i] = LineTerminal
+		}
 	case state.ResolvedExpired:
-		line = LineExpired
+		for i := range lines {
+			lines[i] = LineExpired
+		}
+	case state.ResolvedPhone:
+		if out.Answer == nil {
+			return
+		}
+		via := out.Answer.Via()
+		for i, ch := range w.Channels {
+			if ch.Name() != via {
+				lines[i] = LineAnsweredOn(via)
+			}
+		}
 	default:
 		return
 	}
-	if w.TG == nil || w.Disp == nil {
-		return
-	}
-	chatID, messageID := w.ChatID, w.MessageID
-	if chatID == "" || messageID == "" {
-		snap, err := w.Store.Read()
-		if err != nil {
-			return
-		}
-		r, ok := snap.Pending[w.ID]
-		if !ok {
-			return
-		}
-		chatID, messageID = r.ChatID, r.MessageID
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	if err := w.TG.EditMessage(ctx, chatID, messageID, telegram.Closing(w.Text, line)); err != nil {
-		w.Log.Error("edit message", "id", w.ID, "err", err)
-	}
-}
-
-// poll long-polls Telegram until ctx is cancelled, dispatching every tap and
-// persisting the offset after each batch so another process can take over.
-func (w *Waiter) poll(ctx context.Context, t Timing, wake chan<- struct{}) {
-	defer func() {
-		if r := recover(); r != nil {
-			w.Log.Error("panic in telegram poller", "panic", fmt.Sprint(r))
-		}
-	}()
-	bot := w.TG.BotID()
-	for ctx.Err() == nil {
-		snap, err := w.Store.Read()
-		if err != nil {
-			w.Log.Error("read state", "err", err)
-			sleep(ctx, t.ErrBackoff)
+	var wg sync.WaitGroup
+	for i, ch := range w.Channels {
+		if lines[i] == "" {
 			continue
 		}
-		off := snap.TelegramOffset
-		if snap.TelegramBotID != bot {
-			off = 0 // the stored offset belongs to another bot
-		}
-		started := time.Now()
-		cbs, next, err := w.TG.GetCallbacks(ctx, off, t.PollTimeout)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			var ae *telegram.APIError
-			if errors.As(err, &ae) && ae.Status == http.StatusConflict {
-				w.Log.Error("telegram getUpdates conflict (another consumer or a webhook is set)", "err", err)
-				sleep(ctx, t.ConflictBackoff)
-				continue
-			}
-			w.Log.Error("telegram getUpdates", "err", err)
-			sleep(ctx, t.ErrBackoff)
-			continue
-		}
-		for _, cb := range cbs {
-			w.handle(ctx, cb)
-		}
-		if next > off || snap.TelegramBotID != bot {
-			err := w.Store.Update(func(s *state.State) error {
-				if s.TelegramBotID != bot {
-					s.TelegramBotID, s.TelegramOffset = bot, next
-				} else if next > s.TelegramOffset {
-					s.TelegramOffset = next
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					w.Log.Error("panic editing a message", "panic", fmt.Sprint(r))
 				}
-				return nil
-			})
-			if err != nil {
-				w.Log.Error("persist offset", "err", err)
+			}()
+			if err := ch.Close(ctx, lines[i]); err != nil {
+				w.Log.Error("edit message", "id", w.ID, "channel", ch.Name(), "err", err)
 			}
-		}
-		if len(cbs) > 0 {
-			select {
-			case wake <- struct{}{}:
-			default:
-			}
-		}
-		sleep(ctx, t.PollGap)
-		// A getUpdates that returns at once (a proxy, a misbehaving server)
-		// must not turn the loop into a busy one.
-		sleep(ctx, t.MinPollInterval-time.Since(started))
+		}()
 	}
-}
-
-// handle dispatches one tap; a panic costs that tap only.
-func (w *Waiter) handle(ctx context.Context, cb telegram.Callback) {
-	defer func() {
-		if r := recover(); r != nil {
-			w.Log.Error("panic handling a tap", "panic", fmt.Sprint(r))
-		}
-	}()
-	w.Disp.Handle(ctx, cb)
+	wg.Wait()
 }
 
 func sleep(ctx context.Context, d time.Duration) {
@@ -374,11 +342,4 @@ func sleep(ctx context.Context, d time.Duration) {
 	case <-ctx.Done():
 	case <-time.After(d):
 	}
-}
-
-// LockPathIn returns the poller lock path inside the state directory dir,
-// creating the directory.
-func LockPathIn(dir string) string {
-	_ = os.MkdirAll(dir, 0o700)
-	return filepath.Join(dir, PollerLockName)
 }

@@ -116,6 +116,8 @@ func (l *Logger) rotate() {
 
 var tokenPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`xox[a-z]-[A-Za-z0-9-]+`),
+	regexp.MustCompile(`xapp-[A-Za-z0-9-]+`),
+	regexp.MustCompile(`(?:wss?|https?)://[^\s"']*ticket=[^\s"'&]*`),
 	regexp.MustCompile(`hooks\.slack\.com/services/[A-Za-z0-9/_-]+`),
 	regexp.MustCompile(`bot\d+:[A-Za-z0-9_-]+`),
 }

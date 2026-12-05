@@ -385,7 +385,7 @@ func Decision(kind event.Kind, input json.RawMessage, choice string) ([]byte, er
 	return json.Marshal(out)
 }
 
-// ResultLine is the line appended to the Telegram message after a phone
+// ResultLine is the line appended to the message after a phone
 // answer (plain text; the caller escapes it).
 func ResultLine(kind, choice string, at time.Time) string {
 	hm := at.Format("15:04")
@@ -449,7 +449,7 @@ func MarkTerminal(s *state.State, sessionID, tool, inputHash string, now time.Ti
 		return "", false
 	}
 	best.Resolved = state.ResolvedTerminal
-	best.Text = ""
+	best.DropText()
 	s.Pending[best.ID] = *best
 	return best.ID, true
 }
@@ -469,7 +469,7 @@ func ResolveSession(s *state.State, sessionID string, now time.Time) []string {
 			continue
 		}
 		r.Resolved = state.ResolvedTerminal
-		r.Text = ""
+		r.DropText()
 		s.Pending[id] = r
 		ids = append(ids, id)
 	}

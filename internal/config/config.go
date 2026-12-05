@@ -21,6 +21,7 @@
 //	HOOKBELL_SLACK_MODE             bot | webhook
 //	HOOKBELL_SLACK_CHANNEL          channel or DM ID
 //	HOOKBELL_SLACK_CONTENT_LEVEL    per-channel level override
+//	HOOKBELL_SLACK_ALLOWED_USER_IDS comma-separated Slack member IDs (U... / W...)
 //	HOOKBELL_TELEGRAM_ENABLED       true/false
 //	HOOKBELL_TELEGRAM_CHAT_ID       chat ID
 //	HOOKBELL_TELEGRAM_CONTENT_LEVEL per-channel level override
@@ -35,6 +36,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -103,7 +105,7 @@ type Config struct {
 	Replies  Replies  `toml:"replies"`
 }
 
-// Replies configures two-way replies (Telegram only).
+// Replies configures two-way replies (Telegram and Slack bot mode).
 type Replies struct {
 	Enabled bool     `toml:"enabled"`
 	Timeout Duration `toml:"timeout"` // how long a hook waits for a phone answer
@@ -166,12 +168,13 @@ type Channels struct {
 	Telegram Telegram `toml:"telegram"`
 }
 
-// Slack settings. The token or webhook URL live in the secret store.
+// Slack settings. The tokens or webhook URL live in the secret store.
 type Slack struct {
-	Enabled      bool   `toml:"enabled"`
-	Mode         string `toml:"mode"`    // bot | webhook
-	Channel      string `toml:"channel"` // bot mode: DM or channel ID
-	ContentLevel string `toml:"content_level"`
+	Enabled        bool    `toml:"enabled"`
+	Mode           string  `toml:"mode"`    // bot | webhook
+	Channel        string  `toml:"channel"` // bot mode: DM or channel ID
+	ContentLevel   string  `toml:"content_level"`
+	AllowedUserIDs UserIDs `toml:"allowed_user_ids,omitempty"` // Slack member IDs who may answer from the phone
 }
 
 // ChatID is a Telegram chat id. It is written as a TOML string or integer
@@ -263,10 +266,38 @@ func (c Config) AllowedTelegramUsers() []int64 {
 	return nil
 }
 
-// RepliesActive reports whether two-way replies are in effect: enabled,
-// Telegram enabled with a numeric chat ID (taps are matched against it), and
-// at least one user allowed to answer.
-func (c Config) RepliesActive() bool {
+var (
+	slackUserRE    = regexp.MustCompile(`^[UW][A-Z0-9]+$`)
+	slackChannelRE = regexp.MustCompile(`^[CGD][A-Z0-9]+$`)
+)
+
+// ValidSlackUserID reports whether s looks like a Slack member ID (U... or W...).
+func ValidSlackUserID(s string) bool { return slackUserRE.MatchString(s) }
+
+// ValidSlackChannelID reports whether s looks like a Slack conversation ID
+// (C... public channel, G... private channel, D... direct message). Taps are
+// matched against the ID of the message's channel, so a channel name does not
+// work for replies.
+func ValidSlackChannelID(s string) bool { return slackChannelRE.MatchString(s) }
+
+// AllowedSlackUsers returns the Slack member IDs allowed to answer from the
+// phone. Unlike Telegram there is no default: a member ID cannot be derived
+// from the channel, so the list must be explicit (init writes it for a DM).
+// Entries that are not member IDs are ignored.
+func (c Config) AllowedSlackUsers() []string {
+	var out []string
+	for _, s := range c.Channels.Slack.AllowedUserIDs {
+		if s = strings.TrimSpace(s); ValidSlackUserID(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// TelegramRepliesActive reports whether Telegram takes part in two-way
+// replies: replies enabled, Telegram enabled with a numeric chat ID (taps are
+// matched against it), and at least one user allowed to answer.
+func (c Config) TelegramRepliesActive() bool {
 	if !c.Replies.Enabled || !c.Channels.Telegram.Enabled || c.Channels.Telegram.ChatID == "" {
 		return false
 	}
@@ -274,6 +305,22 @@ func (c Config) RepliesActive() bool {
 		return false
 	}
 	return len(c.AllowedTelegramUsers()) > 0
+}
+
+// SlackRepliesActive reports whether Slack takes part in two-way replies as
+// far as the configuration file can tell: replies enabled, Slack enabled in
+// bot mode (webhooks are send-only) with a channel ID, and at least one
+// allowed user. The bot and app-level tokens are secrets and checked where
+// they are read.
+func (c Config) SlackRepliesActive() bool {
+	s := c.Channels.Slack
+	return c.Replies.Enabled && s.Enabled && s.Mode == "bot" && ValidSlackChannelID(s.Channel) &&
+		len(c.AllowedSlackUsers()) > 0
+}
+
+// RepliesActive reports whether two-way replies are in effect for any channel.
+func (c Config) RepliesActive() bool {
+	return c.TelegramRepliesActive() || c.SlackRepliesActive()
 }
 
 // Defaults returns the built-in configuration.
@@ -375,6 +422,11 @@ func loadFrom(path string, env func(string) string, lenient bool) (Config, []str
 		for _, id := range cfg.Channels.Telegram.AllowedUserIDs {
 			if _, err := strconv.ParseInt(id, 10, 64); err != nil {
 				warnings = append(warnings, fmt.Sprintf("channels.telegram.allowed_user_ids: %q is not an integer; ignored", id))
+			}
+		}
+		for _, id := range cfg.Channels.Slack.AllowedUserIDs {
+			if !ValidSlackUserID(strings.TrimSpace(id)) {
+				warnings = append(warnings, fmt.Sprintf("channels.slack.allowed_user_ids: %q is not a Slack member ID (U... or W...); ignored", id))
 			}
 		}
 	}
@@ -523,6 +575,11 @@ func (c Config) validate(skipCA bool) error {
 			return fmt.Errorf("channels.telegram.allowed_user_ids: %q is not an integer", id)
 		}
 	}
+	for _, id := range c.Channels.Slack.AllowedUserIDs {
+		if !ValidSlackUserID(strings.TrimSpace(id)) && !skipCA {
+			return fmt.Errorf("channels.slack.allowed_user_ids: %q is not a Slack member ID (U... or W...)", id)
+		}
+	}
 	return nil
 }
 
@@ -596,6 +653,15 @@ func applyEnv(c *Config, env func(string) string) error {
 	str("HOOKBELL_SLACK_MODE", &c.Channels.Slack.Mode)
 	str("HOOKBELL_SLACK_CHANNEL", &c.Channels.Slack.Channel)
 	str("HOOKBELL_SLACK_CONTENT_LEVEL", &c.Channels.Slack.ContentLevel)
+	if v := env("HOOKBELL_SLACK_ALLOWED_USER_IDS"); v != "" {
+		var ids UserIDs
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				ids = append(ids, p)
+			}
+		}
+		c.Channels.Slack.AllowedUserIDs = ids
+	}
 	boolean("HOOKBELL_TELEGRAM_ENABLED", &c.Channels.Telegram.Enabled)
 	if v := env("HOOKBELL_TELEGRAM_CHAT_ID"); v != "" {
 		c.Channels.Telegram.ChatID = ChatID(strings.TrimSpace(v))
