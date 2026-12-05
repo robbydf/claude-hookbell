@@ -140,6 +140,9 @@ func (w *wizard) run() error {
 	// (such as a telegram "full" level) silently outlives the new choices.
 	// Non-secret channel settings stay for convenience.
 	cfg.Noise = config.Defaults().Noise
+	// A channel that is set up again keeps its existing override (restored
+	// below); channels left out lose it.
+	prevSlackLevel, prevTelegramLevel := cfg.Channels.Slack.ContentLevel, cfg.Channels.Telegram.ContentLevel
 	cfg.Channels.Slack.Enabled, cfg.Channels.Slack.ContentLevel = false, ""
 	cfg.Channels.Telegram.Enabled, cfg.Channels.Telegram.ContentLevel = false, ""
 	// Honour a configured CA bundle (file or env) for init's own client; use
@@ -178,11 +181,13 @@ func (w *wizard) run() error {
 		if err := w.slack(&cfg, hc, save); err != nil {
 			return err
 		}
+		w.keepLevel("slack", prevSlackLevel, &cfg.Channels.Slack.ContentLevel)
 	}
 	if which == "telegram" || which == "both" {
 		if err := w.telegram(&cfg, hc, save); err != nil {
 			return err
 		}
+		w.keepLevel("telegram", prevTelegramLevel, &cfg.Channels.Telegram.ContentLevel)
 	}
 
 	lvl, err := w.choice("Content level (minimal: no text, summary: message and tool, full: adds previews)",
@@ -201,6 +206,12 @@ func (w *wizard) run() error {
 		return err
 	}
 	pf(w.out, "✓ Wrote %s\n", path)
+	if cfg.Replies.Enabled && cfg.Channels.Telegram.Enabled && cfg.LevelFor("telegram") != "full" {
+		pf(w.out, "! Replies are enabled: approving from your phone needs content_level = \"full\" for Telegram (otherwise you only get Deny / Keep planning buttons). Set it under [channels.telegram] in %s.\n", path)
+	}
+	if cfg.SlackRepliesActive() && cfg.LevelFor("slack") != "full" {
+		pf(w.out, "! Replies are enabled: approving from your phone needs content_level = \"full\" for Slack (otherwise you only get Deny / Keep planning buttons). Set it under [channels.slack] in %s.\n", path)
+	}
 
 	if ok, err := w.yesNo("Install the hooks into Claude Code's settings.json now?", false); err != nil {
 		return err
@@ -220,6 +231,16 @@ func (w *wizard) run() error {
 	}
 	pf(w.out, "Done. Run `hookbell doctor` to verify everything.\n")
 	return nil
+}
+
+// keepLevel restores a channel's previous content_level override when the
+// channel is set up again, so pressing enter never drops it silently.
+func (w *wizard) keepLevel(name, prev string, dst *string) {
+	if prev == "" {
+		return
+	}
+	*dst = prev
+	pf(w.out, "Keeping channels.%s.content_level = %q from your existing config.\n", name, prev)
 }
 
 func (w *wizard) slack(cfg *config.Config, hc *http.Client, save func(key, value string)) error {
@@ -262,17 +283,27 @@ func (w *wizard) slack(cfg *config.Config, hc *http.Client, save func(key, value
 	}
 	save(secrets.KeySlackBotToken, token)
 
+	// Allowed users are re-asked below when replies are enabled; nothing from
+	// an older file outlives this run's choices.
+	cfg.Channels.Slack.AllowedUserIDs = nil
 	target, err := w.choice("Send alerts to a DM with you, or a channel", []string{"dm", "channel"}, "dm")
 	if err != nil {
 		return err
 	}
 	if target == "channel" {
-		id, err := w.required("Channel ID (e.g. C0123456789; invite the bot to the channel first)")
-		if err != nil {
-			return err
+		var id string
+		for {
+			id, err = w.required("Channel ID (e.g. C0123456789; invite the bot to the channel first)")
+			if err != nil {
+				return err
+			}
+			if config.ValidSlackChannelID(id) {
+				break
+			}
+			pf(w.out, "✗ %q is not a channel ID. Use the ID (C... or G...), not the name: open the channel, then Copy link or View channel details.\n", id)
 		}
 		cfg.Channels.Slack.Channel = id
-		return nil
+		return w.slackReplies(cfg, hc, save, "")
 	}
 	for {
 		member, err := w.required("Your Slack member ID (Profile > ... > Copy member ID, e.g. U0123456789)")
@@ -288,8 +319,82 @@ func (w *wizard) slack(cfg *config.Config, hc *http.Client, save func(key, value
 		}
 		cfg.Channels.Slack.Channel = id
 		pf(w.out, "✓ DM channel %s.\n", id)
-		return nil
+		return w.slackReplies(cfg, hc, save, member)
 	}
+}
+
+// slackReplies offers phone replies via Slack: the app-level token for Socket
+// Mode, and who may answer. member is the member ID of a DM ("" for a channel,
+// where the allowed IDs are asked for).
+func (w *wizard) slackReplies(cfg *config.Config, hc *http.Client, save func(key, value string), member string) error {
+	ok, err := w.yesNo("Enable phone replies via Slack (answer permission prompts, questions and plans from Slack)?", false)
+	if err != nil || !ok {
+		return err
+	}
+	pf(w.out, "Replies use Socket Mode, which needs an app-level token. In your app at https://api.slack.com/apps:\n"+
+		"  1. Settings > Socket Mode: enable it, and under Interactivity & Shortcuts turn Interactivity on (the manifest in the README does both).\n"+
+		"  2. Basic Information > App-Level Tokens > Generate Token, with the scope connections:write.\n"+
+		"Input is echoed.\n")
+	var tok string
+	for {
+		tok, err = w.ask("Slack app-level token (xapp-..., empty to skip replies)", "")
+		if err != nil {
+			return err
+		}
+		if tok == "" {
+			pf(w.out, "Skipping Slack replies; alerts stay one-way.\n")
+			return nil
+		}
+		if !strings.HasPrefix(tok, "xapp-") {
+			pf(w.out, "✗ That is not an app-level token (it starts with xapp-). The xoxb- bot token does not work here.\n")
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		_, oerr := slack.NewAPI(tok, slackOptsWith(hc)...).OpenConnection(ctx)
+		cancel()
+		if oerr == nil {
+			pf(w.out, "✓ Slack accepted the app-level token.\n")
+			break
+		}
+		pf(w.out, "✗ Token check failed: %s\n", cleanText(oerr))
+		if hint := slackOpenHint(oerr); hint != "" {
+			pf(w.out, "  %s\n", hint)
+		}
+		again, err := w.yesNo("Save it anyway?", false)
+		if err != nil {
+			return err
+		}
+		if again {
+			break
+		}
+	}
+	save(secrets.KeySlackAppToken, tok)
+
+	var ids config.UserIDs
+	if member != "" {
+		ids = config.UserIDs{member}
+	} else {
+		for len(ids) == 0 {
+			line, err := w.required("Slack member IDs allowed to answer, comma-separated (Profile > ... > Copy member ID)")
+			if err != nil {
+				return err
+			}
+			for _, p := range strings.Split(line, ",") {
+				if p = strings.TrimSpace(p); config.ValidSlackUserID(p) {
+					ids = append(ids, p)
+				} else if p != "" {
+					pf(w.out, "✗ %q is not a member ID (U... or W...); ignored.\n", p)
+				}
+			}
+		}
+	}
+	if member != "" && !config.ValidSlackUserID(member) {
+		pf(w.out, "! %q does not look like a member ID (U... or W...): no one can answer until channels.slack.allowed_user_ids lists valid IDs.\n", member)
+	}
+	cfg.Channels.Slack.AllowedUserIDs = ids
+	cfg.Replies.Enabled = true
+	pf(w.out, "✓ Replies enabled; allowed to answer from Slack: %s.\n", strings.Join(ids, ", "))
+	return nil
 }
 
 func (w *wizard) telegram(cfg *config.Config, hc *http.Client, save func(key, value string)) error {

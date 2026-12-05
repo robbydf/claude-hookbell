@@ -103,3 +103,131 @@ func TestConcurrentUpdates(t *testing.T) {
 		t.Errorf("lost updates: %d/%d", len(st.Sends), n)
 	}
 }
+
+func TestPendingPersistsAndPrunes(t *testing.T) {
+	s := Open(t.TempDir())
+	now := time.Now()
+	err := s.Update(func(st *State) error {
+		st.TelegramOffset = 12
+		st.Pending["fresh1"] = PendingRequest{ID: "fresh1", Kind: "permission", Created: now, Expires: now.Add(time.Hour),
+			Answer: &Answer{Choice: "a", By: 5, At: now}, Text: "t"}
+		st.Pending["old001"] = PendingRequest{ID: "old001", Created: now.Add(-25 * time.Hour), Expires: now.Add(-24*time.Hour - time.Minute), Resolved: ResolvedPhone}
+		st.Pending["old002"] = PendingRequest{ID: "old002", Created: now.Add(-30 * time.Hour), Expires: now.Add(-29 * time.Hour)}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Read()
+	if got.TelegramOffset != 12 || len(got.Pending) != 1 {
+		t.Fatalf("state: offset=%d pending=%v", got.TelegramOffset, got.Pending)
+	}
+	if p := got.Pending["fresh1"]; p.Answer == nil || p.Answer.Choice != "a" || p.Answer.By != 5 || p.Text != "t" {
+		t.Errorf("fresh1: %+v", p)
+	}
+	// An old state file without the new fields still loads with a usable map.
+	if err := os.WriteFile(filepath.Join(s.dir, "state.json"), []byte(`{"turn_starts":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(st *State) error { st.Pending["x"] = PendingRequest{ID: "x", Created: now}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPruneKeepsRespondSeenAndClearsDeadText(t *testing.T) {
+	s := Open(t.TempDir())
+	now := time.Now()
+	err := s.Update(func(st *State) error {
+		st.RespondSeen = now.Add(-6 * 24 * time.Hour) // far older than MaxAge
+		st.Pending["live01"] = PendingRequest{ID: "live01", Created: now, Expires: now.Add(time.Hour), Text: "keep"}
+		st.Pending["exp001"] = PendingRequest{ID: "exp001", Created: now.Add(-time.Hour), Expires: now.Add(-time.Minute), Text: "secret command"}
+		st.Pending["res001"] = PendingRequest{ID: "res001", Created: now, Expires: now.Add(time.Hour), Resolved: ResolvedTerminal, Text: "secret command"}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Read()
+	if !got.RespondActive(now) || got.RespondSeen.IsZero() {
+		t.Errorf("RespondSeen pruned: %v", got.RespondSeen)
+	}
+	if got.Pending["live01"].Text != "keep" || got.Pending["exp001"].Text != "" || got.Pending["res001"].Text != "" {
+		t.Errorf("pending texts: %+v", got.Pending)
+	}
+}
+
+func TestRespondActive(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		seen time.Time
+		want bool
+	}{
+		{time.Time{}, false},
+		{now.Add(-time.Minute), true},
+		{now.Add(-RespondFresh + time.Minute), true},
+		{now.Add(-RespondFresh - time.Minute), false},
+	} {
+		if got := (State{RespondSeen: tc.seen}).RespondActive(now); got != tc.want {
+			t.Errorf("seen %v: %v, want %v", tc.seen, got, tc.want)
+		}
+	}
+}
+
+func TestPruneDropsSlackText(t *testing.T) {
+	s := Open(t.TempDir())
+	now := time.Now()
+	mk := func(id, res string, exp time.Time) PendingRequest {
+		return PendingRequest{ID: id, Created: now, Expires: exp, Resolved: res,
+			Slack: &SlackMessage{Channel: "C1", TS: "1.2", Blocks: []byte(`[{"type":"section"}]`), Fallback: "secret"}}
+	}
+	err := s.Update(func(st *State) error {
+		st.Pending["live01"] = mk("live01", "", now.Add(time.Hour))
+		st.Pending["res001"] = mk("res001", ResolvedTerminal, now.Add(time.Hour))
+		st.Pending["exp001"] = mk("exp001", "", now.Add(-time.Minute))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Read()
+	if !got.Pending["live01"].HasText() {
+		t.Error("live request lost its Slack text")
+	}
+	for _, id := range []string{"res001", "exp001"} {
+		if got.Pending[id].HasText() {
+			t.Errorf("%s kept Slack text", id)
+		}
+	}
+}
+
+func TestOldPendingJSONAndAnswerAllowed(t *testing.T) {
+	dir := t.TempDir()
+	old := `{"pending":{"abc123":{"id":"abc123","kind":"permission","chat_id":"5","message_id":"7","allowed_users":[5],"auth_chat_id":5,"answer":{"choice":"allow","by":5}}}}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := Open(dir).Read()
+	r := st.Pending["abc123"]
+	if r.Slack != nil || r.Answer == nil || r.Answer.Via() != ChannelTelegram || !r.AnswerAllowed() {
+		t.Fatalf("old state not read as telegram answer: %+v", r)
+	}
+	r.Answer.By = 6
+	if r.AnswerAllowed() {
+		t.Error("telegram answer from a user outside the request list allowed")
+	}
+	sl := PendingRequest{Slack: &SlackMessage{AllowedUsers: []string{"U1"}}, Answer: &Answer{Choice: "allow", ByID: "U1", Channel: ChannelSlack}}
+	if !sl.AnswerAllowed() {
+		t.Error("slack answer by listed user refused")
+	}
+	sl.Answer.ByID = "U2"
+	if sl.AnswerAllowed() {
+		t.Error("slack answer by unlisted user allowed")
+	}
+	sl.Answer.ByID = ""
+	if sl.AnswerAllowed() {
+		t.Error("slack answer without user allowed")
+	}
+	if (PendingRequest{Answer: &Answer{ByID: "U1", Channel: ChannelSlack}}).AnswerAllowed() {
+		t.Error("slack answer without slack message allowed")
+	}
+}

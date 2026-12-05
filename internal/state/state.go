@@ -1,17 +1,17 @@
 // Package state is a small file-locked JSON store shared by concurrent hook
 // processes: turn start times, session titles, dedupe and rate-limit records,
-// and sent-message references (for future two-way replies).
+// sent-message references, and pending two-way reply requests.
 package state
 
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
-
-	"github.com/gofrs/flock"
 
 	"github.com/robbydf/claude-hookbell/internal/fsutil"
 )
@@ -38,6 +38,113 @@ type MessageRecord struct {
 	Time      time.Time `json:"time"`
 }
 
+// Channel names used in Answer.Channel.
+const (
+	ChannelTelegram = "telegram"
+	ChannelSlack    = "slack"
+)
+
+// Answer is a phone reply accepted for a pending request.
+type Answer struct {
+	Choice string    `json:"choice"`
+	By     int64     `json:"by"`              // Telegram user ID (Channel telegram)
+	ByID   string    `json:"by_id,omitempty"` // Slack user ID (Channel slack)
+	At     time.Time `json:"at"`
+	// Channel is where the answer came from: ChannelTelegram or ChannelSlack.
+	// Empty means Telegram (answers written before Slack existed).
+	Channel string `json:"channel,omitempty"`
+}
+
+// Via returns the channel the answer came from.
+func (a Answer) Via() string {
+	if a.Channel == "" {
+		return ChannelTelegram
+	}
+	return a.Channel
+}
+
+// SlackMessage is the Slack half of a pending request: the message that was
+// sent, and the authorization of the process that sent it. A tap is accepted
+// only from a user in AllowedUsers, in AuthChannel, on the message Channel/TS.
+// Blocks (the sent Block Kit message, kept so any process can edit it) and
+// Fallback are cleared once the request is resolved.
+type SlackMessage struct {
+	Channel      string          `json:"channel"` // channel ID of the sent message (from the API response)
+	TS           string          `json:"ts"`
+	Blocks       json.RawMessage `json:"blocks,omitempty"`
+	Fallback     string          `json:"fallback,omitempty"`
+	AuthChannel  string          `json:"auth_channel"` // the configured channel
+	AllowedUsers []string        `json:"allowed_users,omitempty"`
+}
+
+// Request resolutions.
+const (
+	ResolvedPhone    = "phone"
+	ResolvedTerminal = "terminal"
+	ResolvedExpired  = "expired"
+)
+
+// PendingRequest is a permission, question or plan prompt whose hook process
+// is waiting for a phone answer. Text (the sent message, kept so any process
+// can edit it) is cleared once the request is resolved.
+type PendingRequest struct {
+	ID        string    `json:"id"`
+	SessionID string    `json:"session_id"`
+	Kind      string    `json:"kind"`
+	Tool      string    `json:"tool"`
+	InputHash string    `json:"input_hash"`
+	Created   time.Time `json:"created"`
+	Expires   time.Time `json:"expires"`
+	ChatID    string    `json:"chat_id"`
+	MessageID string    `json:"message_id"`
+	Text      string    `json:"text,omitempty"`
+	Options   int       `json:"options,omitempty"` // number of answer buttons of a question
+
+	// AllowedUsers and AuthChatID are the authorization of this request, taken
+	// from the configuration of the process that created it. Whichever process
+	// polls Telegram accepts a tap only from a user in both its own list and
+	// this one, in the chat both name.
+	AllowedUsers []int64 `json:"allowed_users,omitempty"`
+	AuthChatID   int64   `json:"auth_chat_id,omitempty"`
+	Answer       *Answer `json:"answer,omitempty"`
+	Resolved     string  `json:"resolved,omitempty"` // "", phone, terminal or expired
+
+	// Slack is the request's Slack message; nil when it was not sent there.
+	// The Telegram fields above are empty when it was not sent to Telegram.
+	Slack *SlackMessage `json:"slack,omitempty"`
+}
+
+// DropText forgets the stored message bodies, which are kept only while a tap
+// can still be accepted.
+func (r *PendingRequest) DropText() {
+	r.Text = ""
+	if r.Slack != nil {
+		r.Slack.Blocks, r.Slack.Fallback = nil, ""
+	}
+}
+
+// HasText reports whether any message body is still stored.
+func (r PendingRequest) HasText() bool {
+	return r.Text != "" || (r.Slack != nil && (len(r.Slack.Blocks) > 0 || r.Slack.Fallback != ""))
+}
+
+// AnswerAllowed reports whether the stored answer comes from a user that the
+// request itself allows. Only the dispatcher writes answers, and it checks the
+// request's own list; anything else was written by hand.
+func (r PendingRequest) AnswerAllowed() bool {
+	a := r.Answer
+	if a == nil {
+		return false
+	}
+	switch a.Via() {
+	case ChannelTelegram:
+		return slices.Contains(r.AllowedUsers, a.By)
+	case ChannelSlack:
+		return r.Slack != nil && a.ByID != "" && slices.Contains(r.Slack.AllowedUsers, a.ByID)
+	}
+	return false
+}
+
 // State is the persisted document.
 type State struct {
 	TurnStarts    map[string]time.Time    `json:"turn_starts"`
@@ -45,6 +152,26 @@ type State struct {
 	Dedupe        map[string]time.Time    `json:"dedupe"`
 	Sends         []time.Time             `json:"sends"`
 	Messages      []MessageRecord         `json:"messages"`
+
+	// Two-way replies.
+	Pending        map[string]PendingRequest `json:"pending"`
+	TelegramOffset int64                     `json:"telegram_offset"` // next getUpdates offset
+	TelegramBotID  string                    `json:"telegram_bot_id"` // bot the offset belongs to
+
+	// RespondSeen is when the PermissionRequest respond hook last ran with
+	// replies active. It proves the hook is wired up, which decides whether
+	// the legacy permission, question and plan alerts may be suppressed. It
+	// is not pruned.
+	RespondSeen time.Time `json:"respond_seen"`
+}
+
+// RespondFresh is how recently the respond hook must have run for the legacy
+// alerts to stay suppressed.
+const RespondFresh = 7 * 24 * time.Hour
+
+// RespondActive reports whether the respond hook ran within RespondFresh of now.
+func (s State) RespondActive(now time.Time) bool {
+	return !s.RespondSeen.IsZero() && now.Sub(s.RespondSeen) < RespondFresh
 }
 
 func (s *State) init() {
@@ -56,6 +183,9 @@ func (s *State) init() {
 	}
 	if s.Dedupe == nil {
 		s.Dedupe = map[string]time.Time{}
+	}
+	if s.Pending == nil {
+		s.Pending = map[string]PendingRequest{}
 	}
 }
 
@@ -77,6 +207,18 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 	for k, t := range s.Dedupe {
 		if t.Before(cutoff) {
 			delete(s.Dedupe, k)
+		}
+	}
+	for k, p := range s.Pending {
+		if p.Created.Before(cutoff) {
+			delete(s.Pending, k)
+			continue
+		}
+		// The message text is kept only while a tap can still be accepted; a
+		// request whose hook was killed before it cleaned up must not keep it.
+		if p.HasText() && (p.Resolved != "" || !now.Before(p.Expires)) {
+			p.DropText()
+			s.Pending[k] = p
 		}
 	}
 	s.Sends = filterTimes(s.Sends, cutoff)
@@ -120,6 +262,62 @@ func Dir() string {
 	return filepath.Join(base, "hookbell", "state")
 }
 
+// ErrNoCacheDir means there is no per-user cache directory to keep state in.
+var ErrNoCacheDir = errors.New("no per-user cache directory (os.UserCacheDir failed)")
+
+// ReplyStore opens the state directory for two-way replies, which need a
+// directory only this user controls. Unlike Dir it never falls back to the
+// shared temporary directory, and it refuses a directory that fails
+// CheckTrusted.
+func ReplyStore() (*Store, error) {
+	dir := os.Getenv("HOOKBELL_STATE_DIR")
+	if dir != "" {
+		dir = fsutil.ExpandCwd(dir)
+	} else {
+		base, err := os.UserCacheDir()
+		if err != nil {
+			return nil, ErrNoCacheDir
+		}
+		dir = filepath.Join(base, "hookbell", "state")
+	}
+	st := Open(dir)
+	if err := st.CheckTrusted(); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// Path returns the directory of the store.
+func (s *Store) Path() string { return s.dir }
+
+// Lock is an advisory file lock (the methods of *flock.Flock that hookbell
+// uses). A lock created by NewLock refuses to operate through a symlink.
+type Lock interface {
+	Lock() error
+	RLock() error
+	TryLock() (bool, error)
+	Unlock() error
+}
+
+// NewLock returns a lock on path that refuses to follow a symlink at path: on
+// unix the file is opened with O_NOFOLLOW, on Windows the path is checked with
+// Lstat before every acquisition (a small race remains there).
+func NewLock(path string) Lock { return newLock(path) }
+
+// checkRealDir fails when dir is a symlink or other reparse point, or is not a
+// directory. It is the part of the state directory trust check that applies on
+// every platform.
+func checkRealDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.IsDir() {
+		return fmt.Errorf("state directory %s is not a real directory (symlink or file)", filepath.Base(dir))
+	}
+	return nil
+}
+
 // Open returns a Store rooted at dir (use Dir() for the default). The
 // directory is created lazily.
 func Open(dir string) *Store { return &Store{dir: dir} }
@@ -135,7 +333,7 @@ func (s *Store) Update(fn func(*State) error) error {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return err
 	}
-	lock := flock.New(filepath.Join(s.dir, "state.lock"))
+	lock := newLock(filepath.Join(s.dir, "state.lock"))
 	if err := lock.Lock(); err != nil {
 		return err
 	}
@@ -156,7 +354,7 @@ func (s *Store) Read() (State, error) {
 		st.init()
 		return st, nil
 	}
-	lock := flock.New(filepath.Join(s.dir, "state.lock"))
+	lock := newLock(filepath.Join(s.dir, "state.lock"))
 	if err := lock.RLock(); err != nil {
 		return State{}, err
 	}

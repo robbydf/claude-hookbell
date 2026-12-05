@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -73,12 +74,13 @@ func (f *fakeBackend) Delete(_, k string) error {
 
 // fakes records request bodies sent to fake Slack and Telegram servers.
 type fakes struct {
-	mu     sync.Mutex
-	slack  []string
-	tg     []string
-	reqs   []string
-	slackS *httptest.Server
-	tgS    *httptest.Server
+	mu      sync.Mutex
+	slack   []string
+	tg      []string
+	webhook string // URL returned by getWebhookInfo
+	reqs    []string
+	slackS  *httptest.Server
+	tgS     *httptest.Server
 }
 
 func (f *fakes) bodies() string {
@@ -118,6 +120,8 @@ func newFakes(t *testing.T) *fakes {
 			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":7,"chat":{"id":42}}}`))
 		case strings.HasSuffix(r.URL.Path, "/getMe"):
 			_, _ = w.Write([]byte(`{"ok":true,"result":{"username":"hb_bot"}}`))
+		case strings.HasSuffix(r.URL.Path, "/getWebhookInfo"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"url":` + strconv.Quote(f.webhook) + `}}`))
 		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
 			_, _ = w.Write([]byte(`{"ok":true,"result":[{"update_id":1,"message":{"text":"/start","chat":{"id":42,"type":"private"},"from":{"username":"alice","first_name":"Alice"}}}]}`))
 		default:
@@ -737,6 +741,11 @@ func TestDoctorFlagsMissingInstalledBinary(t *testing.T) {
 	}
 }
 
+func specMatches(kind string, async bool, timeout int) bool {
+	wa, wt := install.Spec(kind)
+	return async == wa && timeout == wt
+}
+
 // assertExecHandlers checks that settings.json holds exactly one exec-form
 // handler per canonical entry: command == bin, args == ["hook", kind], no shell
 // quoting anywhere.
@@ -761,7 +770,7 @@ func assertExecHandlers(t *testing.T, data []byte, bin string) {
 	for ev, groups := range doc.Hooks {
 		for _, g := range groups {
 			for _, h := range g.Hooks {
-				if h.Type != "command" || h.Command != bin || len(h.Args) != 2 || h.Args[0] != "hook" || !h.Async || h.Timeout != 10 {
+				if h.Type != "command" || h.Command != bin || len(h.Args) != 2 || h.Args[0] != "hook" || !specMatches(h.Args[1], h.Async, h.Timeout) {
 					t.Errorf("bad exec handler %+v (want command %q)", h, bin)
 					continue
 				}

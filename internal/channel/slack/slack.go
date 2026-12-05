@@ -28,6 +28,9 @@ const maxBody = 1 << 20
 type config struct {
 	baseURL string
 	client  *http.Client
+	// loopbackSocket lets the Socket Mode URL point at a loopback host (the
+	// test seam that goes with a loopback API base URL override).
+	loopbackSocket bool
 }
 
 // Option configures a Bot, Webhook or API.
@@ -38,6 +41,11 @@ func WithBaseURL(u string) Option { return func(c *config) { c.baseURL = strings
 
 // WithHTTPClient sets the HTTP client.
 func WithHTTPClient(h *http.Client) Option { return func(c *config) { c.client = h } }
+
+// WithLoopbackSocket accepts a loopback ws:// or wss:// Socket Mode URL from
+// apps.connections.open, in addition to wss URLs under slack.com. It is for
+// tests against a fake server and goes with a loopback base URL override.
+func WithLoopbackSocket() Option { return func(c *config) { c.loopbackSocket = true } }
 
 func newConfig(opts []Option) config {
 	c := config{baseURL: DefaultBaseURL}
@@ -64,7 +72,25 @@ type API struct {
 	Token   string
 	BaseURL string // default DefaultBaseURL
 	HTTP    *http.Client
+
+	loopbackSocket bool
 }
+
+// NewAPI returns an API client using token (a bot token, or for
+// OpenConnection an app-level token).
+func NewAPI(token string, opts ...Option) *API {
+	c := newConfig(opts)
+	return &API{Token: token, BaseURL: c.baseURL, HTTP: c.client, loopbackSocket: c.loopbackSocket}
+}
+
+// APIError is an error response from the Web API ("ok": false). Its text never
+// contains the token.
+type APIError struct {
+	Method string
+	Code   string // Slack's error code, e.g. invalid_auth
+}
+
+func (e *APIError) Error() string { return fmt.Sprintf("slack %s: API error: %s", e.Method, e.Code) }
 
 func (a *API) call(ctx context.Context, method string, payload any) (map[string]any, error) {
 	base := a.BaseURL
@@ -100,7 +126,7 @@ func (a *API) call(ctx context.Context, method string, payload any) (map[string]
 	}
 	if ok, _ := out["ok"].(bool); !ok {
 		e, _ := out["error"].(string)
-		return nil, fmt.Errorf("slack %s: API error: %s", method, logx.Redact(e, a.Token))
+		return nil, &APIError{Method: method, Code: logx.Redact(e, a.Token)}
 	}
 	return out, nil
 }
@@ -133,10 +159,15 @@ func (a *API) OpenDM(ctx context.Context, userID string) (string, error) {
 
 // PostMessage posts text (mrkdwn) with fallback as the notification text.
 func (a *API) PostMessage(ctx context.Context, channelID, text, fallback string) (channel.MessageRef, error) {
+	return a.PostBlocks(ctx, channelID, []any{map[string]any{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": text}}}, fallback)
+}
+
+// PostBlocks posts a Block Kit message with fallback as the notification text.
+func (a *API) PostBlocks(ctx context.Context, channelID string, blocks any, fallback string) (channel.MessageRef, error) {
 	out, err := a.call(ctx, "chat.postMessage", map[string]any{
 		"channel":      channelID,
 		"text":         fallback,
-		"blocks":       []any{map[string]any{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": text}}},
+		"blocks":       blocks,
 		"unfurl_links": false,
 		"unfurl_media": false,
 	})
@@ -148,6 +179,22 @@ func (a *API) PostMessage(ctx context.Context, channelID, text, fallback string)
 		ch = channelID
 	}
 	return channel.MessageRef{Channel: "slack", ChatID: ch, MessageID: str(out, "ts")}, nil
+}
+
+// UpdateMessage replaces the blocks and fallback text of a message the bot sent.
+func (a *API) UpdateMessage(ctx context.Context, channelID, ts string, blocks json.RawMessage, fallback string) error {
+	_, err := a.call(ctx, "chat.update", map[string]any{
+		"channel": channelID, "ts": ts, "text": fallback, "blocks": blocks,
+	})
+	return err
+}
+
+// PostEphemeral shows text to one user only, in the channel.
+func (a *API) PostEphemeral(ctx context.Context, channelID, userID, text string) error {
+	_, err := a.call(ctx, "chat.postEphemeral", map[string]any{
+		"channel": channelID, "user": userID, "text": text,
+	})
+	return err
 }
 
 // AuthTest is a convenience wrapper around API.AuthTest.
@@ -170,8 +217,7 @@ type Bot struct {
 
 // NewBot returns a Bot posting to channelID (a channel or DM ID).
 func NewBot(token, channelID string, opts ...Option) *Bot {
-	c := newConfig(opts)
-	return &Bot{api: &API{Token: token, BaseURL: c.baseURL, HTTP: c.client}, channelID: channelID}
+	return &Bot{api: NewAPI(token, opts...), channelID: channelID}
 }
 
 // Name implements channel.Notifier.
@@ -227,8 +273,10 @@ func (w *Webhook) Send(ctx context.Context, a event.Alert, lvl channel.Level) (c
 
 var escaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
+// esc sanitizes (see channel.Sanitize), applies Slack's escaping of & < > and
+// defuses code fences.
 func esc(s string) string {
-	return strings.ReplaceAll(escaper.Replace(s), "```", "ˋˋˋ")
+	return strings.ReplaceAll(escaper.Replace(channel.Sanitize(s)), "```", "ˋˋˋ")
 }
 
 // textLimit keeps the section text under Slack's 3000-character cap.

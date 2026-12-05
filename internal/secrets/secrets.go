@@ -21,6 +21,7 @@ const Service = "hookbell"
 // Keychain keys.
 const (
 	KeySlackBotToken    = "slack-bot-token"
+	KeySlackAppToken    = "slack-app-token" // app-level token (xapp-...) for Socket Mode replies
 	KeySlackWebhookURL  = "slack-webhook-url"
 	KeyTelegramBotToken = "telegram-bot-token"
 )

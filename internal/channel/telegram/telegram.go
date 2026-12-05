@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"unicode/utf16"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/event"
@@ -58,6 +58,12 @@ func New(token, chatID string, opts ...Option) *Notifier {
 	return &Notifier{token: token, chatID: chatID, base: c.baseURL, client: c.client}
 }
 
+// BotID is the numeric bot ID, the part of the token before the colon.
+func (n *Notifier) BotID() string {
+	id, _, _ := strings.Cut(n.token, ":")
+	return id
+}
+
 // Name implements channel.Notifier.
 func (n *Notifier) Name() string { return "telegram" }
 
@@ -65,6 +71,21 @@ type apiResponse struct {
 	OK          bool            `json:"ok"`
 	Description string          `json:"description"`
 	Result      json.RawMessage `json:"result"`
+}
+
+// APIError is an error response from the Bot API. Its text never contains the
+// bot token.
+type APIError struct {
+	Method      string
+	Status      int
+	Description string
+}
+
+func (e *APIError) Error() string {
+	if e.Description != "" {
+		return fmt.Sprintf("telegram %s: HTTP %d: %s", e.Method, e.Status, e.Description)
+	}
+	return fmt.Sprintf("telegram %s: HTTP %d", e.Method, e.Status)
 }
 
 // call invokes a Bot API method. Errors never contain the token or URL.
@@ -93,24 +114,99 @@ func (n *Notifier) call(ctx context.Context, method string, payload any) (json.R
 	if jerr == nil && ar.OK && resp.StatusCode/100 == 2 {
 		return ar.Result, nil
 	}
+	e := &APIError{Method: method, Status: resp.StatusCode}
 	if jerr == nil && ar.Description != "" {
-		return nil, fmt.Errorf("telegram %s: HTTP %d: %s", method, resp.StatusCode, n.clean(errors.New(ar.Description)))
+		e.Description = n.clean(errors.New(ar.Description))
 	}
-	return nil, fmt.Errorf("telegram %s: HTTP %d", method, resp.StatusCode)
+	return nil, e
 }
 
 func (n *Notifier) clean(err error) string { return logx.Redact(err.Error(), n.token) }
 
 // Send implements channel.Notifier.
 func (n *Notifier) Send(ctx context.Context, a event.Alert, lvl channel.Level) (channel.MessageRef, error) {
-	res, err := n.call(ctx, "sendMessage", map[string]any{
+	ref, _, err := n.SendWith(ctx, a, lvl, SendOptions{})
+	return ref, err
+}
+
+// ErrTooLong is returned by SendWith, before anything is sent, when a message
+// that must not be truncated does not fit Telegram's size limit.
+var ErrTooLong = errors.New("telegram: message too long to send untruncated")
+
+// Review is content a person must read in full to make a decision. It is
+// rendered in a <pre> block and never truncated.
+type Review struct {
+	Warnings    []string // prominent lines above everything else, e.g. "runs outside the sandbox"
+	Description string   // Claude's own description of the action, shown labelled; may be empty
+	Content     string   // the command, plan or tool input itself
+	Notes       []string // plain lines after the content: further settings and grants
+}
+
+// descriptionMax caps Claude's own description, which is only a hint.
+const descriptionMax = channel.DescriptionMax
+
+func oneLine(s string, max int) string { return channel.OneLine(s, max) }
+
+// SendOptions customises SendWith.
+type SendOptions struct {
+	Keyboard [][]Button // inline keyboard rows; none when empty
+	Footer   string     // plain text appended on its own line
+
+	// Review, when set, replaces the alert's short preview with the full
+	// content. Review and Lines are never shortened: SendWith returns
+	// ErrTooLong instead.
+	Review *Review
+	Lines  []string // extra plain lines after the header, e.g. full option labels
+	Strict bool     // fail with ErrTooLong rather than shrink the header fields
+}
+
+// SendWith is Send with an optional inline keyboard and footer line. It also
+// returns the exact HTML text that was sent, so the message can be edited later.
+func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Level, o SendOptions) (channel.MessageRef, string, error) {
+	r := channel.Fields(a, lvl)
+	strict := o.Strict || o.Review != nil || len(o.Lines) > 0
+	if o.Review != nil {
+		r.Preview = ""
+	}
+	var text string
+	if strict {
+		text = render(r)
+	} else {
+		text = Render(r)
+	}
+	if o.Review != nil {
+		for _, w := range o.Review.Warnings {
+			text += "\n<b>" + esc(oneLine(w, 0)) + "</b>"
+		}
+		if d := oneLine(o.Review.Description, descriptionMax); d != "" {
+			text += "\n" + "Claude's description: " + esc(d)
+		}
+		text += "\n<pre>" + esc(o.Review.Content) + "</pre>"
+		for _, n := range o.Review.Notes {
+			text += "\n" + esc(oneLine(n, 0))
+		}
+	}
+	for _, l := range o.Lines {
+		text += "\n" + esc(l)
+	}
+	if o.Footer != "" {
+		text += "\n\n" + esc(o.Footer)
+	}
+	if strict && Len(text) > textLimit {
+		return channel.MessageRef{}, "", ErrTooLong
+	}
+	payload := map[string]any{
 		"chat_id":                  n.chatID,
-		"text":                     Render(channel.Fields(a, lvl)),
+		"text":                     text,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
-	})
+	}
+	if len(o.Keyboard) > 0 {
+		payload["reply_markup"] = map[string]any{"inline_keyboard": o.Keyboard}
+	}
+	res, err := n.call(ctx, "sendMessage", payload)
 	if err != nil {
-		return channel.MessageRef{}, err
+		return channel.MessageRef{}, "", err
 	}
 	var m struct {
 		MessageID int64 `json:"message_id"`
@@ -119,13 +215,14 @@ func (n *Notifier) Send(ctx context.Context, a event.Alert, lvl channel.Level) (
 		} `json:"chat"`
 	}
 	if err := json.Unmarshal(res, &m); err != nil {
-		return channel.MessageRef{}, errors.New("telegram sendMessage: invalid result")
+		return channel.MessageRef{}, "", errors.New("telegram sendMessage: invalid result")
 	}
 	chat := n.chatID
 	if m.Chat.ID != 0 {
 		chat = strconv.FormatInt(m.Chat.ID, 10)
 	}
-	return channel.MessageRef{Channel: "telegram", ChatID: chat, MessageID: strconv.FormatInt(m.MessageID, 10)}, nil
+	ref := channel.MessageRef{Channel: "telegram", ChatID: chat, MessageID: strconv.FormatInt(m.MessageID, 10)}
+	return ref, text, nil
 }
 
 // GetMe validates the token and returns the bot's username.
@@ -141,6 +238,22 @@ func (n *Notifier) GetMe(ctx context.Context) (string, error) {
 		return "", errors.New("telegram getMe: invalid result")
 	}
 	return m.Username, nil
+}
+
+// WebhookURL returns the webhook URL set on the bot ("" when none). While a
+// webhook is set, getUpdates fails with a 409 conflict.
+func (n *Notifier) WebhookURL(ctx context.Context) (string, error) {
+	res, err := n.call(ctx, "getWebhookInfo", map[string]any{})
+	if err != nil {
+		return "", err
+	}
+	var m struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(res, &m); err != nil {
+		return "", errors.New("telegram getWebhookInfo: invalid result")
+	}
+	return m.URL, nil
 }
 
 // Update is a simplified incoming message update.
@@ -251,10 +364,40 @@ func deadline(ctx context.Context) time.Time {
 
 var escaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
-func esc(s string) string { return escaper.Replace(s) }
+// esc sanitizes (see channel.Sanitize) and HTML-escapes s.
+func esc(s string) string { return escaper.Replace(channel.Sanitize(s)) }
 
-// textLimit keeps the body under Telegram's 4096-character cap.
+// textLimit keeps the body under Telegram's cap of 4096 UTF-16 code units.
 const textLimit = 4000
+
+// Len is the length of s in UTF-16 code units, which is how Telegram counts
+// the size of a message.
+func Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
+
+// IsTooLong reports whether err is Telegram refusing a message for its size.
+func IsTooLong(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Status == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(ae.Description), "too long")
+}
+
+// Closing appends the result line to a sent message for the closing edit. When
+// both do not fit one message, the old text is dropped except for its first
+// line (the headline).
+func Closing(text, line string) string {
+	out := text + "\n\n" + esc(line)
+	if Len(out) <= textLimit {
+		return out
+	}
+	head, _, _ := strings.Cut(text, "\n")
+	return head + "\n\n" + esc(line)
+}
 
 // Render builds the Telegram HTML message body. When escaping makes it exceed
 // textLimit, fields are shortened and it is re-rendered so tags and entities
@@ -262,7 +405,7 @@ const textLimit = 4000
 func Render(r channel.Rendered) string {
 	for {
 		out := render(r)
-		if utf8.RuneCountInString(out) <= textLimit {
+		if Len(out) <= textLimit {
 			return out
 		}
 		var ok bool

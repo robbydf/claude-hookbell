@@ -35,9 +35,11 @@ type spool struct {
 	TranscriptPath string      `json:"transcript_path,omitempty"`
 }
 
-// runHook is the hot path. It never writes to stdout or stderr and always
-// returns 0: its stdout can be injected into Claude's context.
-func runHook(args []string, stdin io.Reader) int {
+// runHook is the hot path. It always returns 0 and never writes to stderr.
+// Only "hook respond" may write to stdout (a PermissionRequest decision);
+// every other kind prints nothing, because its stdout can be injected into
+// Claude's context.
+func runHook(args []string, stdin io.Reader, stdout io.Writer) int {
 	log := logger(fsutil.ExpandCwd(os.Getenv("HOOKBELL_LOG_FILE")))
 	defer func() {
 		if r := recover(); r != nil {
@@ -66,6 +68,8 @@ func runHook(args []string, stdin io.Reader) int {
 		log.Error("load config", "err", err)
 		if deliverFile != "" {
 			_ = os.Remove(deliverFile)
+		} else if kind == kindRespond || kind == kindToolDone {
+			drainInput(stdin)
 		}
 		return 0
 	}
@@ -73,12 +77,20 @@ func runHook(args []string, stdin io.Reader) int {
 	for _, w := range warnings {
 		log.Error("config warning", "detail", w)
 	}
+	logIgnoredOverrides(log)
 
 	if deliverFile != "" {
 		deliverFromFile(cfg, log, deliverFile)
 		return 0
 	}
-	hookParent(cfg, log, kind, stdin)
+	switch kind {
+	case kindRespond:
+		runRespond(cfg, log, stdin, stdout)
+	case kindToolDone:
+		runToolDone(cfg, log, stdin)
+	default:
+		hookParent(cfg, log, kind, stdin)
+	}
 	return 0
 }
 
@@ -92,6 +104,13 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 	in, err := readInput(stdin)
 	if err != nil {
 		log.Error("parse hook input", "kind", kind, "err", err)
+		return
+	}
+	if kind == "finished" || kind == "turn-start" {
+		resolveSession(cfg, log, in.SessionID, time.Now())
+	}
+	if handledByRespond(cfg, log, kind, in, time.Now()) {
+		log.Debug("handled by the respond hook", "kind", kind)
 		return
 	}
 	st := state.OpenDefault()
@@ -138,6 +157,34 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 	}
 }
 
+// handledByRespond reports whether the PermissionRequest respond hook owns
+// this alert, so the legacy hook must stay silent to avoid a duplicate. That
+// is the case whenever replies are active for permission alerts and for
+// question and plan alerts raised by PreToolUse, and the respond hook has run
+// recently (so it is known to be installed; otherwise, e.g. after upgrading
+// the binary without re-running install, nothing would alert). Elicitation
+// questions (Notification) are not covered by the respond hook and stay legacy.
+func handledByRespond(cfg config.Config, log *logx.Logger, kind string, in event.HookInput, now time.Time) bool {
+	if !cfg.RepliesActive() {
+		return false
+	}
+	switch kind {
+	case "permission":
+	case "question", "plan":
+		if !strings.EqualFold(in.HookEventName, "PreToolUse") {
+			return false
+		}
+	default:
+		return false
+	}
+	st := replyStore(cfg, log)
+	if st == nil {
+		return false // untrusted state: the one-way alerts stay on
+	}
+	snap, err := st.Read()
+	return err == nil && snap.RespondActive(now)
+}
+
 // stdinTimeout bounds how long the hook waits for Claude Code's JSON; a stdin
 // that never closes (a manual run on a terminal) must not hang forever.
 const stdinTimeout = 5 * time.Second
@@ -162,6 +209,26 @@ func readInput(r io.Reader) (event.HookInput, error) {
 		return v.in, v.err
 	case <-time.After(stdinTimeout):
 		return event.HookInput{}, errors.New("timed out reading hook input")
+	}
+}
+
+// drainInput discards what Claude Code writes to stdin (up to the 1 MiB cap)
+// so an early return never leaves it with a broken pipe. It returns as soon as
+// stdin reaches EOF and gives up after stdinTimeout, so a stdin that never
+// closes cannot hang the hook.
+func drainInput(r io.Reader) {
+	if r == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }()
+		_, _ = io.Copy(io.Discard, io.LimitReader(r, 1<<20))
+	}()
+	select {
+	case <-done:
+	case <-time.After(stdinTimeout):
 	}
 }
 
@@ -298,15 +365,7 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 		log.Debug("idle unknown, failing open", "method", det.Method(), "reason", d.Reason)
 	}
 
-	gctx, gcancel := context.WithTimeout(ctx, gitTimeout)
-	a.Project, a.Branch = event.ProjectAndBranch(gctx, a.Cwd)
-	gcancel()
-	if snap, err := st.Read(); err == nil {
-		a.SessionName = snap.SessionTitles[a.SessionID].Title
-	}
-	if a.SessionName == "" && sp.TranscriptPath != "" {
-		a.SessionName = event.TranscriptTitle(sp.TranscriptPath, a.SessionID)
-	}
+	enrichAlert(ctx, st, &a, sp.TranscriptPath)
 
 	// Build the HTTP client first: an alert that cannot be delivered because
 	// of client setup must not consume dedupe and rate-limit slots.
@@ -353,5 +412,18 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 		}); err != nil {
 			log.Error("persist message refs", "err", err)
 		}
+	}
+}
+
+// enrichAlert fills in the project, branch and session name of a.
+func enrichAlert(ctx context.Context, st *state.Store, a *event.Alert, transcriptPath string) {
+	gctx, gcancel := context.WithTimeout(ctx, gitTimeout)
+	a.Project, a.Branch = event.ProjectAndBranch(gctx, a.Cwd)
+	gcancel()
+	if snap, err := st.Read(); err == nil {
+		a.SessionName = snap.SessionTitles[a.SessionID].Title
+	}
+	if a.SessionName == "" && transcriptPath != "" {
+		a.SessionName = event.TranscriptTitle(transcriptPath, a.SessionID)
 	}
 }

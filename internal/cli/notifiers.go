@@ -59,16 +59,22 @@ func buildNotifier(cfg config.Config, name string, store *secrets.Store, hc *htt
 		}
 		return slack.NewBot(tok, cfg.Channels.Slack.Channel, slackOptsWith(hc)...), nil
 	case "telegram":
-		tok, _, err := store.Get(secrets.KeyTelegramBotToken)
-		if err != nil {
-			return nil, secretErr(secrets.KeyTelegramBotToken, err)
-		}
-		if cfg.Channels.Telegram.ChatID == "" {
-			return nil, errors.New("channels.telegram.chat_id is not set")
-		}
-		return telegram.New(tok, string(cfg.Channels.Telegram.ChatID), telegramOptsWith(hc)...), nil
+		return buildTelegram(cfg, store, hc)
 	}
 	return nil, fmt.Errorf("unknown channel %q", name)
+}
+
+// buildTelegram creates the Telegram notifier (also used for replies, which
+// need its concrete type).
+func buildTelegram(cfg config.Config, store *secrets.Store, hc *http.Client) (*telegram.Notifier, error) {
+	tok, _, err := store.Get(secrets.KeyTelegramBotToken)
+	if err != nil {
+		return nil, secretErr(secrets.KeyTelegramBotToken, err)
+	}
+	if cfg.Channels.Telegram.ChatID == "" {
+		return nil, errors.New("channels.telegram.chat_id is not set")
+	}
+	return telegram.New(tok, string(cfg.Channels.Telegram.ChatID), telegramOptsWith(hc)...), nil
 }
 
 // sendResult is the outcome of sending to one channel.

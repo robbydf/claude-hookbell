@@ -9,7 +9,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -111,4 +113,21 @@ func readBundle(path string) ([]byte, error) {
 		return nil, fmt.Errorf("read CA bundle: %w", err)
 	}
 	return data, nil
+}
+
+// LoopbackBaseURL reports whether raw is an http or https URL whose host is a
+// loopback address (127.0.0.0/8, ::1) or "localhost". It is the only kind of
+// API base URL override hookbell honours: an override that points elsewhere
+// would receive the bot token.
+func LoopbackBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return false
+	}
+	h := u.Hostname()
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }

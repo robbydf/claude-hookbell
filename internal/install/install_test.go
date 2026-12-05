@@ -111,7 +111,7 @@ func TestRoundTripAndIdempotent(t *testing.T) {
 			if err != nil || changed2 || !bytes.Equal(m1, m2) {
 				t.Fatalf("merge not idempotent: changed=%v err=%v", changed2, err)
 			}
-			if st := Inspect(m1); len(st.Missing) != 0 || len(st.InstalledEntries) != 8 {
+			if st := Inspect(m1); len(st.Missing) != 0 || len(st.InstalledEntries) != len(Entries("hookbell")) {
 				t.Fatalf("inspect after merge: %+v", st)
 			}
 			u, changedU, err := Unmerge(m1)
@@ -201,7 +201,7 @@ func TestInvalid(t *testing.T) {
 
 func TestInspect(t *testing.T) {
 	st := Inspect([]byte(`{"enabledPlugins":{"hookbell@robbydf":true},"disableAllHooks":true}`))
-	if !st.PluginEnabled || !st.DisableAllHooks || len(st.Missing) != 8 {
+	if !st.PluginEnabled || !st.DisableAllHooks || len(st.Missing) != len(Entries("hookbell")) {
 		t.Fatalf("%+v", st)
 	}
 	st = Inspect([]byte(`{"enabledPlugins":{"hookbell@x":false}}`))
@@ -314,8 +314,11 @@ func TestPluginHooksMatchEntries(t *testing.T) {
 			}
 			h := g.Hooks[0]
 			k, ok := hookbellKind(h.Command)
-			if !ok || h.Type != "command" || !h.Async || h.Timeout != 10 || h.Command != Command(k) {
+			if !ok || h.Type != "command" || h.Command != Command(k) {
 				t.Fatalf("bad handler %+v", h)
+			}
+			if wa, wt := Spec(k); h.Async != wa || h.Timeout != float64(wt) {
+				t.Fatalf("handler %s: async=%v timeout=%v, want %v/%d", k, h.Async, h.Timeout, wa, wt)
 			}
 			got[Entry{ev, g.Matcher, k}] = true
 		}
@@ -345,7 +348,7 @@ func TestPluginManifest(t *testing.T) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m["name"] != "hookbell" || m["version"] == "" {
+	if m["name"] != "hookbell" || m["version"] != "0.2.0" {
 		t.Fatalf("%v", m)
 	}
 }
@@ -499,7 +502,7 @@ func TestExecFormForCustomBinary(t *testing.T) {
 		}
 		for _, h := range hs {
 			args, _ := h["args"].([]any)
-			if h["type"] != "command" || h["command"] != bin || len(args) != 2 || args[0] != "hook" || h["async"] != true || h["timeout"] != float64(10) {
+			if h["type"] != "command" || h["command"] != bin || len(args) != 2 || args[0] != "hook" {
 				t.Errorf("bad exec handler %v", h)
 			}
 			if k, ok := handlerKind(&object{members: []member{{"command", bin}, {"args", []any{"hook", args[1]}}}}); !ok || k != args[1] {
@@ -625,4 +628,138 @@ func canonicalAfterUnmerge(t *testing.T, doc string) []byte {
 	out, _, _ := Merge([]byte(doc), "hookbell")
 	back, _, _ := Unmerge(out)
 	return back
+}
+
+func handlerFor(t *testing.T, doc []byte, event, kind string) map[string]any {
+	t.Helper()
+	var f struct {
+		Hooks map[string][]struct {
+			Matcher string           `json:"matcher"`
+			Hooks   []map[string]any `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(doc, &f); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range f.Hooks[event] {
+		for _, h := range g.Hooks {
+			if strings.HasSuffix(h["command"].(string), " hook "+kind) {
+				if g.Matcher != "*" {
+					t.Errorf("%s matcher = %q", event, g.Matcher)
+				}
+				return h
+			}
+		}
+	}
+	t.Fatalf("no %s handler under %s", kind, event)
+	return nil
+}
+
+func TestReplyHooksWiring(t *testing.T) {
+	out, _, err := Merge([]byte("{}"), "hookbell")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := handlerFor(t, out, "PermissionRequest", "respond")
+	if resp["command"] != "hookbell hook respond" || resp["async"] != false || resp["timeout"] != float64(3600) {
+		t.Errorf("respond handler: %v", resp)
+	}
+	done := handlerFor(t, out, "PostToolUse", "tool-done")
+	if done["command"] != "hookbell hook tool-done" || done["async"] != true || done["timeout"] != float64(10) {
+		t.Errorf("tool-done handler: %v", done)
+	}
+	fail := handlerFor(t, out, "PostToolUseFailure", "tool-done")
+	if fail["command"] != "hookbell hook tool-done" || fail["async"] != true || fail["timeout"] != float64(10) {
+		t.Errorf("tool-done failure handler: %v", fail)
+	}
+	st := Inspect(out)
+	found := map[string]Handler{}
+	for _, h := range st.Handlers {
+		found[h.Entry.Kind] = h
+	}
+	if h := found["respond"]; h.Async || h.Timeout != 3600 || h.Entry.Event != "PermissionRequest" || h.Entry.Matcher != "*" {
+		t.Errorf("inspect respond: %+v", h)
+	}
+	if h := found["tool-done"]; !h.Async || h.Timeout != 10 {
+		t.Errorf("inspect tool-done: %+v", h)
+	}
+}
+
+func TestStaleReplyHooksRepaired(t *testing.T) {
+	// A respond hook someone made async with a short timeout, plus user extras.
+	doc := `{"hooks":{"PermissionRequest":[{"matcher":"*","hooks":[{"type":"command","command":"hookbell hook respond","async":true,"timeout":10,"statusMessage":"mine"},{"type":"command","command":"my-guard.sh"}]}]}}`
+	out, changed, err := Merge([]byte(doc), "hookbell")
+	if err != nil || !changed {
+		t.Fatal(err, changed)
+	}
+	resp := handlerFor(t, out, "PermissionRequest", "respond")
+	if resp["async"] != false || resp["timeout"] != float64(3600) || resp["statusMessage"] != "mine" {
+		t.Errorf("not repaired: %v", resp)
+	}
+	if !strings.Contains(string(out), "my-guard.sh") {
+		t.Error("user hook lost")
+	}
+	if n := strings.Count(string(out), "hookbell hook respond"); n != 1 {
+		t.Errorf("respond handlers = %d", n)
+	}
+	// A respond hook under another matcher is stale and pruned.
+	doc = `{"hooks":{"PermissionRequest":[{"matcher":"Bash","hooks":[{"type":"command","command":"hookbell hook respond","timeout":3600}]}]}}`
+	out, _, err = Merge([]byte(doc), "hookbell")
+	if err != nil || strings.Count(string(out), "hookbell hook respond") != 1 || strings.Contains(string(out), `"Bash"`) {
+		t.Errorf("stale matcher kept (err %v):\n%s", err, out)
+	}
+}
+
+func TestUninstallRemovesReplyHooks(t *testing.T) {
+	user := `{"hooks":{"PermissionRequest":[{"matcher":"Bash","hooks":[{"type":"command","command":"guard.sh"}]}],"PostToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"lint.sh"}]}]}}`
+	merged, _, err := Merge([]byte(user), "hookbell")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(merged), "hookbell hook respond") || !strings.Contains(string(merged), "hookbell hook tool-done") {
+		t.Fatal("reply hooks not merged")
+	}
+	un, changed, err := Unmerge(merged)
+	if err != nil || !changed {
+		t.Fatal(err, changed)
+	}
+	if strings.Contains(string(un), "hookbell") || !strings.Contains(string(un), "guard.sh") || !strings.Contains(string(un), "lint.sh") {
+		t.Errorf("uninstall result:\n%s", un)
+	}
+	if strings.Contains(string(un), "PostToolUseFailure") {
+		t.Error("PostToolUseFailure group left behind")
+	}
+	if mustNormalize(t, user) != string(un) {
+		t.Errorf("round trip changed user hooks:\n%s", un)
+	}
+}
+
+func TestExecFormReplyHooks(t *testing.T) {
+	bin := absHookbell(t, "with space")
+	out, _, err := Merge([]byte("{}"), bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		event, kind string
+		async       bool
+		timeout     float64
+	}{{"PermissionRequest", "respond", false, 3600}, {"PostToolUse", "tool-done", true, 10}, {"PostToolUseFailure", "tool-done", true, 10}} {
+		var f struct {
+			Hooks map[string][]struct {
+				Hooks []map[string]any `json:"hooks"`
+			} `json:"hooks"`
+		}
+		if err := json.Unmarshal(out, &f); err != nil {
+			t.Fatal(err)
+		}
+		h := f.Hooks[c.event][0].Hooks[0]
+		args, _ := h["args"].([]any)
+		if h["command"] != bin || len(args) != 2 || args[1] != c.kind || h["async"] != c.async || h["timeout"] != c.timeout {
+			t.Errorf("%s: %v", c.event, h)
+		}
+	}
+	if _, changed, _ := Merge(out, bin); changed {
+		t.Error("exec form reply hooks not idempotent")
+	}
 }

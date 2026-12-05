@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/slack"
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
 	"github.com/robbydf/claude-hookbell/internal/config"
@@ -45,6 +47,8 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	doctorChannels(r, cfg)
 	doctorIdle(r, cfg)
 	doctorHooks(r)
+	doctorReplies(r, cfg)
+	doctorOverrides(r)
 	logPath := cfg.General.LogFile
 	if logPath == "" {
 		logPath = logx.DefaultPath()
@@ -248,6 +252,246 @@ func doctorHooks(r *report) {
 		}
 		if only {
 			r.fail("managed settings %s set allowManagedHooksOnly: hooks from settings.json and plugins will not fire unless the plugin is force-enabled by managed settings", mp)
+		}
+	}
+}
+
+// doctorOverrides reports API URL overrides that hookbell refuses to use.
+func doctorOverrides(r *report) {
+	for _, n := range ignoredOverrides() {
+		r.warn("%s points to a non-loopback host (%s) and is ignored: only loopback overrides are honoured", n, overrideHost(n))
+	}
+}
+
+// claudeDefaultHookTimeout is Claude Code's timeout for a command hook that
+// sets none.
+const claudeDefaultHookTimeout = 600 * time.Second
+
+// doctorWebhook warns when the bot has a webhook set: Telegram then rejects
+// getUpdates with a 409 conflict, so replies could never be received.
+func doctorWebhook(r *report, cfg config.Config) {
+	tok, _, err := secretStore().Get(secrets.KeyTelegramBotToken)
+	if err != nil {
+		return // doctorChannels already reported the missing token
+	}
+	probeCfg := cfg
+	probeCfg.General.HTTPTimeout = config.Duration(3 * time.Second)
+	hc, err := newHTTPClient(probeCfg, nil)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	u, err := telegram.New(tok, string(cfg.Channels.Telegram.ChatID), telegramOptsWith(hc)...).WebhookURL(ctx)
+	switch {
+	case err != nil:
+		r.warn("replies: could not check for a Telegram webhook: %s", cleanText(err))
+	case u != "":
+		r.fail("replies: a webhook is set on this bot, so replies can't be received (getUpdates returns 409); remove it with deleteWebhook")
+	}
+}
+
+// doctorTelegramReplies reports the Telegram side of the reply setup and
+// whether Telegram takes part in replies.
+func doctorTelegramReplies(r *report, cfg config.Config) bool {
+	tg := cfg.Channels.Telegram
+	if !tg.Enabled || tg.ChatID == "" {
+		return false
+	}
+	if _, ok := cfg.ChatIDInt(); !ok {
+		r.warn("replies: channels.telegram.chat_id %q is not a numeric chat ID: Telegram replies are off and its alerts stay one-way (use the numeric ID, not @name)", string(tg.ChatID))
+		return false
+	}
+	if len(cfg.AllowedTelegramUsers()) == 0 {
+		if len(tg.AllowedUserIDs) > 0 {
+			r.warn("replies: channels.telegram.allowed_user_ids has no valid user ID: Telegram replies are off")
+		} else {
+			r.warn("replies: chat_id %s is a group chat and channels.telegram.allowed_user_ids is empty: Telegram replies are off (list the Telegram user IDs allowed to answer)", string(tg.ChatID))
+		}
+		return false
+	}
+	users := make([]string, 0, 4)
+	for _, u := range cfg.AllowedTelegramUsers() {
+		users = append(users, strconv.FormatInt(u, 10))
+	}
+	r.ok("replies: Telegram user IDs allowed to answer: %s", strings.Join(users, ", "))
+	if lvl := cfg.LevelFor("telegram"); channel.Level(lvl) != channel.LevelFull {
+		r.warn("replies: the telegram content level is %s: phone approval is disabled and permissions and plans get only Deny / Keep planning buttons (set content_level = \"full\" for Telegram to approve from your phone)", lvl)
+	}
+	doctorWebhook(r, cfg)
+	return true
+}
+
+// slackOpenHint explains the usual causes of an apps.connections.open failure.
+func slackOpenHint(err error) string {
+	var ae *slack.APIError
+	if !errors.As(err, &ae) {
+		return ""
+	}
+	switch ae.Code {
+	case "not_allowed_token_type":
+		return "this is not an app-level token; create one under Basic Information, App-Level Tokens, with the connections:write scope (the xoxb- bot token does not work here)"
+	case "invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive":
+		return "Slack rejected the app-level token; it may be revoked, mistyped or from another app. Create a new one under Basic Information, App-Level Tokens (scope connections:write)"
+	case "missing_scope":
+		return "the app-level token lacks the connections:write scope"
+	case "ratelimited":
+		return "Slack is rate limiting this app; try again in a minute"
+	}
+	return ""
+}
+
+// doctorSlackReplies reports the Slack side of the reply setup and whether
+// Slack takes part in replies. A Slack channel that was never set up for
+// replies (no app-level token and no allowed users) only gets a note.
+func doctorSlackReplies(r *report, cfg config.Config) bool {
+	sl := cfg.Channels.Slack
+	if !sl.Enabled {
+		return false
+	}
+	if sl.Mode == "webhook" {
+		r.warn("replies: Slack is in webhook mode, which is send-only: Slack gets one-way alerts (phone replies need bot mode, an app-level token and Socket Mode, see the README)")
+		return false
+	}
+	store := secretStore()
+	appTok, appSrc, appErr := store.Get(secrets.KeySlackAppToken)
+	intent := len(sl.AllowedUserIDs) > 0 || appErr == nil
+	if !intent {
+		r.ok("replies: Slack is not set up for replies (no app-level token and no channels.slack.allowed_user_ids): Slack gets one-way alerts; see the README, \"Slack replies\"")
+		return false
+	}
+	active := true
+	switch {
+	case sl.Channel == "":
+		active = false // doctorChannels reports the missing channel
+	case !config.ValidSlackChannelID(sl.Channel):
+		r.fail("replies: channels.slack.channel %q is not a channel ID (C..., G... or D...): taps are matched against the channel ID, so Slack replies are off; use the ID, not the name", sl.Channel)
+		active = false
+	}
+	if users := cfg.AllowedSlackUsers(); len(users) == 0 {
+		active = false
+		switch {
+		case len(sl.AllowedUserIDs) > 0:
+			r.fail("replies: channels.slack.allowed_user_ids has no valid Slack member ID (U... or W...): Slack replies are off")
+		case strings.HasPrefix(sl.Channel, "D"):
+			r.fail("replies: channels.slack.allowed_user_ids is empty: Slack replies are off (add your Slack member ID, or re-run `hookbell init`)")
+		default:
+			r.fail("replies: channel %s is a channel and channels.slack.allowed_user_ids is empty: Slack replies are off (list the Slack member IDs allowed to answer)", sl.Channel)
+		}
+	} else {
+		r.ok("replies: Slack member IDs allowed to answer: %s", strings.Join(users, ", "))
+	}
+	if appErr != nil {
+		active = false
+		if errors.Is(appErr, secrets.ErrNotFound) {
+			r.fail("slack app-level token: not set (run `hookbell init` or set %s); without it Slack replies are off", secrets.EnvName(secrets.KeySlackAppToken))
+		} else {
+			r.fail("slack app-level token: %s", cleanText(appErr))
+		}
+	} else {
+		r.ok("slack app-level token: present (%s) %s", appSrc, secrets.Mask(appTok))
+		if !strings.HasPrefix(appTok, "xapp-") {
+			r.warn("replies: the Slack app-level token does not start with xapp-; a bot token (xoxb-) cannot open a Socket Mode connection")
+		}
+		probeCfg := cfg
+		probeCfg.General.HTTPTimeout = config.Duration(3 * time.Second)
+		if hc, err := newHTTPClient(probeCfg, nil); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, oerr := slack.NewAPI(appTok, slackOptsWith(hc)...).OpenConnection(ctx)
+			cancel()
+			switch {
+			case oerr == nil:
+				r.ok("replies: Slack apps.connections.open succeeded (the connection is not held)")
+			case slackOpenHint(oerr) != "":
+				r.fail("replies: slack apps.connections.open: %s: %s", cleanText(oerr), slackOpenHint(oerr))
+			default:
+				r.fail("replies: slack apps.connections.open: %s", cleanText(oerr))
+			}
+		}
+	}
+	if lvl := cfg.LevelFor("slack"); channel.Level(lvl) != channel.LevelFull {
+		r.warn("replies: the slack content level is %s: phone approval is disabled and permissions and plans get only Deny / Keep planning buttons (set content_level = \"full\" for Slack to approve from your phone)", lvl)
+	}
+	r.ok("replies: note: the Slack app must have Interactivity and Socket Mode enabled (and be reinstalled after changing its manifest); hookbell cannot verify that, see the README")
+	return active
+}
+
+// doctorReplies checks the two-way reply setup.
+func doctorReplies(r *report, cfg config.Config) {
+	if !cfg.Replies.Enabled {
+		r.ok("replies: disabled (set replies.enabled = true for phone answers via Telegram or Slack)")
+		return
+	}
+	r.ok("replies: enabled, timeout %s", cfg.Replies.Timeout.D())
+	tgOn := doctorTelegramReplies(r, cfg)
+	slOn := doctorSlackReplies(r, cfg)
+	if !tgOn && !slOn {
+		if !cfg.Channels.Telegram.Enabled && !cfg.Channels.Slack.Enabled {
+			r.warn("replies are enabled but neither Telegram nor Slack is enabled and configured: replies are off and alerts stay one-way")
+		} else {
+			r.warn("replies are enabled but no channel is set up for them (see above): replies are off and alerts stay one-way")
+		}
+		return
+	}
+	if _, err := state.ReplyStore(); err != nil {
+		r.warn("replies: the state directory cannot be trusted, so replies are inactive: %s", cleanText(err))
+	}
+
+	path := install.SettingsPath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		r.warn("replies: cannot read %s to check the PermissionRequest hook", path)
+		return
+	}
+	st := install.Inspect(data)
+	var respond int
+	var asyncRespond bool
+	done := map[string]int{}
+	for _, h := range st.Handlers {
+		switch h.Entry.Kind {
+		case install.KindToolDone:
+			done[h.Entry.Event]++
+		case install.KindRespond:
+			respond++
+			if h.Async {
+				asyncRespond = true
+				r.fail("replies: the PermissionRequest hook in %s is async, so it cannot answer; re-run `hookbell install`", path)
+			}
+			need := cfg.Replies.Timeout.D() + time.Minute
+			switch {
+			case h.Timeout <= 0:
+				if claudeDefaultHookTimeout < need {
+					r.warn("replies: the PermissionRequest hook has no timeout set (Claude Code's default of %s applies), below replies.timeout + 1m (%s); re-run `hookbell install`", claudeDefaultHookTimeout, need)
+				}
+			case time.Duration(h.Timeout*float64(time.Second)) < need:
+				r.warn("replies: the PermissionRequest hook timeout is %.0fs, below replies.timeout + 1m (%s); re-run `hookbell install`", h.Timeout, need)
+			}
+		}
+	}
+	switch {
+	case respond == 0 && st.PluginEnabled:
+		r.ok("replies: the PermissionRequest and tool-done hooks are provided by the plugin (not inspected); plugin version 0.2.0 or newer is required for replies")
+	case respond == 0:
+		r.fail("replies: no PermissionRequest hook is installed, so phone replies cannot work; run `hookbell install`")
+	case st.PluginEnabled:
+		r.fail("replies: the plugin is enabled and %s also has %d respond hook(s), so two respond hooks run: each posts its own message and receives answers, and dedupe does not apply; remove one integration path (`hookbell uninstall` or disable the plugin)", path, respond)
+	case respond > 1:
+		r.fail("replies: %d PermissionRequest respond hooks are installed (duplicate wiring): each posts its own message and receives answers, and dedupe does not apply; re-run `hookbell install`", respond)
+	case !asyncRespond:
+		r.ok("replies: PermissionRequest hook installed (not async)")
+	}
+	if snap, err := state.OpenDefault().Read(); err == nil {
+		if snap.RespondActive(time.Now()) {
+			r.ok("replies: the respond hook last ran %s", snap.RespondSeen.Local().Format("2006-01-02 15:04"))
+		} else {
+			r.ok("replies: the respond hook has not run in the last 7 days (or ever): the one-way permission, question and plan alerts stay active until it does, so nothing is lost; it runs on the next permission prompt once it is installed (`hookbell install`)")
+		}
+	}
+	if !st.PluginEnabled {
+		for _, ev := range []string{"PostToolUse", "PostToolUseFailure"} {
+			if done[ev] == 0 {
+				r.warn("replies: no %s hook is installed; a terminal answer will leave the phone buttons live until they time out; run `hookbell install`", ev)
+			}
 		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,7 +43,28 @@ func Entries(binary string) []Entry {
 		{"Stop", "", "finished"},
 		{"UserPromptSubmit", "", "turn-start"},
 		{"SessionStart", "", "session-start"},
+		{"PermissionRequest", "*", KindRespond},
+		{"PostToolUse", "*", KindToolDone},
+		{"PostToolUseFailure", "*", KindToolDone},
 	}
+}
+
+// Hook kinds of the two-way reply hooks.
+const (
+	KindRespond  = "respond"   // PermissionRequest: waits for a phone answer; not async
+	KindToolDone = "tool-done" // PostToolUse and PostToolUseFailure: tells a waiting respond hook the terminal answered
+)
+
+// RespondTimeout is the timeout (seconds) of the PermissionRequest hook. The
+// hook may legitimately wait up to replies.timeout (at most 55 minutes).
+const RespondTimeout = 3600
+
+// Spec returns the async flag and timeout in seconds hookbell installs for kind.
+func Spec(kind string) (async bool, timeout int) {
+	if kind == KindRespond {
+		return false, RespondTimeout
+	}
+	return true, 10
 }
 
 // execForm reports whether binary is written as an exec-form handler (command
@@ -67,7 +89,8 @@ func handlerMembers(binary, kind string) []member {
 	} else {
 		ms = append(ms, member{"command", Command(kind)})
 	}
-	return append(ms, member{"async", true}, member{"timeout", json.Number("10")})
+	async, timeout := Spec(kind)
+	return append(ms, member{"async", async}, member{"timeout", json.Number(strconv.Itoa(timeout))})
 }
 
 func handlerObject(binary, kind string) *object {
@@ -186,6 +209,21 @@ func handlerParse(h any) (binary, kind string, ok bool) {
 		return "", "", false
 	}
 	return cs, k, true
+}
+
+func handlerInfo(e Entry, h any) Handler {
+	hi := Handler{Entry: e}
+	if o, ok := h.(*object); ok {
+		if v, ok := o.get("async"); ok {
+			hi.Async = v == true
+		}
+		if v, ok := o.get("timeout"); ok {
+			if n, ok := v.(json.Number); ok {
+				hi.Timeout, _ = n.Float64()
+			}
+		}
+	}
+	return hi
 }
 
 func groupMatcher(g *object) string {
@@ -465,11 +503,19 @@ func Unmerge(doc []byte) (out []byte, changed bool, err error) {
 
 // Status is the result of inspecting a settings document.
 type Status struct {
-	InstalledEntries []Entry  // hookbell entries found
-	Missing          []Entry  // canonical entries not found (binary ignored)
-	Binaries         []string // distinct executables used by installed entries
-	PluginEnabled    bool     // enabledPlugins has "hookbell@..." == true
+	InstalledEntries []Entry   // hookbell entries found
+	Handlers         []Handler // the same entries with their async flag and timeout
+	Missing          []Entry   // canonical entries not found (binary ignored)
+	Binaries         []string  // distinct executables used by installed entries
+	PluginEnabled    bool      // enabledPlugins has "hookbell@..." == true
 	DisableAllHooks  bool
+}
+
+// Handler is an installed hookbell handler as written in settings.
+type Handler struct {
+	Entry   Entry
+	Async   bool
+	Timeout float64 // seconds; 0 when absent
 }
 
 // Inspect reports how hookbell is wired in doc.
@@ -494,7 +540,9 @@ func Inspect(doc []byte) Status {
 							if !slices.Contains(st.Binaries, b) {
 								st.Binaries = append(st.Binaries, b)
 							}
-							st.InstalledEntries = append(st.InstalledEntries, Entry{m.Key, groupMatcher(go_), k})
+							e := Entry{m.Key, groupMatcher(go_), k}
+							st.InstalledEntries = append(st.InstalledEntries, e)
+							st.Handlers = append(st.Handlers, handlerInfo(e, h))
 						}
 					}
 				}

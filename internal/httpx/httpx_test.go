@@ -190,3 +190,28 @@ func TestControlCharactersInBundlePathRejected(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestLoopbackBaseURL(t *testing.T) {
+	for u, want := range map[string]bool{
+		"http://127.0.0.1:8080":          true,
+		"http://127.1.2.3/x":             true,
+		"http://[::1]:9":                 true,
+		"https://localhost:1":            true,
+		"http://LOCALHOST":               true,
+		"https://api.telegram.org":       false,
+		"https://evil.example.net":       false,
+		"http://127.0.0.1.evil.example/": false,
+		"http://localhost.evil.example/": false,
+		"http://127.0.0.1@evil.example/": false,
+		"http://user:pw@127.0.0.1/":      false,
+		"http://10.0.0.1/":               false,
+		"http://0.0.0.0/":                false,
+		"ftp://127.0.0.1/":               false,
+		"127.0.0.1:8080":                 false,
+		"":                               false,
+	} {
+		if got := LoopbackBaseURL(u); got != want {
+			t.Errorf("LoopbackBaseURL(%q) = %v, want %v", u, got, want)
+		}
+	}
+}

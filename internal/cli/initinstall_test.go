@@ -104,7 +104,7 @@ func initInstallRun(t *testing.T) (settings, out string) {
 
 func runInitInstall(t *testing.T) string {
 	t.Helper()
-	script := strings.Join([]string{"both", "bot", "xoxb-wizard-token-9999", "dm", "U123",
+	script := strings.Join([]string{"both", "bot", "xoxb-wizard-token-9999", "dm", "U123", "n",
 		"123456:WIZARDtokenABCdef", "y", "full", "", "y", "n"}, "\n") + "\n"
 	var out bytes.Buffer
 	if code := Run([]string{"init"}, strings.NewReader(script), &out, &out); code != 0 {
@@ -129,7 +129,7 @@ func TestInitInstallKeepsExecForm(t *testing.T) {
 	withInjected(t, noPath, func() (string, error) { return hb, nil })
 	runInitInstall(t)
 	data, _ := os.ReadFile(settings)
-	if n := strings.Count(string(data), `"args"`); n != 8 {
+	if n := strings.Count(string(data), `"args"`); n != len(install.Entries("hookbell")) {
 		t.Errorf("exec-form handlers = %d\n%s", n, data)
 	}
 	if strings.Contains(string(data), `"hookbell hook`) {
@@ -143,7 +143,7 @@ func TestInitInstallNoPathUsesExecutable(t *testing.T) {
 	withInjected(t, noPath, func() (string, error) { return hb, nil })
 	out := runInitInstall(t)
 	data, _ := os.ReadFile(settings)
-	if n := strings.Count(string(data), `"args"`); n != 8 {
+	if n := strings.Count(string(data), `"args"`); n != len(install.Entries("hookbell")) {
 		t.Errorf("exec-form handlers = %d\n%s", n, data)
 	}
 	if !strings.Contains(out, "Installing hooks that run:") {

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -16,7 +17,7 @@ func TestMissingFileGivesDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg != Defaults() {
+	if !reflect.DeepEqual(cfg, Defaults()) {
 		t.Errorf("got %+v", cfg)
 	}
 	if cfg.Noise.RateLimit != (RateLimit{10, 5 * time.Minute}) {
@@ -130,7 +131,7 @@ func TestWriteRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != want {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v\nwant %+v", got, want)
 	}
 }
@@ -362,5 +363,220 @@ func TestLenientUnresolvablePathsDoNotFailLoad(t *testing.T) {
 	}
 	if _, err := LoadFrom(path, func(string) string { return "" }); err == nil {
 		t.Error("strict load accepted an unresolvable path")
+	}
+}
+
+func TestRepliesDefaultsAndParsing(t *testing.T) {
+	d := Defaults()
+	if d.Replies.Enabled || d.Replies.Timeout.D() != 30*time.Minute || d.RepliesActive() {
+		t.Errorf("defaults: %+v", d.Replies)
+	}
+	path := filepath.Join(t.TempDir(), "config.toml")
+	body := `[channels.telegram]
+enabled = true
+chat_id = -100123
+allowed_user_ids = [111, "222"]
+[replies]
+enabled = true
+timeout = "10m"
+`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFrom(path, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Replies.Enabled || cfg.Replies.Timeout.D() != 10*time.Minute {
+		t.Errorf("replies: %+v", cfg.Replies)
+	}
+	if got := cfg.AllowedTelegramUsers(); !reflect.DeepEqual(got, []int64{111, 222}) {
+		t.Errorf("allowed = %v", got)
+	}
+	if !cfg.RepliesActive() {
+		t.Error("replies should be active")
+	}
+	// Round trip through Write keeps the list.
+	out := filepath.Join(t.TempDir(), "out.toml")
+	if err := Write(out, cfg); err != nil {
+		t.Fatal(err)
+	}
+	again, err := LoadFrom(out, envMap(nil))
+	if err != nil || !reflect.DeepEqual(again, cfg) {
+		t.Errorf("round trip: %v\n%+v\n%+v", err, again, cfg)
+	}
+	// A single scalar is accepted too.
+	if err := os.WriteFile(path, []byte("[channels.telegram]\nallowed_user_ids = 5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := LoadFrom(path, envMap(nil)); err != nil || !reflect.DeepEqual(cfg.AllowedTelegramUsers(), []int64{5}) {
+		t.Errorf("scalar: %v %v", cfg.Channels.Telegram.AllowedUserIDs, err)
+	}
+}
+
+func TestRepliesEnv(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "none.toml")
+	cfg, err := LoadFrom(path, envMap(map[string]string{
+		"HOOKBELL_REPLIES_ENABLED":           "true",
+		"HOOKBELL_REPLIES_TIMEOUT":           "45s",
+		"HOOKBELL_TELEGRAM_ALLOWED_USER_IDS": " 7, 8 ,,9",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Replies.Enabled || cfg.Replies.Timeout.D() != 45*time.Second {
+		t.Errorf("replies: %+v", cfg.Replies)
+	}
+	if got := cfg.AllowedTelegramUsers(); !reflect.DeepEqual(got, []int64{7, 8, 9}) {
+		t.Errorf("allowed = %v", got)
+	}
+	if _, err := LoadFrom(path, envMap(map[string]string{"HOOKBELL_REPLIES_ENABLED": "maybe"})); err == nil {
+		t.Error("bad boolean accepted")
+	}
+}
+
+func TestRepliesTimeoutValidation(t *testing.T) {
+	tests := []struct {
+		in string
+		ok bool
+	}{
+		{"30s", true}, {"29s", false}, {"30m", true}, {"55m", true}, {"56m", false}, {"1h", false}, {"0s", false}, {"-5m", false},
+	}
+	for _, tc := range tests {
+		_, err := LoadFrom(filepath.Join(t.TempDir(), "x.toml"), envMap(map[string]string{"HOOKBELL_REPLIES_TIMEOUT": tc.in}))
+		if (err == nil) != tc.ok {
+			t.Errorf("timeout %s: err = %v", tc.in, err)
+		}
+	}
+	// The hook path never fails on it: it warns and uses the default.
+	path := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(path, []byte("[replies]\nenabled = true\ntimeout = \"2h\"\n[channels.telegram]\nallowed_user_ids = [\"abc\", 3]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFrom(path, envMap(nil)); err == nil {
+		t.Error("strict load accepted a bad timeout")
+	}
+	cfg, warns, err := loadFrom(path, envMap(nil), true)
+	if err != nil {
+		t.Fatalf("lenient: %v", err)
+	}
+	if cfg.Replies.Timeout.D() != 30*time.Minute || len(warns) != 2 {
+		t.Errorf("timeout=%s warns=%v", cfg.Replies.Timeout.D(), warns)
+	}
+	if got := cfg.AllowedTelegramUsers(); !reflect.DeepEqual(got, []int64{3}) {
+		t.Errorf("allowed = %v", got)
+	}
+	// Strict mode rejects a non-numeric user ID.
+	if err := os.WriteFile(path, []byte("[channels.telegram]\nallowed_user_ids = [\"abc\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFrom(path, envMap(nil)); err == nil {
+		t.Error("strict load accepted allowed_user_ids = abc")
+	}
+}
+
+func TestAllowedTelegramUsersAndRepliesActive(t *testing.T) {
+	mk := func(enabled bool, tgEnabled bool, chat string, ids ...string) Config {
+		c := Defaults()
+		c.Replies.Enabled = enabled
+		c.Channels.Telegram = Telegram{Enabled: tgEnabled, ChatID: ChatID(chat), AllowedUserIDs: ids}
+		return c
+	}
+	tests := []struct {
+		name    string
+		cfg     Config
+		allowed []int64
+		active  bool
+	}{
+		{"private chat defaults to itself", mk(true, true, "555"), []int64{555}, true},
+		{"private chat with explicit list", mk(true, true, "555", "9"), []int64{9}, true},
+		{"group chat without list", mk(true, true, "-100777"), nil, false},
+		{"group chat with list", mk(true, true, "-100777", "1", "2"), []int64{1, 2}, true},
+		{"explicit list of only garbage fails closed", mk(true, true, "555", "x"), nil, false},
+		{"channel username is not a chat id", mk(true, true, "@chan"), nil, false},
+		{"replies disabled", mk(false, true, "555"), []int64{555}, false},
+		{"telegram disabled", mk(true, false, "555"), []int64{555}, false},
+		{"no chat", mk(true, true, ""), nil, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.AllowedTelegramUsers(); !reflect.DeepEqual(got, tc.allowed) {
+				t.Errorf("allowed = %v, want %v", got, tc.allowed)
+			}
+			if got := tc.cfg.RepliesActive(); got != tc.active {
+				t.Errorf("active = %v, want %v", got, tc.active)
+			}
+		})
+	}
+}
+
+func TestExampleConfigLoads(t *testing.T) {
+	cfg, err := LoadFrom("../../config.example.toml", envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Replies.Enabled || cfg.Replies.Timeout.D() != 30*time.Minute {
+		t.Errorf("example replies: %+v", cfg.Replies)
+	}
+}
+
+func TestSlackRepliesActiveAndAllowedUsers(t *testing.T) {
+	mk := func(mutate func(*Config)) Config {
+		c := Defaults()
+		c.Replies.Enabled = true
+		c.Channels.Slack = Slack{Enabled: true, Mode: "bot", Channel: "D123ABC", AllowedUserIDs: UserIDs{"U1ABC"}}
+		if mutate != nil {
+			mutate(&c)
+		}
+		return c
+	}
+	tests := []struct {
+		name   string
+		cfg    Config
+		active bool
+	}{
+		{"active", mk(nil), true},
+		{"replies off", mk(func(c *Config) { c.Replies.Enabled = false }), false},
+		{"slack off", mk(func(c *Config) { c.Channels.Slack.Enabled = false }), false},
+		{"webhook mode", mk(func(c *Config) { c.Channels.Slack.Mode = "webhook" }), false},
+		{"channel name", mk(func(c *Config) { c.Channels.Slack.Channel = "#general" }), false},
+		{"no users", mk(func(c *Config) { c.Channels.Slack.AllowedUserIDs = nil }), false},
+		{"garbage users", mk(func(c *Config) { c.Channels.Slack.AllowedUserIDs = UserIDs{"bob"} }), false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.SlackRepliesActive(); got != tc.active {
+				t.Errorf("SlackRepliesActive = %v, want %v", got, tc.active)
+			}
+			if got := tc.cfg.RepliesActive(); got != tc.active {
+				t.Errorf("RepliesActive = %v, want %v", got, tc.active)
+			}
+		})
+	}
+	c := mk(func(c *Config) { c.Channels.Slack.AllowedUserIDs = UserIDs{" U1ABC ", "bad", "W2DEF"} })
+	if got := c.AllowedSlackUsers(); !reflect.DeepEqual(got, []string{"U1ABC", "W2DEF"}) {
+		t.Errorf("allowed = %v", got)
+	}
+}
+
+func TestSlackAllowedUserIDsLoad(t *testing.T) {
+	p := writeTOML(t, "[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C123ABC\"\nallowed_user_ids = [\"U1ABC\", \"U2DEF\"]\n")
+	cfg, err := LoadFrom(p, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual([]string(cfg.Channels.Slack.AllowedUserIDs), []string{"U1ABC", "U2DEF"}) {
+		t.Errorf("got %v", cfg.Channels.Slack.AllowedUserIDs)
+	}
+	cfg, err = LoadFrom(p, envMap(map[string]string{"HOOKBELL_SLACK_ALLOWED_USER_IDS": "U9XYZ"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual([]string(cfg.Channels.Slack.AllowedUserIDs), []string{"U9XYZ"}) {
+		t.Errorf("env: got %v", cfg.Channels.Slack.AllowedUserIDs)
+	}
+	bad := writeTOML(t, "[channels.slack]\nallowed_user_ids = [\"bob\"]\n")
+	if _, err := LoadFrom(bad, envMap(nil)); err == nil {
+		t.Error("invalid Slack user ID accepted by strict load")
 	}
 }

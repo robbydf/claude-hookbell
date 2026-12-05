@@ -96,7 +96,7 @@ func Build(kind Kind, in HookInput, now time.Time) Alert {
 		Time:      now,
 	}
 	switch strings.ToLower(in.HookEventName) {
-	case "pretooluse":
+	case "pretooluse", "permissionrequest":
 		a.Tool = in.ToolName
 		a.Preview = toolPreview(in)
 	case "stop":

@@ -60,6 +60,7 @@ func TestEnvName(t *testing.T) {
 		KeySlackBotToken:    "HOOKBELL_SLACK_BOT_TOKEN",
 		KeySlackWebhookURL:  "HOOKBELL_SLACK_WEBHOOK_URL",
 		KeyTelegramBotToken: "HOOKBELL_TELEGRAM_BOT_TOKEN",
+		KeySlackAppToken:    "HOOKBELL_SLACK_APP_TOKEN",
 	}
 	for key, want := range cases {
 		if got := EnvName(key); got != want {
