@@ -1,0 +1,311 @@
+// Package reply implements two-way replies: a PermissionRequest hook posts a
+// message with buttons to Telegram and waits for a tap, racing the terminal's
+// own dialog. Pending requests live in the shared state file so that any
+// waiting hook process can poll Telegram and answer for all of them.
+package reply
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/state"
+)
+
+// Tool names that get dedicated handling.
+const (
+	ToolAskUserQuestion = "AskUserQuestion"
+	ToolExitPlanMode    = "ExitPlanMode"
+)
+
+// Callback choices. Question options are "o0", "o1", ...
+const (
+	ChoiceAllow = "a" // allow a tool / approve a plan
+	ChoiceDeny  = "d" // deny a tool / keep planning
+)
+
+// MaxOptions caps the question options offered as buttons.
+const MaxOptions = 20
+
+// Texts of the decisions that Claude sees.
+const (
+	DenyMessage = "Denied from phone via hookbell."
+	PlanMessage = "The user wants to keep planning (sent from phone via hookbell). Stay in plan mode and ask what to change."
+)
+
+const idAlphabet = "abcdefghijklmnopqrstuvwxyz234567"
+
+// idLen is the length of a request ID.
+const idLen = 6
+
+// NewID returns a random request ID of 6 lowercase base32 characters.
+func NewID() string {
+	var b [idLen]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// crypto/rand does not fail on supported platforms; fall back to the clock.
+		n := time.Now().UnixNano()
+		for i := range b {
+			b[i] = byte(n >> (8 * i))
+		}
+	}
+	out := make([]byte, idLen)
+	for i, c := range b {
+		out[i] = idAlphabet[int(c)%len(idAlphabet)]
+	}
+	return string(out)
+}
+
+// KindFor maps a tool name to the alert kind of its PermissionRequest.
+func KindFor(tool string) event.Kind {
+	switch tool {
+	case ToolAskUserQuestion:
+		return event.KindQuestion
+	case ToolExitPlanMode:
+		return event.KindPlan
+	}
+	return event.KindPermission
+}
+
+// InputHash is the SHA-256 (hex) of the canonical form of a tool_input JSON
+// value: object keys sorted and whitespace removed, so the PermissionRequest
+// and PostToolUse copies of one input hash identically.
+func InputHash(raw json.RawMessage) string {
+	canon := []byte(raw)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) == nil {
+		if b, err := json.Marshal(v); err == nil {
+			canon = b
+		}
+	}
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:])
+}
+
+// CallbackData builds the callback_data of a button: hb:<id>:<choice>.
+func CallbackData(id, choice string) string { return "hb:" + id + ":" + choice }
+
+// ParseCallbackData splits callback_data built by CallbackData.
+func ParseCallbackData(s string) (id, choice string, ok bool) {
+	parts := strings.Split(s, ":")
+	if len(parts) != 3 || parts[0] != "hb" || len(parts[1]) != idLen || parts[2] == "" || len(parts[2]) > 8 {
+		return "", "", false
+	}
+	for _, r := range parts[1] {
+		if !strings.ContainsRune(idAlphabet, r) {
+			return "", "", false
+		}
+	}
+	return parts[1], parts[2], true
+}
+
+// OptionIndex parses an "o<n>" choice.
+func OptionIndex(choice string) (int, bool) {
+	if !strings.HasPrefix(choice, "o") {
+		return 0, false
+	}
+	n, err := strconv.Atoi(choice[1:])
+	if err != nil || n < 0 || n >= MaxOptions || strconv.Itoa(n) != choice[1:] {
+		return 0, false
+	}
+	return n, true
+}
+
+// ValidChoice reports whether choice is a possible answer for kind.
+func ValidChoice(kind, choice string) bool {
+	switch event.Kind(kind) {
+	case event.KindPermission, event.KindPlan:
+		return choice == ChoiceAllow || choice == ChoiceDeny
+	case event.KindQuestion:
+		_, ok := OptionIndex(choice)
+		return ok
+	}
+	return false
+}
+
+// Question is the single, single-select question hookbell can answer.
+type Question struct {
+	Text    string
+	Options []string // labels
+}
+
+// SingleQuestion extracts the question of an AskUserQuestion tool_input. It
+// reports false unless there is exactly one question, it is not multi-select
+// and it has between 1 and MaxOptions options.
+func SingleQuestion(raw json.RawMessage) (Question, bool) {
+	var ti struct {
+		Questions []struct {
+			Question    string `json:"question"`
+			MultiSelect bool   `json:"multiSelect"`
+			Options     []struct {
+				Label string `json:"label"`
+			} `json:"options"`
+		} `json:"questions"`
+	}
+	if json.Unmarshal(raw, &ti) != nil || len(ti.Questions) != 1 {
+		return Question{}, false
+	}
+	q := ti.Questions[0]
+	if q.MultiSelect || q.Question == "" || len(q.Options) == 0 || len(q.Options) > MaxOptions {
+		return Question{}, false
+	}
+	out := Question{Text: q.Question}
+	for _, o := range q.Options {
+		if o.Label == "" {
+			return Question{}, false
+		}
+		out.Options = append(out.Options, o.Label)
+	}
+	return out, true
+}
+
+type permissionUpdate struct {
+	Type        string `json:"type"`
+	Mode        string `json:"mode"`
+	Destination string `json:"destination"`
+}
+
+type decision struct {
+	Behavior           string             `json:"behavior"`
+	Message            string             `json:"message,omitempty"`
+	UpdatedInput       json.RawMessage    `json:"updatedInput,omitempty"`
+	UpdatedPermissions []permissionUpdate `json:"updatedPermissions,omitempty"`
+}
+
+// Decision renders the PermissionRequest hook output for a phone answer. It
+// returns an error (and the caller prints nothing) for a choice that does not
+// fit the request. updatedInput is attached only for AskUserQuestion and
+// ExitPlanMode.
+func Decision(kind event.Kind, input json.RawMessage, choice string) ([]byte, error) {
+	var d decision
+	switch kind {
+	case event.KindPermission:
+		switch choice {
+		case ChoiceAllow:
+			d.Behavior = "allow"
+		case ChoiceDeny:
+			d.Behavior, d.Message = "deny", DenyMessage
+		default:
+			return nil, fmt.Errorf("invalid permission choice %q", choice)
+		}
+	case event.KindPlan:
+		switch choice {
+		case ChoiceAllow:
+			if !json.Valid(input) {
+				return nil, errors.New("plan: tool_input is not valid JSON")
+			}
+			d.Behavior, d.UpdatedInput = "allow", input
+			d.UpdatedPermissions = []permissionUpdate{{Type: "setMode", Mode: "default", Destination: "session"}}
+		case ChoiceDeny:
+			d.Behavior, d.Message = "deny", PlanMessage
+		default:
+			return nil, fmt.Errorf("invalid plan choice %q", choice)
+		}
+	case event.KindQuestion:
+		q, ok := SingleQuestion(input)
+		n, okc := OptionIndex(choice)
+		if !ok || !okc || n >= len(q.Options) {
+			return nil, fmt.Errorf("invalid question choice %q", choice)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(input, &m); err != nil {
+			return nil, err
+		}
+		answers, _ := json.Marshal(map[string]string{q.Text: q.Options[n]})
+		m["answers"] = answers
+		merged, err := json.Marshal(m)
+		if err != nil {
+			return nil, err
+		}
+		d.Behavior, d.UpdatedInput = "allow", merged
+	default:
+		return nil, fmt.Errorf("unsupported kind %q", kind)
+	}
+	out := struct {
+		Hook struct {
+			EventName string   `json:"hookEventName"`
+			Decision  decision `json:"decision"`
+		} `json:"hookSpecificOutput"`
+	}{}
+	out.Hook.EventName = "PermissionRequest"
+	out.Hook.Decision = d
+	return json.Marshal(out)
+}
+
+// ResultLine is the line appended to the Telegram message after a phone
+// answer (plain text; the caller escapes it).
+func ResultLine(kind, choice string, at time.Time) string {
+	hm := at.Format("15:04")
+	switch event.Kind(kind) {
+	case event.KindPermission:
+		if choice == ChoiceAllow {
+			return "✅ Allowed from phone " + hm
+		}
+		return "❌ Denied from phone " + hm
+	case event.KindPlan:
+		if choice == ChoiceAllow {
+			return "✅ Plan approved from phone " + hm
+		}
+		return "✏️ Keep planning (from phone) " + hm
+	}
+	return "✅ Answer sent from phone " + hm
+}
+
+// Toast is the short popup shown to the user after a tap.
+func Toast(kind, choice string) string {
+	switch event.Kind(kind) {
+	case event.KindPermission:
+		if choice == ChoiceAllow {
+			return "Allowed"
+		}
+		return "Denied"
+	case event.KindPlan:
+		if choice == ChoiceAllow {
+			return "Plan approved"
+		}
+		return "Keep planning"
+	}
+	return "Answer sent"
+}
+
+// Lines appended to the message when the terminal or the clock wins.
+const (
+	LineTerminal = "↩️ Answered in terminal"
+	LineExpired  = "⌛ Timed out — answer in terminal"
+)
+
+// MarkTerminal resolves the oldest unresolved, unanswered, unexpired pending
+// request of the session for tool as answered in the terminal. For tools other
+// than AskUserQuestion and ExitPlanMode the input hash must match as well.
+func MarkTerminal(s *state.State, sessionID, tool, inputHash string, now time.Time) (id string, ok bool) {
+	hashed := tool != ToolAskUserQuestion && tool != ToolExitPlanMode
+	var best *state.PendingRequest
+	for _, r := range s.Pending {
+		if r.SessionID != sessionID || r.Tool != tool || r.Resolved != "" || r.Answer != nil || !now.Before(r.Expires) {
+			continue
+		}
+		if hashed && r.InputHash != inputHash {
+			continue
+		}
+		if best == nil || r.Created.Before(best.Created) {
+			c := r
+			best = &c
+		}
+	}
+	if best == nil {
+		return "", false
+	}
+	best.Resolved = state.ResolvedTerminal
+	best.Text = ""
+	s.Pending[best.ID] = *best
+	return best.ID, true
+}

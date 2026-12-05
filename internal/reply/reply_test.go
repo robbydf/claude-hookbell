@@ -1,0 +1,217 @@
+package reply
+
+import (
+	"encoding/json"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/state"
+)
+
+const qInput = `{"questions":[{"question":"Tea or coffee?","header":"Drink","options":[{"label":"Tea","description":"hot"},{"label":"Coffee","description":"black"}],"multiSelect":false}],"unknown":{"keep":[1,2]}}`
+
+func decode(t *testing.T, b []byte) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, b)
+	}
+	return m
+}
+
+func TestDecision(t *testing.T) {
+	planIn := `{"plan":"do it","planFilePath":"/p/plan.md","extra":true}`
+	tests := []struct {
+		name     string
+		kind     event.Kind
+		input    string
+		choice   string
+		behavior string
+		message  string
+		input2   map[string]any // expected updatedInput, nil = absent
+		perms    bool
+		wantErr  bool
+	}{
+		{name: "permission allow", kind: event.KindPermission, input: `{"command":"ls"}`, choice: "a", behavior: "allow"},
+		{name: "permission deny", kind: event.KindPermission, input: `{"command":"ls"}`, choice: "d", behavior: "deny", message: DenyMessage},
+		{name: "permission bad choice", kind: event.KindPermission, input: `{}`, choice: "o0", wantErr: true},
+		{name: "plan approve", kind: event.KindPlan, input: planIn, choice: "a", behavior: "allow",
+			input2: map[string]any{"plan": "do it", "planFilePath": "/p/plan.md", "extra": true}, perms: true},
+		{name: "plan keep planning", kind: event.KindPlan, input: planIn, choice: "d", behavior: "deny", message: PlanMessage},
+		{name: "question option 1", kind: event.KindQuestion, input: qInput, choice: "o1", behavior: "allow",
+			input2: map[string]any{
+				"questions": []any{map[string]any{"question": "Tea or coffee?", "header": "Drink", "multiSelect": false,
+					"options": []any{map[string]any{"label": "Tea", "description": "hot"}, map[string]any{"label": "Coffee", "description": "black"}}}},
+				"unknown": map[string]any{"keep": []any{1.0, 2.0}},
+				"answers": map[string]any{"Tea or coffee?": "Coffee"},
+			}},
+		{name: "question out of range", kind: event.KindQuestion, input: qInput, choice: "o2", wantErr: true},
+		{name: "question bad choice", kind: event.KindQuestion, input: qInput, choice: "a", wantErr: true},
+		{name: "multi-select refused", kind: event.KindQuestion, choice: "o0", wantErr: true,
+			input: `{"questions":[{"question":"q","options":[{"label":"x"}],"multiSelect":true}]}`},
+		{name: "unsupported kind", kind: event.KindIdle, input: `{}`, choice: "a", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := Decision(tc.kind, json.RawMessage(tc.input), tc.choice)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("want error, got %s", out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := decode(t, out)
+			hso, _ := m["hookSpecificOutput"].(map[string]any)
+			if hso["hookEventName"] != "PermissionRequest" {
+				t.Fatalf("hookEventName: %s", out)
+			}
+			d, _ := hso["decision"].(map[string]any)
+			if d["behavior"] != tc.behavior {
+				t.Errorf("behavior = %v, want %s", d["behavior"], tc.behavior)
+			}
+			if got, _ := d["message"].(string); got != tc.message {
+				t.Errorf("message = %q, want %q", got, tc.message)
+			}
+			if tc.input2 == nil {
+				if _, has := d["updatedInput"]; has {
+					t.Errorf("unexpected updatedInput: %s", out)
+				}
+			} else if !reflect.DeepEqual(d["updatedInput"], any(tc.input2)) {
+				t.Errorf("updatedInput = %v\nwant %v", d["updatedInput"], tc.input2)
+			}
+			perms, has := d["updatedPermissions"]
+			if tc.perms {
+				want := []any{map[string]any{"type": "setMode", "mode": "default", "destination": "session"}}
+				if !reflect.DeepEqual(perms, any(want)) {
+					t.Errorf("updatedPermissions = %v", perms)
+				}
+			} else if has {
+				t.Errorf("unexpected updatedPermissions: %s", out)
+			}
+		})
+	}
+}
+
+func TestSingleQuestion(t *testing.T) {
+	tests := []struct {
+		name, in string
+		ok       bool
+	}{
+		{"single", qInput, true},
+		{"two questions", `{"questions":[{"question":"a","options":[{"label":"x"}]},{"question":"b","options":[{"label":"y"}]}]}`, false},
+		{"multiselect", `{"questions":[{"question":"a","multiSelect":true,"options":[{"label":"x"}]}]}`, false},
+		{"no options", `{"questions":[{"question":"a","options":[]}]}`, false},
+		{"empty label", `{"questions":[{"question":"a","options":[{"label":""}]}]}`, false},
+		{"garbage", `nope`, false},
+	}
+	for _, tc := range tests {
+		if _, ok := SingleQuestion(json.RawMessage(tc.in)); ok != tc.ok {
+			t.Errorf("%s: ok = %v", tc.name, ok)
+		}
+	}
+}
+
+func TestNewIDAndCallbackData(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 200; i++ {
+		id := NewID()
+		if len(id) != 6 || strings.Trim(id, idAlphabet) != "" {
+			t.Fatalf("bad id %q", id)
+		}
+		seen[id] = true
+		data := CallbackData(id, "o19")
+		if len(data) > 64 {
+			t.Fatalf("callback data too long: %d", len(data))
+		}
+		gid, ch, ok := ParseCallbackData(data)
+		if !ok || gid != id || ch != "o19" {
+			t.Fatalf("round trip: %q %q %v", gid, ch, ok)
+		}
+	}
+	if len(seen) < 150 {
+		t.Errorf("ids not random enough: %d distinct of 200", len(seen))
+	}
+	for _, bad := range []string{"", "hb", "hb:abc:a", "hb:abcdef:", "xx:abcdef:a", "hb:ABCDEF:a", "hb:abcdef:a:b", "hb:abcde1:a", "hb:abcdef:" + strings.Repeat("a", 9)} {
+		if _, _, ok := ParseCallbackData(bad); ok {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+}
+
+func TestValidChoice(t *testing.T) {
+	tests := []struct {
+		kind, choice string
+		ok           bool
+	}{
+		{"permission", "a", true}, {"permission", "d", true}, {"permission", "o0", false},
+		{"plan", "a", true}, {"plan", "x", false},
+		{"question", "o0", true}, {"question", "o19", true}, {"question", "o20", false},
+		{"question", "o01", false}, {"question", "a", false}, {"question", "o", false},
+		{"idle", "a", false},
+	}
+	for _, tc := range tests {
+		if got := ValidChoice(tc.kind, tc.choice); got != tc.ok {
+			t.Errorf("ValidChoice(%s,%s) = %v", tc.kind, tc.choice, got)
+		}
+	}
+}
+
+func TestInputHashCanonical(t *testing.T) {
+	a := InputHash(json.RawMessage(`{"command": "ls", "n": 1.50, "o": {"b":1,"a":2}}`))
+	b := InputHash(json.RawMessage(`{"o":{"a":2,"b":1},"n":1.50,"command":"ls"}`))
+	c := InputHash(json.RawMessage(`{"command":"ls -l"}`))
+	if a != b || a == c || len(a) != 64 {
+		t.Errorf("hashes: %s %s %s", a, b, c)
+	}
+	_ = InputHash(nil) // must not panic
+}
+
+func TestMarkTerminal(t *testing.T) {
+	now := time.Now()
+	mk := func(id, sess, tool, hash string, age time.Duration) state.PendingRequest {
+		return state.PendingRequest{ID: id, SessionID: sess, Tool: tool, InputHash: hash,
+			Created: now.Add(-age), Expires: now.Add(time.Hour), Text: "t"}
+	}
+	s := &state.State{Pending: map[string]state.PendingRequest{}}
+	for _, r := range []state.PendingRequest{
+		mk("old", "s1", "Bash", "h1", 3*time.Minute),
+		mk("new", "s1", "Bash", "h1", time.Minute),
+		mk("otherhash", "s1", "Bash", "h2", 5*time.Minute),
+		mk("othersess", "s2", "Bash", "h1", 9*time.Minute),
+		mk("q", "s1", ToolAskUserQuestion, "hq", time.Minute),
+	} {
+		s.Pending[r.ID] = r
+	}
+	answered := mk("answered", "s1", "Bash", "h1", 10*time.Minute)
+	answered.Answer = &state.Answer{Choice: "a"}
+	s.Pending["answered"] = answered
+	expired := mk("expired", "s1", "Bash", "h1", 11*time.Minute)
+	expired.Expires = now.Add(-time.Second)
+	s.Pending["expired"] = expired
+
+	if id, ok := MarkTerminal(s, "s1", "Bash", "h1", now); !ok || id != "old" {
+		t.Fatalf("first: %q %v", id, ok)
+	}
+	if s.Pending["old"].Resolved != state.ResolvedTerminal || s.Pending["old"].Text != "" {
+		t.Errorf("old: %+v", s.Pending["old"])
+	}
+	if id, ok := MarkTerminal(s, "s1", "Bash", "h1", now); !ok || id != "new" {
+		t.Fatalf("second: %q %v", id, ok)
+	}
+	if _, ok := MarkTerminal(s, "s1", "Bash", "h1", now); ok {
+		t.Error("answered / expired / other-session requests must not match")
+	}
+	// Questions match without a hash.
+	if id, ok := MarkTerminal(s, "s1", ToolAskUserQuestion, "different", now); !ok || id != "q" {
+		t.Errorf("question: %q %v", id, ok)
+	}
+	if s.Pending["answered"].Resolved != "" || s.Pending["otherhash"].Resolved != "" {
+		t.Error("wrong request resolved")
+	}
+}

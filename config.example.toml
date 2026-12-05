@@ -90,4 +90,25 @@ enabled = false
 chat_id = "123456789"
 
 # Optional per-channel content level override: minimal | summary | full.
+# Replies on a minimal level mean approving blind: use summary or full then.
 content_level = "minimal"
+
+# Who may answer from the phone (needs [replies] enabled). Telegram user IDs, not
+# chat IDs. For a private chat the default is chat_id itself. For a group chat
+# (negative chat_id) replies stay OFF until you list the allowed users here.
+# Env: HOOKBELL_TELEGRAM_ALLOWED_USER_IDS (comma-separated).
+# allowed_user_ids = [123456789]
+
+[replies]
+# Two-way replies (Telegram only): approve or deny permission prompts, answer a
+# single-choice question and approve or reject a plan with buttons on your phone.
+# The terminal dialog stays live; whichever answers first wins. Alerts you do not
+# answer in time are never auto-allowed. Needs the PermissionRequest and PostToolUse
+# hooks: re-run `hookbell install` (or update the plugin) after enabling.
+# If your organisation disabled remote control, get IT/security approval first.
+# Env: HOOKBELL_REPLIES_ENABLED.
+enabled = false
+
+# How long a hook waits for a phone answer before falling back to the terminal
+# dialog. 30s to 55m. Env: HOOKBELL_REPLIES_TIMEOUT.
+timeout = "30m"

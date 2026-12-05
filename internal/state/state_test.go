@@ -103,3 +103,33 @@ func TestConcurrentUpdates(t *testing.T) {
 		t.Errorf("lost updates: %d/%d", len(st.Sends), n)
 	}
 }
+
+func TestPendingPersistsAndPrunes(t *testing.T) {
+	s := Open(t.TempDir())
+	now := time.Now()
+	err := s.Update(func(st *State) error {
+		st.TelegramOffset = 12
+		st.Pending["fresh1"] = PendingRequest{ID: "fresh1", Kind: "permission", Created: now, Expires: now.Add(time.Hour),
+			Answer: &Answer{Choice: "a", By: 5, At: now}, Text: "t"}
+		st.Pending["old001"] = PendingRequest{ID: "old001", Created: now.Add(-25 * time.Hour), Expires: now.Add(-24*time.Hour - time.Minute), Resolved: ResolvedPhone}
+		st.Pending["old002"] = PendingRequest{ID: "old002", Created: now.Add(-30 * time.Hour), Expires: now.Add(-29 * time.Hour)}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Read()
+	if got.TelegramOffset != 12 || len(got.Pending) != 1 {
+		t.Fatalf("state: offset=%d pending=%v", got.TelegramOffset, got.Pending)
+	}
+	if p := got.Pending["fresh1"]; p.Answer == nil || p.Answer.Choice != "a" || p.Answer.By != 5 || p.Text != "t" {
+		t.Errorf("fresh1: %+v", p)
+	}
+	// An old state file without the new fields still loads with a usable map.
+	if err := os.WriteFile(filepath.Join(s.dir, "state.json"), []byte(`{"turn_starts":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Update(func(st *State) error { st.Pending["x"] = PendingRequest{ID: "x", Created: now}; return nil }); err != nil {
+		t.Fatal(err)
+	}
+}

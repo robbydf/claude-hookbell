@@ -186,3 +186,26 @@ func TestAway(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckRateAndRecordSend(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Noise.RateLimit = config.RateLimit{Count: 2, Window: time.Minute}
+	cfg.Noise.DedupeWindow = config.Duration(time.Hour)
+	st := &state.State{}
+	now := time.Now()
+	for i := 0; i < 2; i++ {
+		if d := CheckRate(cfg, st, now); !d.Send {
+			t.Fatalf("send %d refused: %+v", i, d)
+		}
+		RecordSend(st, now) // identical sends are fine: dedupe does not apply
+	}
+	if d := CheckRate(cfg, st, now); d.Send || d.Reason != "rate-limited" {
+		t.Errorf("third: %+v", d)
+	}
+	if d := CheckRate(cfg, st, now.Add(2*time.Minute)); !d.Send {
+		t.Errorf("after window: %+v", d)
+	}
+	if len(st.Dedupe) != 0 {
+		t.Error("RecordSend touched dedupe")
+	}
+}

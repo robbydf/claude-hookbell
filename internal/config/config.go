@@ -24,6 +24,9 @@
 //	HOOKBELL_TELEGRAM_ENABLED       true/false
 //	HOOKBELL_TELEGRAM_CHAT_ID       chat ID
 //	HOOKBELL_TELEGRAM_CONTENT_LEVEL per-channel level override
+//	HOOKBELL_TELEGRAM_ALLOWED_USER_IDS comma-separated Telegram user IDs
+//	HOOKBELL_REPLIES_ENABLED        true/false
+//	HOOKBELL_REPLIES_TIMEOUT        duration, 30s to 55m
 package config
 
 import (
@@ -97,7 +100,21 @@ type Config struct {
 	Events   Events   `toml:"events"`
 	Noise    Noise    `toml:"noise"`
 	Channels Channels `toml:"channels"`
+	Replies  Replies  `toml:"replies"`
 }
+
+// Replies configures two-way replies (Telegram only).
+type Replies struct {
+	Enabled bool     `toml:"enabled"`
+	Timeout Duration `toml:"timeout"` // how long a hook waits for a phone answer
+}
+
+// Bounds of replies.timeout. The upper bound keeps the wait below the
+// PermissionRequest hook's own timeout (3600s) with room to spare.
+const (
+	MinRepliesTimeout = 30 * time.Second
+	MaxRepliesTimeout = 55 * time.Minute
+)
 
 // General holds global settings.
 type General struct {
@@ -174,11 +191,83 @@ func (c *ChatID) UnmarshalTOML(v any) error {
 	return nil
 }
 
+// UserIDs is a list of Telegram user IDs, written in TOML as integers or
+// strings (or a single such value).
+type UserIDs []string
+
+// UnmarshalTOML implements toml.Unmarshaler.
+func (u *UserIDs) UnmarshalTOML(v any) error {
+	one := func(x any) (string, error) {
+		switch x := x.(type) {
+		case string:
+			return strings.TrimSpace(x), nil
+		case int64:
+			return strconv.FormatInt(x, 10), nil
+		}
+		return "", fmt.Errorf("allowed_user_ids entries must be strings or integers, got %T", x)
+	}
+	var out []string
+	switch x := v.(type) {
+	case []any:
+		for _, e := range x {
+			s, err := one(e)
+			if err != nil {
+				return err
+			}
+			out = append(out, s)
+		}
+	default:
+		s, err := one(x)
+		if err != nil {
+			return err
+		}
+		out = append(out, s)
+	}
+	*u = out
+	return nil
+}
+
 // Telegram settings. The bot token lives in the secret store.
 type Telegram struct {
-	Enabled      bool   `toml:"enabled"`
-	ChatID       ChatID `toml:"chat_id"`
-	ContentLevel string `toml:"content_level"`
+	Enabled        bool    `toml:"enabled"`
+	ChatID         ChatID  `toml:"chat_id"`
+	ContentLevel   string  `toml:"content_level"`
+	AllowedUserIDs UserIDs `toml:"allowed_user_ids,omitempty"` // who may answer from the phone
+}
+
+// ChatIDInt returns the chat ID as an integer.
+func (c Config) ChatIDInt() (int64, bool) {
+	n, err := strconv.ParseInt(string(c.Channels.Telegram.ChatID), 10, 64)
+	return n, err == nil
+}
+
+// AllowedTelegramUsers returns the Telegram user IDs allowed to answer from
+// the phone. An explicit allowed_user_ids list wins. Otherwise a private chat
+// (positive chat_id) allows its own user, and a group chat allows nobody.
+// Entries that are not integers are ignored.
+func (c Config) AllowedTelegramUsers() []int64 {
+	var out []int64
+	for _, s := range c.Channels.Telegram.AllowedUserIDs {
+		if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+			out = append(out, n)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if len(c.Channels.Telegram.AllowedUserIDs) == 0 {
+		if n, ok := c.ChatIDInt(); ok && n > 0 {
+			return []int64{n}
+		}
+	}
+	return nil
+}
+
+// RepliesActive reports whether two-way replies are in effect: enabled,
+// Telegram enabled with a chat, and at least one user allowed to answer.
+func (c Config) RepliesActive() bool {
+	return c.Replies.Enabled && c.Channels.Telegram.Enabled &&
+		c.Channels.Telegram.ChatID != "" && len(c.AllowedTelegramUsers()) > 0
 }
 
 // Defaults returns the built-in configuration.
@@ -196,6 +285,7 @@ func Defaults() Config {
 		Channels: Channels{
 			Slack: Slack{Mode: "bot"},
 		},
+		Replies: Replies{Timeout: Duration(30 * time.Minute)},
 	}
 }
 
@@ -268,6 +358,19 @@ func loadFrom(path string, env func(string) string, lenient bool) (Config, []str
 		fix("general.content_level", &cfg.General.ContentLevel, false)
 		fix("channels.slack.content_level", &cfg.Channels.Slack.ContentLevel, true)
 		fix("channels.telegram.content_level", &cfg.Channels.Telegram.ContentLevel, true)
+	}
+	if lenient {
+		if t := cfg.Replies.Timeout.D(); t < MinRepliesTimeout || t > MaxRepliesTimeout {
+			warnings = append(warnings, fmt.Sprintf("replies.timeout %s: want 30s to 55m; using 30m", t))
+			cfg.Replies.Timeout = Defaults().Replies.Timeout
+		}
+		// Invalid entries are ignored by AllowedTelegramUsers; when nothing
+		// valid is left the list stays non-empty, so replies fail closed.
+		for _, id := range cfg.Channels.Telegram.AllowedUserIDs {
+			if _, err := strconv.ParseInt(id, 10, 64); err != nil {
+				warnings = append(warnings, fmt.Sprintf("channels.telegram.allowed_user_ids: %q is not an integer; ignored", id))
+			}
+		}
 	}
 	skipCA := false
 	if lenient {
@@ -405,6 +508,15 @@ func (c Config) validate(skipCA bool) error {
 	if c.Noise.RateLimit.Count < 0 || c.Noise.RateLimit.Window <= 0 {
 		return errors.New("noise.rate_limit must be N/duration with a positive window")
 	}
+	if t := c.Replies.Timeout.D(); t < MinRepliesTimeout || t > MaxRepliesTimeout {
+		return fmt.Errorf("replies.timeout %s: want between 30s and 55m", t)
+	}
+	// The lenient hook path (skipCA) only warns about bad IDs and ignores them.
+	for _, id := range c.Channels.Telegram.AllowedUserIDs {
+		if _, err := strconv.ParseInt(strings.TrimSpace(id), 10, 64); err != nil && !skipCA {
+			return fmt.Errorf("channels.telegram.allowed_user_ids: %q is not an integer", id)
+		}
+	}
 	return nil
 }
 
@@ -483,6 +595,17 @@ func applyEnv(c *Config, env func(string) string) error {
 		c.Channels.Telegram.ChatID = ChatID(strings.TrimSpace(v))
 	}
 	str("HOOKBELL_TELEGRAM_CONTENT_LEVEL", &c.Channels.Telegram.ContentLevel)
+	if v := env("HOOKBELL_TELEGRAM_ALLOWED_USER_IDS"); v != "" {
+		var ids UserIDs
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				ids = append(ids, p)
+			}
+		}
+		c.Channels.Telegram.AllowedUserIDs = ids
+	}
+	boolean("HOOKBELL_REPLIES_ENABLED", &c.Replies.Enabled)
+	dur("HOOKBELL_REPLIES_TIMEOUT", &c.Replies.Timeout)
 
 	return errors.Join(errs...)
 }

@@ -167,3 +167,16 @@ func TestProjectAndBranchHonoursCallerContext(t *testing.T) {
 		t.Errorf("got %q %q", p, b)
 	}
 }
+
+func TestBuildPermissionRequestCarriesToolAndPreview(t *testing.T) {
+	in := HookInput{SessionID: "s", HookEventName: "PermissionRequest", ToolName: "Bash", ToolInput: []byte(`{"command":"ls"}`)}
+	a := Build(KindPermission, in, time.Unix(1, 0))
+	if a.Tool != "Bash" || a.Preview != `{"command":"ls"}` {
+		t.Errorf("%+v", a)
+	}
+	q := Build(KindQuestion, HookInput{HookEventName: "PermissionRequest", ToolName: "AskUserQuestion",
+		ToolInput: []byte(`{"questions":[{"question":"A?"},{"question":"B?"}]}`)}, time.Unix(1, 0))
+	if q.Preview != "A? / B?" {
+		t.Errorf("%+v", q)
+	}
+}

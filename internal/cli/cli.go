@@ -47,8 +47,9 @@ Commands:
   uninstall   remove hookbell hooks from settings.json
   test        send a test alert to the enabled channels
   doctor      check configuration, secrets, connectivity and hooks
-  hook <kind> run as a Claude Code hook (reads JSON on stdin; never prints)
-              kinds: permission, idle, question, plan, finished, turn-start, session-start
+  hook <kind> run as a Claude Code hook (reads JSON on stdin; prints only for respond)
+              kinds: permission, idle, question, plan, finished, turn-start, session-start,
+              respond (PermissionRequest, two-way replies), tool-done (PostToolUse)
   version     print version information
   help        show this help
 
@@ -84,7 +85,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	rest := args[1:]
 	switch args[0] {
 	case "hook":
-		return runHook(rest, stdin) // always 0, never prints
+		return runHook(rest, stdin, stdout) // always 0; only "respond" prints
 	case "init":
 		return runInit(rest, stdin, stdout, stderr)
 	case "test":

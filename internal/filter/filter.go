@@ -63,7 +63,12 @@ func Check(cfg config.Config, st *state.State, a event.Alert, now time.Time) Dec
 			return suppress("duplicate")
 		}
 	}
-	if rl := n.RateLimit; rl.Count > 0 && rl.Window > 0 {
+	return CheckRate(cfg, st, now)
+}
+
+// CheckRate applies only the rate limit. It does not modify st.
+func CheckRate(cfg config.Config, st *state.State, now time.Time) Decision {
+	if rl := cfg.Noise.RateLimit; rl.Count > 0 && rl.Window > 0 {
 		cnt := 0
 		for _, t := range st.Sends {
 			if now.Sub(t) < rl.Window {
@@ -86,6 +91,9 @@ func Record(st *state.State, a event.Alert, now time.Time) {
 	st.Dedupe[dedupeKey(a)] = now
 	st.Sends = append(st.Sends, now)
 }
+
+// RecordSend counts one send against the rate limit without touching dedupe.
+func RecordSend(st *state.State, now time.Time) { st.Sends = append(st.Sends, now) }
 
 // ReasonIdleUnknown prefixes the Decision reason when idle time could not be
 // determined and the alert is sent anyway (fail open).

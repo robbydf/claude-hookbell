@@ -10,9 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/slack"
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
 	"github.com/robbydf/claude-hookbell/internal/config"
@@ -45,6 +47,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	doctorChannels(r, cfg)
 	doctorIdle(r, cfg)
 	doctorHooks(r)
+	doctorReplies(r, cfg)
 	logPath := cfg.General.LogFile
 	if logPath == "" {
 		logPath = logx.DefaultPath()
@@ -249,6 +252,74 @@ func doctorHooks(r *report) {
 		if only {
 			r.fail("managed settings %s set allowManagedHooksOnly: hooks from settings.json and plugins will not fire unless the plugin is force-enabled by managed settings", mp)
 		}
+	}
+}
+
+// doctorReplies checks the two-way reply setup.
+func doctorReplies(r *report, cfg config.Config) {
+	if !cfg.Replies.Enabled {
+		r.ok("replies: disabled (set replies.enabled = true for phone answers, Telegram only)")
+		return
+	}
+	r.ok("replies: enabled, timeout %s", cfg.Replies.Timeout.D())
+	tg := cfg.Channels.Telegram
+	switch {
+	case !tg.Enabled || tg.ChatID == "":
+		r.warn("replies are enabled but Telegram is not enabled and configured: replies are off and alerts stay one-way")
+		return
+	case len(cfg.AllowedTelegramUsers()) == 0:
+		if _, ok := cfg.ChatIDInt(); !ok {
+			r.warn("replies: channels.telegram.chat_id %q is not a numeric chat ID: replies are off", string(tg.ChatID))
+		} else if len(tg.AllowedUserIDs) > 0 {
+			r.warn("replies: channels.telegram.allowed_user_ids has no valid user ID: replies are off")
+		} else {
+			r.warn("replies: chat_id %s is a group chat and channels.telegram.allowed_user_ids is empty: replies are off (list the Telegram user IDs allowed to answer)", string(tg.ChatID))
+		}
+		return
+	}
+	users := make([]string, 0, 4)
+	for _, u := range cfg.AllowedTelegramUsers() {
+		users = append(users, strconv.FormatInt(u, 10))
+	}
+	r.ok("replies: Telegram user IDs allowed to answer: %s", strings.Join(users, ", "))
+	if channel.Level(cfg.LevelFor("telegram")) == channel.LevelMinimal {
+		r.warn("replies: the telegram content level is minimal: you would be approving blind (use summary or full)")
+	}
+
+	path := install.SettingsPath()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		r.warn("replies: cannot read %s to check the PermissionRequest hook", path)
+		return
+	}
+	st := install.Inspect(data)
+	var respond, done int
+	for _, h := range st.Handlers {
+		switch h.Entry.Kind {
+		case install.KindToolDone:
+			done++
+		case install.KindRespond:
+			respond++
+			if h.Async {
+				r.fail("replies: the PermissionRequest hook in %s is async, so it cannot answer; re-run `hookbell install`", path)
+			}
+			if need := cfg.Replies.Timeout.D() + time.Minute; time.Duration(h.Timeout*float64(time.Second)) < need {
+				r.warn("replies: the PermissionRequest hook timeout is %.0fs, below replies.timeout + 1m (%s); re-run `hookbell install`", h.Timeout, need)
+			}
+		}
+	}
+	switch {
+	case respond == 0 && st.PluginEnabled:
+		r.ok("replies: PermissionRequest hook comes from the plugin")
+	case respond == 0:
+		r.fail("replies: no PermissionRequest hook is installed, and permission, question and plan alerts are now sent only by it; run `hookbell install`")
+	case respond > 1:
+		r.warn("replies: %d PermissionRequest hooks are installed (duplicate wiring); re-run `hookbell install`", respond)
+	default:
+		r.ok("replies: PermissionRequest hook installed (not async)")
+	}
+	if done == 0 && !st.PluginEnabled {
+		r.warn("replies: no PostToolUse hook is installed; a terminal answer will leave the phone buttons live until they time out; run `hookbell install`")
 	}
 }
 

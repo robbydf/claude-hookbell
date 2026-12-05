@@ -94,6 +94,32 @@
           }
         ]
       }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hookbell hook respond",
+            "async": false,
+            "timeout": 3600
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hookbell hook tool-done",
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

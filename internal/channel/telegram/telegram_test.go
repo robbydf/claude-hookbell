@@ -3,6 +3,7 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -193,5 +194,114 @@ func TestRenderBoundedWithHugeMessage(t *testing.T) {
 		if strings.Contains(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(text, "&amp;", ""), "&lt;", ""), "&gt;", ""), "&") {
 			t.Errorf("level %v: cut entity", lvl)
 		}
+	}
+}
+
+func recordingServer(t *testing.T, status int, response string) (*httptest.Server, *[]string, *[]map[string]any) {
+	t.Helper()
+	var paths []string
+	var bodies []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		paths = append(paths, r.URL.Path)
+		bodies = append(bodies, m)
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, response)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &paths, &bodies
+}
+
+func TestSendWithKeyboardAndFooter(t *testing.T) {
+	srv, _, bodies := recordingServer(t, 200, `{"ok":true,"result":{"message_id":9,"chat":{"id":5}}}`)
+	n := New(tok, "5", WithBaseURL(srv.URL))
+	kb := [][]Button{{{Text: "✅ Allow", Data: "hb:abcdef:a"}, {Text: "❌ Deny", Data: "hb:abcdef:d"}}}
+	ref, text, err := n.SendWith(context.Background(), alert(), channel.LevelSummary, SendOptions{Keyboard: kb, Footer: "Answer in <terminal>"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ref.MessageID != "9" || ref.ChatID != "5" {
+		t.Errorf("ref %+v", ref)
+	}
+	got := (*bodies)[0]
+	if got["text"] != text || !strings.HasSuffix(text, "\n\nAnswer in &lt;terminal&gt;") {
+		t.Errorf("text %q", text)
+	}
+	rows := got["reply_markup"].(map[string]any)["inline_keyboard"].([]any)
+	btn := rows[0].([]any)[1].(map[string]any)
+	if len(rows) != 1 || btn["text"] != "❌ Deny" || btn["callback_data"] != "hb:abcdef:d" {
+		t.Errorf("keyboard %v", rows)
+	}
+	// Plain Send has no keyboard.
+	if _, err := n.Send(context.Background(), alert(), channel.LevelSummary); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := (*bodies)[1]["reply_markup"]; has {
+		t.Error("plain Send attached a keyboard")
+	}
+}
+
+func TestGetCallbacks(t *testing.T) {
+	resp := `{"ok":true,"result":[
+	 {"update_id":10,"callback_query":{"id":"c1","data":"hb:abcdef:a","from":{"id":77},"message":{"message_id":3,"chat":{"id":-100}}}},
+	 {"update_id":11,"message":{"text":"hi","chat":{"id":1,"type":"private"}}},
+	 {"update_id":12,"callback_query":{"id":"c2","data":"x","from":{"id":78}}}]}`
+	srv, paths, bodies := recordingServer(t, 200, resp)
+	cbs, next, err := New(tok, "5", WithBaseURL(srv.URL)).GetCallbacks(context.Background(), 10, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next != 13 || len(cbs) != 2 {
+		t.Fatalf("next=%d cbs=%+v", next, cbs)
+	}
+	if cbs[0] != (Callback{UpdateID: 10, ID: "c1", FromID: 77, Data: "hb:abcdef:a", ChatID: -100, MessageID: 3, HasMessage: true}) {
+		t.Errorf("cb0 %+v", cbs[0])
+	}
+	if cbs[1].HasMessage || cbs[1].FromID != 78 {
+		t.Errorf("cb1 %+v", cbs[1])
+	}
+	b := (*bodies)[0]
+	au := b["allowed_updates"].([]any)
+	if (*paths)[0] != "/bot"+tok+"/getUpdates" || b["offset"] != float64(10) || b["timeout"] != float64(7) || len(au) != 1 || au[0] != "callback_query" {
+		t.Errorf("request %v %v", (*paths)[0], b)
+	}
+	// No updates: the offset is returned unchanged.
+	srv2, _, _ := recordingServer(t, 200, `{"ok":true,"result":[]}`)
+	if cbs, next, err := New(tok, "5", WithBaseURL(srv2.URL)).GetCallbacks(context.Background(), 4, 0); err != nil || next != 4 || len(cbs) != 0 {
+		t.Errorf("empty: %v %d %v", cbs, next, err)
+	}
+}
+
+func TestAnswerCallbackAndEditMessage(t *testing.T) {
+	srv, paths, bodies := recordingServer(t, 200, `{"ok":true,"result":true}`)
+	n := New(tok, "5", WithBaseURL(srv.URL))
+	if err := n.AnswerCallback(context.Background(), "cb1", "Allowed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.EditMessage(context.Background(), "-100", "33", "<b>x</b>\n\ndone"); err != nil {
+		t.Fatal(err)
+	}
+	a, e := (*bodies)[0], (*bodies)[1]
+	if (*paths)[0] != "/bot"+tok+"/answerCallbackQuery" || a["callback_query_id"] != "cb1" || a["text"] != "Allowed" {
+		t.Errorf("answer %v", a)
+	}
+	kb := e["reply_markup"].(map[string]any)["inline_keyboard"].([]any)
+	if (*paths)[1] != "/bot"+tok+"/editMessageText" || e["chat_id"] != "-100" || e["message_id"] != float64(33) ||
+		e["parse_mode"] != "HTML" || e["text"] != "<b>x</b>\n\ndone" || len(kb) != 0 {
+		t.Errorf("edit %v", e)
+	}
+}
+
+func TestAPIErrorStatusAndRedaction(t *testing.T) {
+	srv, _, _ := recordingServer(t, 409, `{"ok":false,"error_code":409,"description":"Conflict: bot `+tok+` busy"}`)
+	_, _, err := New(tok, "5", WithBaseURL(srv.URL)).GetCallbacks(context.Background(), 0, 0)
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Status != 409 || ae.Method != "getUpdates" {
+		t.Fatalf("err = %v", err)
+	}
+	if strings.Contains(err.Error(), tok) {
+		t.Errorf("token leaked: %v", err)
 	}
 }

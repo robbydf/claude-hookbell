@@ -2,7 +2,7 @@
 
 Phone alerts for [Claude Code](https://code.claude.com) via Slack and/or Telegram.
 
-hookbell is a small, static Go binary that plugs into Claude Code's hooks and pushes a short message to your phone when Claude needs a permission decision, asks a question, presents a plan, sits idle, or finishes a turn. It is meant for setups where Claude Code remote control and mobile access are unavailable, for example if your organisation disables them. Alerts are one-way in v1. Hooks run asynchronously, never block or deny anything, and always exit 0, so hookbell cannot slow down or break a session.
+hookbell is a small, static Go binary that plugs into Claude Code's hooks and pushes a short message to your phone when Claude needs a permission decision, asks a question, presents a plan, sits idle, or finishes a turn. It is meant for setups where Claude Code remote control and mobile access are unavailable, for example if your organisation disables them. Alerts are one-way by default: the alert hooks run asynchronously, never block or deny anything, and always exit 0, so hookbell cannot slow down or break a session. Optionally, [Replies (Telegram)](#replies-telegram) lets you answer permission prompts, questions and plans from your phone.
 
 Example alert (Slack or Telegram):
 
@@ -60,7 +60,7 @@ hookbell doctor    # checks config, secrets, connectivity, idle detection and in
 
 ## Slack setup
 
-Bot mode (recommended; the only mode that can support replies later):
+Bot mode (recommended; replies for Slack are not implemented yet, see [Replies](#replies-telegram)):
 
 1. Go to <https://api.slack.com/apps>, choose "Create New App", then "From an app manifest", pick your workspace and paste:
 
@@ -130,7 +130,7 @@ hookbell uninstall [--dry-run] [--settings PATH]
 
 ### Hooks wired
 
-All entries are `async: true` with `timeout: 10` (seconds). The hooks print nothing to stdout, never block or deny a tool, and always exit 0.
+All entries are `async: true` with `timeout: 10` (seconds), except `respond`. The alert hooks print nothing to stdout, never block or deny a tool, and always exit 0. The two reply hooks (last two rows) do nothing unless `replies.enabled` is on.
 
 | Event | Matcher | Command | Kind |
 |---|---|---|---|
@@ -142,6 +142,10 @@ All entries are `async: true` with `timeout: 10` (seconds). The hooks print noth
 | `Stop` | none | `hookbell hook finished` | ✅ Done |
 | `UserPromptSubmit` | none | `hookbell hook turn-start` | internal: records turn start and session name, no alert |
 | `SessionStart` | none | `hookbell hook session-start` | internal: caches session name, no alert |
+| `PermissionRequest` | `*` | `hookbell hook respond` | 🔐 / ❓ / 📋 with buttons when replies are on. **Not async, `timeout: 3600`**: it waits for your answer |
+| `PostToolUse` | `*` | `hookbell hook tool-done` | internal: tells a waiting `respond` hook that you answered in the terminal |
+
+When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (Slack gets the normal plain alert), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the two new entries exist; `hookbell doctor` checks this.
 
 ## Configuration
 
@@ -177,6 +181,9 @@ Set `HOOKBELL_CONFIG` to use another path. Precedence: environment variables, th
 | `channels.telegram.enabled` | `HOOKBELL_TELEGRAM_ENABLED` | `false` | |
 | `channels.telegram.chat_id` | `HOOKBELL_TELEGRAM_CHAT_ID` | none | Found by `init` |
 | `channels.telegram.content_level` | `HOOKBELL_TELEGRAM_CONTENT_LEVEL` | inherit | Per-channel override |
+| `channels.telegram.allowed_user_ids` | `HOOKBELL_TELEGRAM_ALLOWED_USER_IDS` | chat ID for a private chat, none for a group | Telegram user IDs allowed to answer (list of integers; env: comma-separated) |
+| `replies.enabled` | `HOOKBELL_REPLIES_ENABLED` | `false` | Turn on phone replies (Telegram only) |
+| `replies.timeout` | `HOOKBELL_REPLIES_TIMEOUT` | `30m` | How long a hook waits for a phone answer, `30s` to `55m` |
 
 Path environment variables (`HOOKBELL_CONFIG`, `HOOKBELL_STATE_DIR`, `HOOKBELL_LOG_FILE`) accept `~` and absolute paths. A relative value resolves against the directory Claude Code runs the hook in (the project), which would put state, spool and log files inside each repository, so use absolute paths. `HOOKBELL_STATE_DIR` sets where the dedupe and rate-limit state lives (default `os.UserCacheDir()/hookbell/state`). Relative paths inside `config.toml` resolve against the config file's folder.
 
@@ -193,6 +200,47 @@ Every alert includes the kind, project name, git branch and session name (when k
 | `full` | a preview of the question, plan or tool input, truncated to 300 characters | Most useful, most revealing |
 
 Alerts travel through Slack's or Telegram's servers, which you may not control. If you work with sensitive code, use `minimal`, or set `minimal` per channel (for example on Telegram) and a richer level elsewhere.
+
+## Replies (Telegram)
+
+With `replies.enabled = true`, Telegram alerts for permission prompts, questions and plans carry buttons, and a tap answers Claude Code directly. It uses Claude Code's `PermissionRequest` hook. Slack replies are not implemented yet; Slack keeps receiving plain one-way alerts.
+
+```toml
+[replies]
+enabled = true
+timeout = "30m"
+
+[channels.telegram]
+content_level = "summary"   # replies at "minimal" mean approving blind
+```
+
+Then re-run `hookbell install` (or update the plugin) and `hookbell doctor`.
+
+What you can do from the phone:
+
+| Kind | Buttons | Result |
+|---|---|---|
+| 🔐 Permission | ✅ Allow, ❌ Deny | Allow runs the tool. Deny blocks it and Claude is told "Denied from phone via hookbell." |
+| ❓ Question (`AskUserQuestion`) | one button per option | Claude receives that option as the answer. Only for exactly one single-select question and a content level of `summary` or `full`; otherwise the alert says "Answer in the terminal" |
+| 📋 Plan (`ExitPlanMode`) | ✅ Approve, ✏️ Keep planning | Approve leaves plan mode (to `default` mode, for this session). Keep planning stays in plan mode and tells Claude to ask what to change |
+
+How the race with the terminal works:
+
+- The terminal dialog stays fully live. The `respond` hook runs at the same time, and whichever answer comes first wins.
+- Answer in the terminal: pressing No or Esc terminates the hook, which edits the Telegram message to "↩️ Answered in terminal" and removes the buttons. Pressing Yes lets the tool run; the `PostToolUse` hook (`tool-done`) then tells the waiting hook, which does the same cleanup.
+- Answer on the phone: the message is edited ("✅ Allowed from phone 14:02"), the buttons disappear and the dialog in the terminal is dismissed.
+- Nobody answers within `replies.timeout`: the message is edited ("⌛ Timed out") and hookbell makes no decision, so the terminal dialog keeps waiting. **hookbell never allows anything on a timeout.**
+- Nothing is printed on any error (Telegram down, bad config, rate limit, you are at the keyboard with `only_when_away`), so the terminal dialog is simply the only way to answer.
+- Several sessions can wait at once. Whichever waiting hook currently holds a lock file in the state directory long-polls Telegram for all of them and hands over when it finishes; the poll offset is kept in the state file so no tap is lost or replayed.
+- `noise.only_when_away` and the rate limit apply as for alerts; the dedupe window and minimum task duration do not, because a request blocks Claude.
+
+Security:
+
+- Only the Telegram users in `channels.telegram.allowed_user_ids` can answer, and only from the configured chat. For a private chat the default is the chat ID itself (your own user ID). **For a group chat (negative `chat_id`) replies are off until you list the allowed user IDs.** `doctor` warns about this.
+- Every request has a random ID, can be answered once (a second tap says "Already answered"), expires after `replies.timeout` and is refused once the terminal has answered ("Expired").
+- Each accepted answer writes an audit line `reply` to the log with the request ID, kind, tool, choice and Telegram user ID, never any content.
+- The bot token can read what the bot sends. Anyone who can message your bot cannot answer unless their user ID is allowed, but treat the Telegram account that owns the chat as having approval power over your sessions.
+- This is effectively remote control. If your organisation has disabled remote control, get IT/security approval before turning replies on.
 
 ## Secrets
 
@@ -257,7 +305,7 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 
 - `hookbell hook <kind>` reads the hook JSON from stdin, applies the filters, then re-executes itself as a detached child to deliver. The hook returns in milliseconds, and delivery survives Claude Code's teardown (including `claude -p`).
 - Per-request HTTP timeout is `http_timeout` (3s). There are no retries and no spool: if the network is down, the alert is lost and a line goes to the log.
-- The hook always exits 0 and prints nothing, so it cannot affect Claude Code.
+- The hooks always exit 0 and, except `respond`, print nothing, so they cannot affect Claude Code. The exception: with replies on, `hookbell hook respond` runs synchronously in the hook process (no detached child), may block for up to `replies.timeout` waiting for a phone answer, and is the only code path that prints to stdout, and only a decision JSON for a phone answer. On any error it prints nothing and exits 0.
 - Log file (JSON lines, rotated at 1 MiB): `os.UserCacheDir()/hookbell/hookbell.log`, i.e. `~/.cache/hookbell/` on Linux, `~/Library/Caches/hookbell/` on macOS, `%LocalAppData%\hookbell\` on Windows. Override with `general.log_file`. Set `HOOKBELL_DEBUG=1` for debug lines (for example the idle-detection fallback).
 - State (turn start times, dedupe and rate-limit records, session names, sent-message references) is a small locked JSON file in `os.UserCacheDir()/hookbell/state/`. `doctor` prints the exact paths.
 - The full session ID is used internally only and never appears in an alert.
@@ -268,14 +316,17 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 - **Permission alerts are delayed.** They use the `Notification` event with `permission_prompt`, which Claude Code fires only after the prompt has waited about 6 seconds. `idle_prompt` fires about 60 seconds after Claude finishes.
 - **`claude -p` (non-interactive).** Hooks run, but Claude Code tears them down at exit. hookbell detaches its delivery to cope; very short runs may still be missed.
 - **No retries or spool.** A failed delivery is logged, not re-sent.
-- **One-way only.** You cannot respond from the phone yet.
+- **Replies are Telegram only.** Slack alerts are one-way.
+- **Windows and the terminal answer.** On Windows only `os.Interrupt` can be caught, so a `respond` hook that Claude Code terminates (you pressed No or Esc) cannot clean up. Its Telegram message may keep its buttons until the next hook or the request times out; a late tap answers "Expired" and does nothing. A Yes in the terminal is still detected by the `PostToolUse` hook.
+- **Questions.** Multi-select questions and messages with several questions cannot be answered from the phone (the alert says so); neither can the free-text "Other" answer. Answer those in the terminal.
+- **Plans.** Approving from the phone always switches to `default` permission mode for the session, whatever mode you would pick in the terminal. Plan text is only shown at content level `full`, truncated to 300 characters.
+- **Terminal answer detection.** For ordinary tools the `PostToolUse` hook matches the waiting request by session, tool name and a hash of the tool input. If Claude Code ever changes the input between the two hooks, the buttons stay until the timeout (a late tap is still harmless: the dialog is gone, and the decision is ignored).
+- **Wiring.** Replies need the new `PermissionRequest` and `PostToolUse` entries. With replies on but the entries missing, permission, question and plan alerts are suppressed in favour of a hook that does not exist. `doctor` reports this as a failure.
 - Hook events and the notification message text are Claude Code's, and can change between versions.
 
 ## Roadmap
 
-Two-way replies (approve, deny or answer from your phone) are not implemented. The design leaves room for them: a future `Responder` (Slack Socket Mode, Telegram long polling) plus the `PermissionRequest` hook, which fires instantly and can return a decision. Each delivered message's reference is already persisted together with its session ID so a reply can be mapped back to the waiting session. Slack webhook mode will stay send-only.
-
-Two-way is effectively remote control. If your organisation has disabled remote control, get IT/security approval before using it.
+Slack replies (Socket Mode) and answering multi-select or multi-question prompts from the phone are not implemented. Slack webhook mode will stay send-only.
 
 ## Development
 

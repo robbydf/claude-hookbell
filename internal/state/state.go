@@ -1,6 +1,6 @@
 // Package state is a small file-locked JSON store shared by concurrent hook
 // processes: turn start times, session titles, dedupe and rate-limit records,
-// and sent-message references (for future two-way replies).
+// sent-message references, and pending two-way reply requests.
 package state
 
 import (
@@ -38,6 +38,38 @@ type MessageRecord struct {
 	Time      time.Time `json:"time"`
 }
 
+// Answer is a phone reply accepted for a pending request.
+type Answer struct {
+	Choice string    `json:"choice"`
+	By     int64     `json:"by"` // Telegram user ID
+	At     time.Time `json:"at"`
+}
+
+// Request resolutions.
+const (
+	ResolvedPhone    = "phone"
+	ResolvedTerminal = "terminal"
+	ResolvedExpired  = "expired"
+)
+
+// PendingRequest is a permission, question or plan prompt whose hook process
+// is waiting for a phone answer. Text (the sent message, kept so any process
+// can edit it) is cleared once the request is resolved.
+type PendingRequest struct {
+	ID        string    `json:"id"`
+	SessionID string    `json:"session_id"`
+	Kind      string    `json:"kind"`
+	Tool      string    `json:"tool"`
+	InputHash string    `json:"input_hash"`
+	Created   time.Time `json:"created"`
+	Expires   time.Time `json:"expires"`
+	ChatID    string    `json:"chat_id"`
+	MessageID string    `json:"message_id"`
+	Text      string    `json:"text,omitempty"`
+	Answer    *Answer   `json:"answer,omitempty"`
+	Resolved  string    `json:"resolved,omitempty"` // "", phone, terminal or expired
+}
+
 // State is the persisted document.
 type State struct {
 	TurnStarts    map[string]time.Time    `json:"turn_starts"`
@@ -45,6 +77,10 @@ type State struct {
 	Dedupe        map[string]time.Time    `json:"dedupe"`
 	Sends         []time.Time             `json:"sends"`
 	Messages      []MessageRecord         `json:"messages"`
+
+	// Two-way replies.
+	Pending        map[string]PendingRequest `json:"pending"`
+	TelegramOffset int64                     `json:"telegram_offset"` // next getUpdates offset
 }
 
 func (s *State) init() {
@@ -56,6 +92,9 @@ func (s *State) init() {
 	}
 	if s.Dedupe == nil {
 		s.Dedupe = map[string]time.Time{}
+	}
+	if s.Pending == nil {
+		s.Pending = map[string]PendingRequest{}
 	}
 }
 
@@ -77,6 +116,11 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 	for k, t := range s.Dedupe {
 		if t.Before(cutoff) {
 			delete(s.Dedupe, k)
+		}
+	}
+	for k, p := range s.Pending {
+		if p.Created.Before(cutoff) {
+			delete(s.Pending, k)
 		}
 	}
 	s.Sends = filterTimes(s.Sends, cutoff)

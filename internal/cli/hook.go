@@ -35,9 +35,11 @@ type spool struct {
 	TranscriptPath string      `json:"transcript_path,omitempty"`
 }
 
-// runHook is the hot path. It never writes to stdout or stderr and always
-// returns 0: its stdout can be injected into Claude's context.
-func runHook(args []string, stdin io.Reader) int {
+// runHook is the hot path. It always returns 0 and never writes to stderr.
+// Only "hook respond" may write to stdout (a PermissionRequest decision);
+// every other kind prints nothing, because its stdout can be injected into
+// Claude's context.
+func runHook(args []string, stdin io.Reader, stdout io.Writer) int {
 	log := logger(fsutil.ExpandCwd(os.Getenv("HOOKBELL_LOG_FILE")))
 	defer func() {
 		if r := recover(); r != nil {
@@ -78,7 +80,14 @@ func runHook(args []string, stdin io.Reader) int {
 		deliverFromFile(cfg, log, deliverFile)
 		return 0
 	}
-	hookParent(cfg, log, kind, stdin)
+	switch kind {
+	case kindRespond:
+		runRespond(cfg, log, stdin, stdout)
+	case kindToolDone:
+		runToolDone(cfg, log, stdin)
+	default:
+		hookParent(cfg, log, kind, stdin)
+	}
 	return 0
 }
 
@@ -92,6 +101,10 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 	in, err := readInput(stdin)
 	if err != nil {
 		log.Error("parse hook input", "kind", kind, "err", err)
+		return
+	}
+	if handledByRespond(cfg, kind, in) {
+		log.Debug("handled by the respond hook", "kind", kind)
 		return
 	}
 	st := state.OpenDefault()
@@ -136,6 +149,24 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 	if err := spawnDeliver(sp); err != nil {
 		log.Error("spawn delivery", "err", err)
 	}
+}
+
+// handledByRespond reports whether the PermissionRequest respond hook owns
+// this alert, so the legacy hook must stay silent to avoid a duplicate. That
+// is the case whenever replies are active for permission alerts and for
+// question and plan alerts raised by PreToolUse. Elicitation questions
+// (Notification) are not covered by the respond hook and stay legacy.
+func handledByRespond(cfg config.Config, kind string, in event.HookInput) bool {
+	if !cfg.RepliesActive() {
+		return false
+	}
+	switch kind {
+	case "permission":
+		return true
+	case "question", "plan":
+		return strings.EqualFold(in.HookEventName, "PreToolUse")
+	}
+	return false
 }
 
 // stdinTimeout bounds how long the hook waits for Claude Code's JSON; a stdin
@@ -298,15 +329,7 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 		log.Debug("idle unknown, failing open", "method", det.Method(), "reason", d.Reason)
 	}
 
-	gctx, gcancel := context.WithTimeout(ctx, gitTimeout)
-	a.Project, a.Branch = event.ProjectAndBranch(gctx, a.Cwd)
-	gcancel()
-	if snap, err := st.Read(); err == nil {
-		a.SessionName = snap.SessionTitles[a.SessionID].Title
-	}
-	if a.SessionName == "" && sp.TranscriptPath != "" {
-		a.SessionName = event.TranscriptTitle(sp.TranscriptPath, a.SessionID)
-	}
+	enrichAlert(ctx, st, &a, sp.TranscriptPath)
 
 	// Build the HTTP client first: an alert that cannot be delivered because
 	// of client setup must not consume dedupe and rate-limit slots.
@@ -353,5 +376,18 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 		}); err != nil {
 			log.Error("persist message refs", "err", err)
 		}
+	}
+}
+
+// enrichAlert fills in the project, branch and session name of a.
+func enrichAlert(ctx context.Context, st *state.Store, a *event.Alert, transcriptPath string) {
+	gctx, gcancel := context.WithTimeout(ctx, gitTimeout)
+	a.Project, a.Branch = event.ProjectAndBranch(gctx, a.Cwd)
+	gcancel()
+	if snap, err := st.Read(); err == nil {
+		a.SessionName = snap.SessionTitles[a.SessionID].Title
+	}
+	if a.SessionName == "" && transcriptPath != "" {
+		a.SessionName = event.TranscriptTitle(transcriptPath, a.SessionID)
 	}
 }

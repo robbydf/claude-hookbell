@@ -67,6 +67,21 @@ type apiResponse struct {
 	Result      json.RawMessage `json:"result"`
 }
 
+// APIError is an error response from the Bot API. Its text never contains the
+// bot token.
+type APIError struct {
+	Method      string
+	Status      int
+	Description string
+}
+
+func (e *APIError) Error() string {
+	if e.Description != "" {
+		return fmt.Sprintf("telegram %s: HTTP %d: %s", e.Method, e.Status, e.Description)
+	}
+	return fmt.Sprintf("telegram %s: HTTP %d", e.Method, e.Status)
+}
+
 // call invokes a Bot API method. Errors never contain the token or URL.
 func (n *Notifier) call(ctx context.Context, method string, payload any) (json.RawMessage, error) {
 	body, err := json.Marshal(payload)
@@ -93,24 +108,46 @@ func (n *Notifier) call(ctx context.Context, method string, payload any) (json.R
 	if jerr == nil && ar.OK && resp.StatusCode/100 == 2 {
 		return ar.Result, nil
 	}
+	e := &APIError{Method: method, Status: resp.StatusCode}
 	if jerr == nil && ar.Description != "" {
-		return nil, fmt.Errorf("telegram %s: HTTP %d: %s", method, resp.StatusCode, n.clean(errors.New(ar.Description)))
+		e.Description = n.clean(errors.New(ar.Description))
 	}
-	return nil, fmt.Errorf("telegram %s: HTTP %d", method, resp.StatusCode)
+	return nil, e
 }
 
 func (n *Notifier) clean(err error) string { return logx.Redact(err.Error(), n.token) }
 
 // Send implements channel.Notifier.
 func (n *Notifier) Send(ctx context.Context, a event.Alert, lvl channel.Level) (channel.MessageRef, error) {
-	res, err := n.call(ctx, "sendMessage", map[string]any{
+	ref, _, err := n.SendWith(ctx, a, lvl, SendOptions{})
+	return ref, err
+}
+
+// SendOptions customises SendWith.
+type SendOptions struct {
+	Keyboard [][]Button // inline keyboard rows; none when empty
+	Footer   string     // plain text appended on its own line
+}
+
+// SendWith is Send with an optional inline keyboard and footer line. It also
+// returns the exact HTML text that was sent, so the message can be edited later.
+func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Level, o SendOptions) (channel.MessageRef, string, error) {
+	text := Render(channel.Fields(a, lvl))
+	if o.Footer != "" {
+		text += "\n\n" + esc(o.Footer)
+	}
+	payload := map[string]any{
 		"chat_id":                  n.chatID,
-		"text":                     Render(channel.Fields(a, lvl)),
+		"text":                     text,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
-	})
+	}
+	if len(o.Keyboard) > 0 {
+		payload["reply_markup"] = map[string]any{"inline_keyboard": o.Keyboard}
+	}
+	res, err := n.call(ctx, "sendMessage", payload)
 	if err != nil {
-		return channel.MessageRef{}, err
+		return channel.MessageRef{}, "", err
 	}
 	var m struct {
 		MessageID int64 `json:"message_id"`
@@ -119,13 +156,14 @@ func (n *Notifier) Send(ctx context.Context, a event.Alert, lvl channel.Level) (
 		} `json:"chat"`
 	}
 	if err := json.Unmarshal(res, &m); err != nil {
-		return channel.MessageRef{}, errors.New("telegram sendMessage: invalid result")
+		return channel.MessageRef{}, "", errors.New("telegram sendMessage: invalid result")
 	}
 	chat := n.chatID
 	if m.Chat.ID != 0 {
 		chat = strconv.FormatInt(m.Chat.ID, 10)
 	}
-	return channel.MessageRef{Channel: "telegram", ChatID: chat, MessageID: strconv.FormatInt(m.MessageID, 10)}, nil
+	ref := channel.MessageRef{Channel: "telegram", ChatID: chat, MessageID: strconv.FormatInt(m.MessageID, 10)}
+	return ref, text, nil
 }
 
 // GetMe validates the token and returns the bot's username.

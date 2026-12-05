@@ -737,6 +737,11 @@ func TestDoctorFlagsMissingInstalledBinary(t *testing.T) {
 	}
 }
 
+func specMatches(kind string, async bool, timeout int) bool {
+	wa, wt := install.Spec(kind)
+	return async == wa && timeout == wt
+}
+
 // assertExecHandlers checks that settings.json holds exactly one exec-form
 // handler per canonical entry: command == bin, args == ["hook", kind], no shell
 // quoting anywhere.
@@ -761,7 +766,7 @@ func assertExecHandlers(t *testing.T, data []byte, bin string) {
 	for ev, groups := range doc.Hooks {
 		for _, g := range groups {
 			for _, h := range g.Hooks {
-				if h.Type != "command" || h.Command != bin || len(h.Args) != 2 || h.Args[0] != "hook" || !h.Async || h.Timeout != 10 {
+				if h.Type != "command" || h.Command != bin || len(h.Args) != 2 || h.Args[0] != "hook" || !specMatches(h.Args[1], h.Async, h.Timeout) {
 					t.Errorf("bad exec handler %+v (want command %q)", h, bin)
 					continue
 				}
