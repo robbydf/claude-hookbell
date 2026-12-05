@@ -5,13 +5,12 @@ package state
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"syscall"
 
 	"github.com/gofrs/flock"
 )
 
-func newLock(path string) *flock.Flock {
+func newLock(path string) Lock {
 	return flock.New(path, flock.SetFlag(os.O_CREATE|os.O_RDONLY|syscall.O_NOFOLLOW))
 }
 
@@ -24,12 +23,12 @@ func (s *Store) CheckTrusted() error {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return err
 	}
+	if err := checkRealDir(s.dir); err != nil {
+		return err
+	}
 	fi, err := os.Lstat(s.dir)
 	if err != nil {
 		return err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
-		return fmt.Errorf("state directory %s is not a real directory (symlink or file)", filepath.Base(s.dir))
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {

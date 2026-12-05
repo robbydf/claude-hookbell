@@ -8,8 +8,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gofrs/flock"
-
 	"github.com/robbydf/claude-hookbell/internal/logx"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
@@ -177,7 +175,7 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 // lead is one channel's receiver and its leadership lock.
 type lead struct {
 	ch   Channel
-	lock *flock.Flock
+	lock state.Lock
 	p    poller
 }
 

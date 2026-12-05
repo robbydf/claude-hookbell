@@ -6,13 +6,12 @@ package state
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
-
-	"github.com/gofrs/flock"
 
 	"github.com/robbydf/claude-hookbell/internal/fsutil"
 )
@@ -291,9 +290,33 @@ func ReplyStore() (*Store, error) {
 // Path returns the directory of the store.
 func (s *Store) Path() string { return s.dir }
 
-// NewLock returns a lock on path. On unix it refuses to follow a symlink at
-// path.
-func NewLock(path string) *flock.Flock { return newLock(path) }
+// Lock is an advisory file lock (the methods of *flock.Flock that hookbell
+// uses). A lock created by NewLock refuses to operate through a symlink.
+type Lock interface {
+	Lock() error
+	RLock() error
+	TryLock() (bool, error)
+	Unlock() error
+}
+
+// NewLock returns a lock on path that refuses to follow a symlink at path: on
+// unix the file is opened with O_NOFOLLOW, on Windows the path is checked with
+// Lstat before every acquisition (a small race remains there).
+func NewLock(path string) Lock { return newLock(path) }
+
+// checkRealDir fails when dir is a symlink or other reparse point, or is not a
+// directory. It is the part of the state directory trust check that applies on
+// every platform.
+func checkRealDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.IsDir() {
+		return fmt.Errorf("state directory %s is not a real directory (symlink or file)", filepath.Base(dir))
+	}
+	return nil
+}
 
 // Open returns a Store rooted at dir (use Dir() for the default). The
 // directory is created lazily.
