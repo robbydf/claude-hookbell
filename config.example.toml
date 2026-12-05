@@ -31,6 +31,14 @@ log_file = ""
 # Timeout for each outbound request to a channel. Go duration string, e.g. "3s".
 http_timeout = "3s"
 
+# How many times the detached alert delivery retries a transient failure
+# (network error, timeout, HTTP 5xx or 429), after the first attempt. 0 disables
+# retries; allowed 0..5. Waits are about 1s, 3s, 6s... plus jitter, or the
+# server's Retry-After hint, each capped at 10s. Env: HOOKBELL_RETRIES.
+# A retry after a timeout can produce a duplicate alert if the first request
+# did reach the server. Does not apply to `hookbell test` or the respond hook.
+retries = 2
+
 # Path to a PEM bundle of extra root CAs (e.g. for a TLS-intercepting proxy).
 # Added to the OS trust store. Env: HOOKBELL_CA_BUNDLE. If unset,
 # NODE_EXTRA_CA_CERTS (as used by Claude Code) is honoured.

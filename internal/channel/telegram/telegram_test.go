@@ -484,3 +484,92 @@ func TestBotID(t *testing.T) {
 		t.Errorf("BotID = %q", got)
 	}
 }
+
+func TestTelegramRetryClassification(t *testing.T) {
+	respond := func(code int, body, retryAfterHeader string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if retryAfterHeader != "" {
+				w.Header().Set("Retry-After", retryAfterHeader)
+			}
+			w.WriteHeader(code)
+			_, _ = io.WriteString(w, body)
+		}
+	}
+	cases := []struct {
+		name      string
+		handler   http.HandlerFunc
+		failFor   int // -1 = always
+		retries   int
+		wantCalls int
+		wantErr   bool
+		wantWaits []time.Duration
+	}{
+		{"500 then ok", respond(500, `{"ok":false}`, ""), 1, 2, 2, false, []time.Duration{time.Second}},
+		{"502 html body then ok", respond(502, `<html>bad gateway</html>`, ""), 1, 2, 2, false, []time.Duration{time.Second}},
+		{"429 retry_after honoured", respond(429, `{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 5","parameters":{"retry_after":5}}`, ""), 1, 2, 2, false, []time.Duration{5 * time.Second}},
+		{"429 retry_after capped", respond(429, `{"ok":false,"parameters":{"retry_after":300}}`, ""), 1, 2, 2, false, []time.Duration{channel.MaxWait}},
+		{"429 without hint uses backoff", respond(429, `{"ok":false}`, ""), 1, 2, 2, false, []time.Duration{time.Second}},
+		{"429 header fallback", respond(429, `{"ok":false}`, "2"), 1, 2, 2, false, []time.Duration{2 * time.Second}},
+		{"gives up after max", respond(500, `{"ok":false}`, ""), -1, 2, 3, true, []time.Duration{time.Second, 3 * time.Second}},
+		{"retries=0 disables", respond(500, `{"ok":false}`, ""), -1, 0, 1, true, nil},
+		{"400 not retried", respond(400, `{"ok":false,"description":"Bad Request: chat not found"}`, ""), -1, 2, 1, true, nil},
+		{"401 not retried", respond(401, `{"ok":false,"description":"Unauthorized"}`, ""), -1, 2, 1, true, nil},
+		{"403 not retried", respond(403, `{"ok":false,"description":"Forbidden: bot was blocked"}`, ""), -1, 2, 1, true, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if tc.failFor < 0 || calls <= tc.failFor {
+					tc.handler(w, r)
+					return
+				}
+				_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":42,"chat":{"id":1}}}`)
+			}))
+			defer srv.Close()
+			var waits []time.Duration
+			p := channel.RetryPolicy{
+				Retries: tc.retries,
+				Sleep:   func(_ context.Context, d time.Duration) error { waits = append(waits, d); return nil },
+				Jitter:  func() time.Duration { return 0 },
+			}
+			n := New(tok, "1", WithBaseURL(srv.URL))
+			_, err := p.Do(context.Background(), func(ctx context.Context) error {
+				_, err := n.Send(ctx, alert(), channel.LevelFull)
+				return err
+			})
+			if calls != tc.wantCalls || (err != nil) != tc.wantErr {
+				t.Errorf("calls=%d err=%v", calls, err)
+			}
+			if len(waits) != len(tc.wantWaits) {
+				t.Fatalf("waits=%v want %v", waits, tc.wantWaits)
+			}
+			for i := range waits {
+				if waits[i] != tc.wantWaits[i] {
+					t.Errorf("wait %d = %s want %s", i, waits[i], tc.wantWaits[i])
+				}
+			}
+			if err != nil && strings.Contains(err.Error(), tok) {
+				t.Errorf("token leaked: %v", err)
+			}
+			var ae *APIError
+			if err != nil && strings.Contains(tc.name, "400") && !errors.As(err, &ae) {
+				t.Errorf("APIError must stay reachable: %v", err)
+			}
+		})
+	}
+}
+
+func TestTelegramDialErrorTransientNoLeak(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	base := srv.URL
+	srv.Close()
+	_, err := New(tok, "1", WithBaseURL(base)).Send(context.Background(), alert(), channel.LevelFull)
+	if _, ok := channel.IsTransient(err); !ok {
+		t.Errorf("dial error should be transient: %v", err)
+	}
+	if strings.Contains(err.Error(), tok) {
+		t.Errorf("leak: %v", err)
+	}
+}

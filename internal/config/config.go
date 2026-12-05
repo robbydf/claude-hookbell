@@ -9,6 +9,7 @@
 //	HOOKBELL_CONTENT_LEVEL          minimal | summary | full
 //	HOOKBELL_LOG_FILE               log file path
 //	HOOKBELL_HTTP_TIMEOUT           duration, e.g. 3s
+//	HOOKBELL_RETRIES                integer 0..5, retries of a failed alert delivery
 //	HOOKBELL_CA_BUNDLE              path of a PEM file of extra root CAs
 //	HOOKBELL_MIN_TASK_DURATION      duration
 //	HOOKBELL_DEDUPE_WINDOW          duration
@@ -118,12 +119,21 @@ const (
 	MaxRepliesTimeout = 55 * time.Minute
 )
 
+// Bounds and default of general.retries.
+const (
+	DefaultRetries = 2
+	MaxRetries     = 5
+)
+
 // General holds global settings.
 type General struct {
 	ContentLevel string   `toml:"content_level"` // minimal | summary | full
 	LogFile      string   `toml:"log_file"`      // "" = default location
 	HTTPTimeout  Duration `toml:"http_timeout"`
 	CABundle     string   `toml:"ca_bundle"` // PEM file of extra root CAs; "" = none
+	// Retries is how many times the detached alert delivery retries a
+	// transient failure (0 disables).
+	Retries int `toml:"retries"`
 }
 
 // Events enables or disables each alert kind.
@@ -326,7 +336,7 @@ func (c Config) RepliesActive() bool {
 // Defaults returns the built-in configuration.
 func Defaults() Config {
 	return Config{
-		General: General{ContentLevel: "summary", HTTPTimeout: Duration(3 * time.Second)},
+		General: General{ContentLevel: "summary", HTTPTimeout: Duration(3 * time.Second), Retries: DefaultRetries},
 		Events:  Events{Permission: true, Question: true, Plan: true, Idle: true, Finished: true},
 		Noise: Noise{
 			MinTaskDuration:   Duration(30 * time.Second),
@@ -411,6 +421,10 @@ func loadFrom(path string, env func(string) string, lenient bool) (Config, []str
 		fix("general.content_level", &cfg.General.ContentLevel, false)
 		fix("channels.slack.content_level", &cfg.Channels.Slack.ContentLevel, true)
 		fix("channels.telegram.content_level", &cfg.Channels.Telegram.ContentLevel, true)
+	}
+	if lenient && (cfg.General.Retries < 0 || cfg.General.Retries > MaxRetries) {
+		warnings = append(warnings, fmt.Sprintf("general.retries %d: want between 0 and %d; using %d", cfg.General.Retries, MaxRetries, DefaultRetries))
+		cfg.General.Retries = DefaultRetries
 	}
 	if lenient {
 		if t := cfg.Replies.Timeout.D(); t < MinRepliesTimeout || t > MaxRepliesTimeout {
@@ -560,6 +574,9 @@ func (c Config) validate(skipCA bool) error {
 	if c.General.HTTPTimeout <= 0 {
 		return errors.New("general.http_timeout must be positive")
 	}
+	if c.General.Retries < 0 || c.General.Retries > MaxRetries {
+		return fmt.Errorf("general.retries %d: want between 0 and %d", c.General.Retries, MaxRetries)
+	}
 	if c.Noise.MinTaskDuration < 0 || c.Noise.DedupeWindow < 0 || c.Noise.AwayIdleThreshold < 0 {
 		return errors.New("noise durations must not be negative")
 	}
@@ -629,6 +646,14 @@ func applyEnv(c *Config, env func(string) string) error {
 		c.General.LogFile = fsutil.ExpandCwd(v)
 	}
 	dur("HOOKBELL_HTTP_TIMEOUT", &c.General.HTTPTimeout)
+	if v := env("HOOKBELL_RETRIES"); v != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("HOOKBELL_RETRIES: %q is not an integer", v))
+		} else {
+			c.General.Retries = n
+		}
+	}
 	if v := env("HOOKBELL_CA_BUNDLE"); v != "" {
 		c.General.CABundle = fsutil.ExpandCwd(v)
 	}

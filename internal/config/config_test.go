@@ -580,3 +580,53 @@ func TestSlackAllowedUserIDsLoad(t *testing.T) {
 		t.Error("invalid Slack user ID accepted by strict load")
 	}
 }
+
+func TestRetriesConfig(t *testing.T) {
+	load := func(toml string, env map[string]string) (Config, error) {
+		p := filepath.Join(t.TempDir(), "c.toml")
+		if err := os.WriteFile(p, []byte(toml), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return LoadFrom(p, envMap(env))
+	}
+	cases := []struct {
+		name    string
+		toml    string
+		env     map[string]string
+		want    int
+		wantErr bool
+	}{
+		{"default", "", nil, 2, false},
+		{"file", "[general]\nretries = 4\n", nil, 4, false},
+		{"file zero disables", "[general]\nretries = 0\n", nil, 0, false},
+		{"env overrides file", "[general]\nretries = 4\n", map[string]string{"HOOKBELL_RETRIES": "1"}, 1, false},
+		{"env zero", "", map[string]string{"HOOKBELL_RETRIES": "0"}, 0, false},
+		{"max", "[general]\nretries = 5\n", nil, 5, false},
+		{"too high", "[general]\nretries = 6\n", nil, 0, true},
+		{"negative", "[general]\nretries = -1\n", nil, 0, true},
+		{"env too high", "", map[string]string{"HOOKBELL_RETRIES": "9"}, 0, true},
+		{"env not a number", "", map[string]string{"HOOKBELL_RETRIES": "two"}, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := load(tc.toml, tc.env)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v", err)
+			}
+			if err == nil && cfg.General.Retries != tc.want {
+				t.Errorf("retries=%d want %d", cfg.General.Retries, tc.want)
+			}
+		})
+	}
+}
+
+func TestLenientRetriesOutOfRangeKeepsAlerts(t *testing.T) {
+	p := writeTOML(t, "[general]\nretries = 9\n")
+	if _, err := LoadFrom(p, envMap(nil)); err == nil {
+		t.Error("strict load accepted retries = 9")
+	}
+	cfg, warns, err := loadFrom(p, envMap(nil), true)
+	if err != nil || cfg.General.Retries != DefaultRetries || len(warns) != 1 || !strings.Contains(warns[0], "general.retries") {
+		t.Errorf("lenient: %v %d %v", err, cfg.General.Retries, warns)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/config"
 	"github.com/robbydf/claude-hookbell/internal/event"
 	"github.com/robbydf/claude-hookbell/internal/filter"
@@ -27,6 +28,13 @@ const (
 	// gitTimeout bounds the project/branch lookup. It runs only in the
 	// detached child, so it can be generous (slow disks, WSL, AV scanners).
 	gitTimeout = 1500 * time.Millisecond
+)
+
+// retrySleep and retryJitter are test seams for the delivery retry timing; nil
+// means a real timer and random jitter.
+var (
+	retrySleep  func(ctx context.Context, d time.Duration) error
+	retryJitter func() time.Duration
 )
 
 // spool is the on-disk hand-off from the hook parent to the detached child.
@@ -390,11 +398,18 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 		return
 	}
 
-	results := sendAll(ctx, cfg, a, names, hc)
+	// Retries live here only: this is the detached child, so waiting does not
+	// delay Claude Code. A retry after a timeout may duplicate an alert the
+	// server already accepted; that is accepted (see channel.RetryPolicy).
+	pol := channel.RetryPolicy{Retries: cfg.General.Retries, Sleep: retrySleep, Jitter: retryJitter}
+	results := sendAllRetry(ctx, cfg, a, names, hc, pol, func(name string, attempt int, wait time.Duration, err error) {
+		log.Debug("send failed, retrying", "channel", name, "kind", string(a.Kind),
+			"attempt", attempt, "of", cfg.General.Retries+1, "wait", wait.String(), "err", cleanText(err))
+	})
 	var recs []state.MessageRecord
 	for _, r := range results {
 		if r.Err != nil {
-			log.Error("send failed", "channel", r.Name, "kind", string(a.Kind), "err", r.Err)
+			log.Error("send failed", "channel", r.Name, "kind", string(a.Kind), "attempts", r.Attempts, "err", r.Err)
 			continue
 		}
 		log.Debug("sent", "channel", r.Name, "kind", string(a.Kind))
