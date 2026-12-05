@@ -7,15 +7,20 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/install"
+	"github.com/robbydf/claude-hookbell/internal/state"
 )
 
 // doctorReplyRun runs doctor with replies configured by extra TOML and the
 // given settings.json content ("" = no settings file).
-func doctorReplyRun(t *testing.T, extra, settings string, env map[string]string) (int, string) {
+func doctorReplyRun(t *testing.T, extra, settings string, env map[string]string, after ...func()) (int, string) {
 	t.Helper()
 	setup(t, extra)
+	for _, f := range after {
+		f()
+	}
 	bin := t.TempDir()
 	name := "hookbell"
 	if runtime.GOOS == "windows" {
@@ -59,11 +64,16 @@ func TestDoctorReplies(t *testing.T) {
 		wantExit int
 		want     []string
 		notWant  []string
+		seen     time.Duration // seed RespondSeen this long ago (0 = never)
 	}{
 		{name: "disabled", settings: good, want: []string{"replies: disabled"}, notWant: []string{"PermissionRequest hook"}},
 		{name: "enabled and wired", extra: repliesOn, settings: good,
 			env:  map[string]string{"HOOKBELL_TELEGRAM_CONTENT_LEVEL": "summary"},
-			want: []string{"replies: enabled, timeout 30m0s", "allowed to answer: 42", "PermissionRequest hook installed (not async)"}, notWant: []string{"! replies", "✗ replies"}},
+			want: []string{"replies: enabled, timeout 30m0s", "allowed to answer: 42", "PermissionRequest hook installed (not async)", "respond hook has not run in the last 7 days"}, notWant: []string{"! replies", "✗ replies"}},
+		{name: "respond ran recently", extra: repliesOn, settings: good, seen: time.Hour,
+			want: []string{"respond hook last ran"}, notWant: []string{"has not run", "! replies", "✗ replies"}},
+		{name: "respond stale", extra: repliesOn, settings: good, seen: 8 * 24 * time.Hour,
+			want: []string{"respond hook has not run in the last 7 days"}, notWant: []string{"! replies", "✗ replies"}},
 		{name: "minimal level", extra: repliesOn, settings: good, env: map[string]string{"HOOKBELL_TELEGRAM_CONTENT_LEVEL": "minimal"},
 			want: []string{"approving blind"}},
 		{name: "no PermissionRequest hook", extra: repliesOn, wantExit: 1,
@@ -115,7 +125,16 @@ func TestDoctorReplies(t *testing.T) {
 			if tc.settings != nil {
 				settings = tc.settings(t)
 			}
-			code, out := doctorReplyRun(t, tc.extra, settings, tc.env)
+			var after []func()
+			if tc.seen > 0 {
+				after = append(after, func() {
+					err := state.OpenDefault().Update(func(s *state.State) error { s.RespondSeen = time.Now().Add(-tc.seen); return nil })
+					if err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+			code, out := doctorReplyRun(t, tc.extra, settings, tc.env, after...)
 			for _, w := range tc.want {
 				if !strings.Contains(out, w) {
 					t.Errorf("missing %q in\n%s", w, out)

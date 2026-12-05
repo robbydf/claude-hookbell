@@ -133,3 +133,42 @@ func TestPendingPersistsAndPrunes(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPruneKeepsRespondSeenAndClearsDeadText(t *testing.T) {
+	s := Open(t.TempDir())
+	now := time.Now()
+	err := s.Update(func(st *State) error {
+		st.RespondSeen = now.Add(-6 * 24 * time.Hour) // far older than MaxAge
+		st.Pending["live01"] = PendingRequest{ID: "live01", Created: now, Expires: now.Add(time.Hour), Text: "keep"}
+		st.Pending["exp001"] = PendingRequest{ID: "exp001", Created: now.Add(-time.Hour), Expires: now.Add(-time.Minute), Text: "secret command"}
+		st.Pending["res001"] = PendingRequest{ID: "res001", Created: now, Expires: now.Add(time.Hour), Resolved: ResolvedTerminal, Text: "secret command"}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := s.Read()
+	if !got.RespondActive(now) || got.RespondSeen.IsZero() {
+		t.Errorf("RespondSeen pruned: %v", got.RespondSeen)
+	}
+	if got.Pending["live01"].Text != "keep" || got.Pending["exp001"].Text != "" || got.Pending["res001"].Text != "" {
+		t.Errorf("pending texts: %+v", got.Pending)
+	}
+}
+
+func TestRespondActive(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		seen time.Time
+		want bool
+	}{
+		{time.Time{}, false},
+		{now.Add(-time.Minute), true},
+		{now.Add(-RespondFresh + time.Minute), true},
+		{now.Add(-RespondFresh - time.Minute), false},
+	} {
+		if got := (State{RespondSeen: tc.seen}).RespondActive(now); got != tc.want {
+			t.Errorf("seen %v: %v, want %v", tc.seen, got, tc.want)
+		}
+	}
+}

@@ -35,7 +35,8 @@ type fakeTG struct {
 	updates   []json.RawMessage // index i has update_id i+1
 	calls     map[string][]map[string]any
 	offsets   []int64
-	conflicts int // answer the next N getUpdates with 409
+	conflicts int           // answer the next N getUpdates with 409
+	editDelay time.Duration // stall editMessageText (set before use)
 }
 
 func newFakeTG(t *testing.T) *fakeTG {
@@ -51,6 +52,12 @@ func (f *fakeTG) handle(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	_ = json.Unmarshal(b, &body)
 	method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+	if method == "editMessageText" && f.editDelay > 0 {
+		select {
+		case <-time.After(f.editDelay):
+		case <-r.Context().Done():
+		}
+	}
 	if !strings.Contains(r.URL.Path, "/bot"+testToken+"/") {
 		f.t.Errorf("unexpected path %s", r.URL.Path)
 	}
@@ -531,5 +538,28 @@ func TestPollerLockReleasedAfterWait(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("lock was not released")
+	}
+}
+
+func TestWaitCleanupIsBoundedWhenTelegramStalls(t *testing.T) {
+	e := newEnv(t)
+	e.f.editDelay = 30 * time.Second
+	r := e.addPending(t, "abcdef", "permission", 7, time.Hour)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan Outcome, 1)
+	go func() { done <- e.waiter("abcdef", r).Wait(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	cancel()
+	select {
+	case out := <-done:
+		if out.Resolved != state.ResolvedTerminal {
+			t.Fatalf("outcome: %+v", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanup after a signal is not bounded")
+	}
+	if d := time.Since(start); d > 3500*time.Millisecond {
+		t.Errorf("cleanup took %v, want about 2s at most", d)
 	}
 }

@@ -145,7 +145,7 @@ All entries are `async: true` with `timeout: 10` (seconds), except `respond`. Th
 | `PermissionRequest` | `*` | `hookbell hook respond` | 🔐 / ❓ / 📋 with buttons when replies are on. **Not async, `timeout: 3600`**: it waits for your answer |
 | `PostToolUse` | `*` | `hookbell hook tool-done` | internal: tells a waiting `respond` hook that you answered in the terminal |
 
-When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (Slack gets the normal plain alert), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the two new entries exist; `hookbell doctor` checks this.
+When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (Slack gets the normal plain alert), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. They stay silent only while `respond` has actually run within the last 7 days (it records that in the state file whenever it runs with replies active, even if it then exits early); until then the one-way alerts keep working, so nothing is lost if the hook is not installed. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the two new entries exist; `hookbell doctor` checks this.
 
 ## Configuration
 
@@ -321,7 +321,7 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 - **Questions.** Multi-select questions and messages with several questions cannot be answered from the phone (the alert says so); neither can the free-text "Other" answer. Answer those in the terminal.
 - **Plans.** Approving from the phone always switches to `default` permission mode for the session, whatever mode you would pick in the terminal. Plan text is only shown at content level `full`, truncated to 300 characters.
 - **Terminal answer detection.** For ordinary tools the `PostToolUse` hook matches the waiting request by session, tool name and a hash of the tool input. If Claude Code ever changes the input between the two hooks, the buttons stay until the timeout (a late tap is still harmless: the dialog is gone, and the decision is ignored).
-- **Wiring.** Replies need the new `PermissionRequest` and `PostToolUse` entries. With replies on but the entries missing, permission, question and plan alerts are suppressed in favour of a hook that does not exist. `doctor` reports this as a failure.
+- **Wiring.** Replies need the new `PermissionRequest` and `PostToolUse` entries. With replies on but the entries missing, replies cannot work; the one-way permission, question and plan alerts keep being sent until `respond` has run (and again if it has not run for 7 days). `doctor` reports the missing entry as a failure and says when `respond` last ran.
 - Hook events and the notification message text are Claude Code's, and can change between versions.
 
 ## Roadmap

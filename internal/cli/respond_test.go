@@ -555,17 +555,23 @@ func TestLegacyHooksSuppressedWhenRepliesActive(t *testing.T) {
 		name, extra, kind, in string
 		env                   map[string]string
 		wantSent              bool
+		seen                  time.Duration // how long ago respond ran; 0 = a minute ago, <0 = never
 	}{
-		{"permission, replies active", repliesOn, "permission", permIn, nil, false},
-		{"question PreToolUse, replies active", repliesOn, "question", askPre, nil, false},
-		{"plan PreToolUse, replies active", repliesOn, "plan", planPre, nil, false},
-		{"elicitation question stays legacy", repliesOn, "question", elicit, nil, true},
-		{"idle unchanged", repliesOn, "idle", idleIn, nil, true},
-		{"finished unchanged", repliesOn, "finished", finished, nil, true},
-		{"permission, replies off", "", "permission", permIn, nil, true},
-		{"question PreToolUse, replies off", "", "question", askPre, nil, true},
-		{"permission, group chat without users", repliesOn, "permission", permIn, map[string]string{"HOOKBELL_TELEGRAM_CHAT_ID": "-100123"}, true},
-		{"permission, telegram disabled", repliesOn, "permission", permIn, map[string]string{"HOOKBELL_TELEGRAM_ENABLED": "false"}, true},
+		{"permission, replies active", repliesOn, "permission", permIn, nil, false, 0},
+		{"question PreToolUse, replies active", repliesOn, "question", askPre, nil, false, 0},
+		{"plan PreToolUse, replies active", repliesOn, "plan", planPre, nil, false, 0},
+		{"elicitation question stays legacy", repliesOn, "question", elicit, nil, true, 0},
+		{"idle unchanged", repliesOn, "idle", idleIn, nil, true, 0},
+		{"finished unchanged", repliesOn, "finished", finished, nil, true, 0},
+		{"permission, replies off", "", "permission", permIn, nil, true, 0},
+		{"question PreToolUse, replies off", "", "question", askPre, nil, true, 0},
+		{"permission, group chat without users", repliesOn, "permission", permIn, map[string]string{"HOOKBELL_TELEGRAM_CHAT_ID": "-100123"}, true, 0},
+		{"permission, telegram disabled", repliesOn, "permission", permIn, map[string]string{"HOOKBELL_TELEGRAM_ENABLED": "false"}, true, 0},
+		{"permission, respond hook never ran", repliesOn, "permission", permIn, nil, true, -1},
+		{"question PreToolUse, respond hook never ran", repliesOn, "question", askPre, nil, true, -1},
+		{"plan PreToolUse, respond hook never ran", repliesOn, "plan", planPre, nil, true, -1},
+		{"permission, respond hook stale", repliesOn, "permission", permIn, nil, true, 8 * 24 * time.Hour},
+		{"permission, respond hook seen 6 days ago", repliesOn, "permission", permIn, nil, false, 6 * 24 * time.Hour},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -574,6 +580,16 @@ func TestLegacyHooksSuppressedWhenRepliesActive(t *testing.T) {
 				t.Setenv(k, v)
 			}
 			t.Setenv("HOOKBELL_MIN_TASK_DURATION", "0s")
+			if tc.seen >= 0 {
+				ago := tc.seen
+				if ago == 0 {
+					ago = time.Minute
+				}
+				err := state.OpenDefault().Update(func(s *state.State) error { s.RespondSeen = time.Now().Add(-ago); return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			code, out := hook(t, tc.kind, tc.in)
 			if code != 0 || out != "" {
 				t.Fatalf("code=%d stdout=%q", code, out)
@@ -623,5 +639,34 @@ func TestRunHookRespondOnlyKindThatPrints(t *testing.T) {
 		if code != 0 || out.Len() != 0 || errb.Len() != 0 {
 			t.Errorf("%s: code=%d out=%q err=%q", k, code, out.String(), errb.String())
 		}
+	}
+}
+
+func TestRespondRecordsSeenEvenWhenExitingEarly(t *testing.T) {
+	// Not away: respond exits before sending anything, but must still prove it runs.
+	setup(t, repliesOn)
+	t.Setenv("HOOKBELL_ONLY_WHEN_AWAY", "true")
+	old := idleDetector
+	idleDetector = func() idle.Detector { return idle.Fixed(0, nil) }
+	t.Cleanup(func() { idleDetector = old })
+	before := time.Now().Add(-time.Second)
+	for _, in := range []string{permReq("Bash", bashReq), "not json", ""} {
+		if err := state.OpenDefault().Update(func(s *state.State) error { s.RespondSeen = time.Time{}; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		respondRun(t, in)
+		st, _ := state.OpenDefault().Read()
+		if st.RespondSeen.Before(before) {
+			t.Errorf("input %q: RespondSeen not recorded: %v", in, st.RespondSeen)
+		}
+	}
+}
+
+func TestRespondDoesNotRecordSeenWhenRepliesInactive(t *testing.T) {
+	setup(t, "")
+	respondRun(t, permReq("Bash", bashReq))
+	st, _ := state.OpenDefault().Read()
+	if !st.RespondSeen.IsZero() {
+		t.Errorf("RespondSeen = %v with replies off", st.RespondSeen)
 	}
 }

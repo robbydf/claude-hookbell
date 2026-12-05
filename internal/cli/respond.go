@@ -49,6 +49,12 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Debug("replies not active")
 		return nil
 	}
+	st := state.OpenDefault()
+	// Prove the hook is wired up before anything can make it exit early (not
+	// away, disabled kind, bad input): the legacy alerts rely on this.
+	if err := st.Update(func(s *state.State) error { s.RespondSeen = time.Now(); return nil }); err != nil {
+		log.Error("record respond hook run", "err", err)
+	}
 	in, err := readInput(stdin)
 	if err != nil {
 		log.Error("parse hook input", "kind", kindRespond, "err", err)
@@ -68,7 +74,6 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Error("replies need a numeric channels.telegram.chat_id")
 		return nil
 	}
-	st := state.OpenDefault()
 	now := time.Now()
 
 	// Not away: the terminal dialog is in front of the user. Min duration and

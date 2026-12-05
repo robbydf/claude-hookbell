@@ -312,11 +312,18 @@ func doctorReplies(r *report, cfg config.Config) {
 	case respond == 0 && st.PluginEnabled:
 		r.ok("replies: PermissionRequest hook comes from the plugin")
 	case respond == 0:
-		r.fail("replies: no PermissionRequest hook is installed, and permission, question and plan alerts are now sent only by it; run `hookbell install`")
+		r.fail("replies: no PermissionRequest hook is installed, so phone replies cannot work; run `hookbell install`")
 	case respond > 1:
 		r.warn("replies: %d PermissionRequest hooks are installed (duplicate wiring); re-run `hookbell install`", respond)
 	default:
 		r.ok("replies: PermissionRequest hook installed (not async)")
+	}
+	if snap, err := state.OpenDefault().Read(); err == nil {
+		if snap.RespondActive(time.Now()) {
+			r.ok("replies: the respond hook last ran %s", snap.RespondSeen.Local().Format("2006-01-02 15:04"))
+		} else {
+			r.ok("replies: the respond hook has not run in the last 7 days (or ever): the one-way permission, question and plan alerts stay active until it does, so nothing is lost; it runs on the next permission prompt once it is installed (`hookbell install`)")
+		}
 	}
 	if done == 0 && !st.PluginEnabled {
 		r.warn("replies: no PostToolUse hook is installed; a terminal answer will leave the phone buttons live until they time out; run `hookbell install`")

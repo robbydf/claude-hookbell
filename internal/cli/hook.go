@@ -103,7 +103,7 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 		log.Error("parse hook input", "kind", kind, "err", err)
 		return
 	}
-	if handledByRespond(cfg, kind, in) {
+	if handledByRespond(cfg, state.OpenDefault(), kind, in, time.Now()) {
 		log.Debug("handled by the respond hook", "kind", kind)
 		return
 	}
@@ -154,19 +154,25 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 // handledByRespond reports whether the PermissionRequest respond hook owns
 // this alert, so the legacy hook must stay silent to avoid a duplicate. That
 // is the case whenever replies are active for permission alerts and for
-// question and plan alerts raised by PreToolUse. Elicitation questions
-// (Notification) are not covered by the respond hook and stay legacy.
-func handledByRespond(cfg config.Config, kind string, in event.HookInput) bool {
+// question and plan alerts raised by PreToolUse, and the respond hook has run
+// recently (so it is known to be installed; otherwise, e.g. after upgrading
+// the binary without re-running install, nothing would alert). Elicitation
+// questions (Notification) are not covered by the respond hook and stay legacy.
+func handledByRespond(cfg config.Config, st *state.Store, kind string, in event.HookInput, now time.Time) bool {
 	if !cfg.RepliesActive() {
 		return false
 	}
 	switch kind {
 	case "permission":
-		return true
 	case "question", "plan":
-		return strings.EqualFold(in.HookEventName, "PreToolUse")
+		if !strings.EqualFold(in.HookEventName, "PreToolUse") {
+			return false
+		}
+	default:
+		return false
 	}
-	return false
+	snap, err := st.Read()
+	return err == nil && snap.RespondActive(now)
 }
 
 // stdinTimeout bounds how long the hook waits for Claude Code's JSON; a stdin

@@ -81,6 +81,21 @@ type State struct {
 	// Two-way replies.
 	Pending        map[string]PendingRequest `json:"pending"`
 	TelegramOffset int64                     `json:"telegram_offset"` // next getUpdates offset
+
+	// RespondSeen is when the PermissionRequest respond hook last ran with
+	// replies active. It proves the hook is wired up, which decides whether
+	// the legacy permission, question and plan alerts may be suppressed. It
+	// is not pruned.
+	RespondSeen time.Time `json:"respond_seen"`
+}
+
+// RespondFresh is how recently the respond hook must have run for the legacy
+// alerts to stay suppressed.
+const RespondFresh = 7 * 24 * time.Hour
+
+// RespondActive reports whether the respond hook ran within RespondFresh of now.
+func (s State) RespondActive(now time.Time) bool {
+	return !s.RespondSeen.IsZero() && now.Sub(s.RespondSeen) < RespondFresh
 }
 
 func (s *State) init() {
@@ -121,6 +136,13 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 	for k, p := range s.Pending {
 		if p.Created.Before(cutoff) {
 			delete(s.Pending, k)
+			continue
+		}
+		// The message text is kept only while a tap can still be accepted; a
+		// request whose hook was killed before it cleaned up must not keep it.
+		if p.Text != "" && (p.Resolved != "" || !now.Before(p.Expires)) {
+			p.Text = ""
+			s.Pending[k] = p
 		}
 	}
 	s.Sends = filterTimes(s.Sends, cutoff)

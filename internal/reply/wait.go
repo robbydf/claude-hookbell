@@ -19,6 +19,14 @@ import (
 // process that is currently long-polling Telegram.
 const PollerLockName = "telegram-poller.lock"
 
+// cleanupTimeout bounds the closing message edit, and stopWait the wait for
+// the poll goroutine. Claude Code may SIGKILL a hook shortly after SIGTERM,
+// so the cleanup after a signal must stay short.
+const (
+	cleanupTimeout = 2 * time.Second
+	stopWait       = time.Second
+)
+
 // Timing holds the loop intervals; tests shorten them.
 type Timing struct {
 	Tick            time.Duration // state check / leadership retry interval
@@ -65,8 +73,11 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 	lock := flock.New(w.LockPath)
 	wake := make(chan struct{}, 1)
 	var p poller
+	// stopPoll aborts the long-poll at once and waits a bounded time for the
+	// goroutine; the lock is released only when it really ended (the process
+	// is about to exit otherwise, which releases it too).
 	stopPoll := func() {
-		if p.stop() {
+		if p.stop(stopWait) {
 			_ = lock.Unlock()
 		}
 	}
@@ -86,8 +97,9 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 			}
 		}
 		if out, done := w.check(); done {
-			stopPoll()
+			p.abort()
 			w.cleanup(out)
+			stopPoll()
 			return out
 		}
 		var out Outcome
@@ -101,8 +113,12 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 		case <-tick.C:
 			continue
 		}
-		stopPoll()
+		// Abort the poll before the edit (so nothing else competes for the
+		// short time Claude may leave us after a signal) and wait for the
+		// goroutine only afterwards.
+		p.abort()
 		w.cleanup(out)
+		stopPoll()
 		return out
 	}
 }
@@ -125,15 +141,29 @@ func (p *poller) start(parent context.Context, run func(context.Context)) {
 	}()
 }
 
-// stop cancels the goroutine, waits for it and reports whether one was running.
-func (p *poller) stop() bool {
+// abort cancels the goroutine's context without waiting.
+func (p *poller) abort() {
+	if p.cancel != nil {
+		p.cancel()
+	}
+}
+
+// stop cancels the goroutine and waits up to wait for it. It reports whether
+// the goroutine was running and has ended; a goroutine stuck in a network call
+// is left behind (the process exits right after Wait).
+func (p *poller) stop(wait time.Duration) bool {
 	if p.cancel == nil {
 		return false
 	}
 	p.cancel()
-	<-p.done
-	p.cancel = nil
-	return true
+	select {
+	case <-p.done:
+		p.cancel = nil
+		return true
+	case <-time.After(wait):
+		p.cancel = nil
+		return false
+	}
 }
 
 // check reads the request and reports a final outcome when there is one.
@@ -209,7 +239,7 @@ func (w *Waiter) cleanup(out Outcome) {
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), apiTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
 	if err := w.TG.EditMessage(ctx, r.ChatID, r.MessageID, w.Text+"\n\n"+telegram.Escape(line)); err != nil {
 		w.Log.Error("edit message", "id", w.ID, "err", err)
