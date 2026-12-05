@@ -29,7 +29,7 @@ Every alert kind has a fixed prefix so you can scan a lock screen:
 Pick one:
 
 - Download the archive for your platform from [GitHub Releases](https://github.com/robbydf/claude-hookbell/releases) (darwin, windows, linux; amd64 and arm64; `.tar.gz`, `.zip` on Windows), verify it against `checksums.txt`, and extract `hookbell`.
-- With Go 1.24 or newer:
+- With Go 1.26 or newer:
   ```sh
   go install github.com/robbydf/claude-hookbell/cmd/hookbell@latest
   ```
