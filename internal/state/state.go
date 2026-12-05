@@ -67,8 +67,15 @@ type PendingRequest struct {
 	MessageID string    `json:"message_id"`
 	Text      string    `json:"text,omitempty"`
 	Options   int       `json:"options,omitempty"` // number of answer buttons of a question
-	Answer    *Answer   `json:"answer,omitempty"`
-	Resolved  string    `json:"resolved,omitempty"` // "", phone, terminal or expired
+
+	// AllowedUsers and AuthChatID are the authorization of this request, taken
+	// from the configuration of the process that created it. Whichever process
+	// polls Telegram accepts a tap only from a user in both its own list and
+	// this one, in the chat both name.
+	AllowedUsers []int64 `json:"allowed_users,omitempty"`
+	AuthChatID   int64   `json:"auth_chat_id,omitempty"`
+	Answer       *Answer `json:"answer,omitempty"`
+	Resolved     string  `json:"resolved,omitempty"` // "", phone, terminal or expired
 }
 
 // State is the persisted document.
@@ -187,6 +194,38 @@ func Dir() string {
 	return filepath.Join(base, "hookbell", "state")
 }
 
+// ErrNoCacheDir means there is no per-user cache directory to keep state in.
+var ErrNoCacheDir = errors.New("no per-user cache directory (os.UserCacheDir failed)")
+
+// ReplyStore opens the state directory for two-way replies, which need a
+// directory only this user controls. Unlike Dir it never falls back to the
+// shared temporary directory, and it refuses a directory that fails
+// CheckTrusted.
+func ReplyStore() (*Store, error) {
+	dir := os.Getenv("HOOKBELL_STATE_DIR")
+	if dir != "" {
+		dir = fsutil.ExpandCwd(dir)
+	} else {
+		base, err := os.UserCacheDir()
+		if err != nil {
+			return nil, ErrNoCacheDir
+		}
+		dir = filepath.Join(base, "hookbell", "state")
+	}
+	st := Open(dir)
+	if err := st.CheckTrusted(); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// Path returns the directory of the store.
+func (s *Store) Path() string { return s.dir }
+
+// NewLock returns a lock on path. On unix it refuses to follow a symlink at
+// path.
+func NewLock(path string) *flock.Flock { return newLock(path) }
+
 // Open returns a Store rooted at dir (use Dir() for the default). The
 // directory is created lazily.
 func Open(dir string) *Store { return &Store{dir: dir} }
@@ -202,7 +241,7 @@ func (s *Store) Update(fn func(*State) error) error {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return err
 	}
-	lock := flock.New(filepath.Join(s.dir, "state.lock"))
+	lock := newLock(filepath.Join(s.dir, "state.lock"))
 	if err := lock.Lock(); err != nil {
 		return err
 	}
@@ -223,7 +262,7 @@ func (s *Store) Read() (State, error) {
 		st.init()
 		return st, nil
 	}
-	lock := flock.New(filepath.Join(s.dir, "state.lock"))
+	lock := newLock(filepath.Join(s.dir, "state.lock"))
 	if err := lock.RLock(); err != nil {
 		return State{}, err
 	}

@@ -90,7 +90,7 @@ enabled = false
 chat_id = "123456789"
 
 # Optional per-channel content level override: minimal | summary | full.
-# Replies on a minimal level mean approving blind: use summary or full then.
+# Replies: only "full" lets you Allow or Approve from the phone (summary and minimal get Deny / Keep planning only).
 content_level = "minimal"
 
 # Who may answer from the phone (needs [replies] enabled). Telegram user IDs, not

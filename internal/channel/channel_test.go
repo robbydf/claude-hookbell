@@ -94,3 +94,26 @@ func TestParseLevel(t *testing.T) {
 		t.Error("want error")
 	}
 }
+
+func TestSanitize(t *testing.T) {
+	in := "a\x00b\x1b[31mc\rd\u202ee\u2066f\u2069g\u200eh\u200fi\u061cj\u0085k\nl\tm"
+	want := "ab[31mcdefghijk\nl\tm"
+	if got := Sanitize(in); got != want {
+		t.Errorf("Sanitize = %q, want %q", got, want)
+	}
+	if got := Sanitize("plain ünïcode ✅"); got != "plain ünïcode ✅" {
+		t.Errorf("clean text changed: %q", got)
+	}
+}
+
+func TestFieldsSanitizeEverything(t *testing.T) {
+	a := leaky()
+	a.Project, a.Branch, a.SessionName = "p\u202e", "b\x07", "s\u2066"
+	a.Message, a.Tool, a.Preview = "m\u200f", "t\x1b", "pre\u061cview"
+	r := Fields(a, LevelFull)
+	for _, f := range []string{r.Project, r.Branch, r.SessionName, r.Message, r.Tool, r.Preview} {
+		if Sanitize(f) != f {
+			t.Errorf("field not sanitized: %q", f)
+		}
+	}
+}

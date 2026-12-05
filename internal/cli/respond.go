@@ -2,10 +2,12 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os/signal"
 	"strconv"
 	"time"
+	"unicode/utf8"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
@@ -49,7 +51,10 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Debug("replies not active")
 		return nil
 	}
-	st := state.OpenDefault()
+	st := replyStore(cfg, log)
+	if st == nil {
+		return nil
+	}
 	// Prove the hook is wired up before anything can make it exit early (not
 	// away, disabled kind, bad input): the legacy alerts rely on this.
 	if err := st.Update(func(s *state.State) error { s.RespondSeen = time.Now(); return nil }); err != nil {
@@ -152,10 +157,24 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	if err != nil {
 		lvl = channel.LevelMinimal
 	}
-	id := reply.NewID()
-	ta, opts, interactive := telegramMessage(a, in, kind, lvl, id)
+	var id string
+	if err := st.Update(func(s *state.State) error {
+		id = reply.ReserveID(s, now)
+		return nil
+	}); err != nil {
+		scancel()
+		<-otherDone
+		log.Error("reserve request id", "err", err)
+		return nil
+	}
+	primary, fallback := telegramMessage(a, in, kind, lvl, id)
 	tctx, tcancel := context.WithTimeout(sctx, cfg.General.HTTPTimeout.D())
-	ref, text, serr := tg.SendWith(tctx, ta, lvl, opts)
+	ref, text, serr := tg.SendWith(tctx, primary.alert, lvl, primary.opts)
+	interactive := primary.interactive
+	if errors.Is(serr, telegram.ErrTooLong) {
+		ref, text, serr = tg.SendWith(tctx, fallback.alert, lvl, fallback.opts)
+		interactive = fallback.interactive
+	}
 	tcancel()
 	var recs []state.MessageRecord
 	if serr != nil {
@@ -168,19 +187,25 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		ID: id, SessionID: in.SessionID, Kind: string(kind), Tool: in.ToolName,
 		InputHash: reply.InputHash(in.ToolInput), Created: now, Expires: now.Add(cfg.Replies.Timeout.D()),
 		ChatID: ref.ChatID, MessageID: ref.MessageID, Text: text,
+		AllowedUsers: cfg.AllowedTelegramUsers(), AuthChatID: chatID,
 	}
 	if kind == event.KindQuestion {
-		req.Options = len(opts.Keyboard)
+		if interactive {
+			req.Options = len(primary.opts.Keyboard)
+		}
 	}
 	waiting := serr == nil && interactive
-	if waiting {
-		if err := st.Update(func(s *state.State) error {
+	// The ID was reserved with a placeholder: fill it in, or drop it.
+	if err := st.Update(func(s *state.State) error {
+		if waiting {
 			s.Pending[id] = req
-			return nil
-		}); err != nil {
-			log.Error("store pending request", "err", err)
-			waiting = false
+		} else {
+			delete(s.Pending, id)
 		}
+		return nil
+	}); err != nil {
+		log.Error("store pending request", "err", err)
+		waiting = false
 	}
 	<-otherDone
 	scancel()
@@ -207,7 +232,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 
 	w := &reply.Waiter{
 		ID: id, Text: text, Expires: req.Expires, ChatID: req.ChatID, MessageID: req.MessageID, Store: st, TG: tg, Log: log, Timing: replyTiming,
-		LockPath: reply.LockPathIn(state.Dir()),
+		LockPath: reply.LockPathIn(st.Path()),
 		Disp:     &reply.Dispatcher{Store: st, TG: tg, ChatID: chatID, Allowed: cfg.AllowedTelegramUsers(), Log: log},
 	}
 	out := w.Wait(ctx)
@@ -220,39 +245,118 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Error("build decision", "id", id, "err", err)
 		return nil
 	}
+	log.Info("decision emitted", "id", id, "choice", out.Answer.Choice)
 	return dec
 }
 
-// telegramMessage prepares the Telegram alert, its keyboard and whether the
-// request is answerable from the phone. Questions get buttons only when there
-// is exactly one single-select question and the level discloses it.
-func telegramMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl channel.Level, id string) (event.Alert, telegram.SendOptions, bool) {
-	btn := func(text, choice string) []telegram.Button {
-		return []telegram.Button{{Text: text, Data: reply.CallbackData(id, choice)}}
-	}
+// replyPlan is one way to send a request to Telegram.
+type replyPlan struct {
+	alert       event.Alert
+	opts        telegram.SendOptions
+	interactive bool // whether a phone answer can come back
+}
+
+// Footers of messages that offer no approval.
+const (
+	footerNeedFull = `Set content_level = "full" for Telegram to approve from your phone`
+	footerTooLong  = "Too long to review here — approve in the terminal"
+	footerTerminal = "Answer in the terminal"
+)
+
+// maxButtonLabel is how many runes of an option label fit on its button.
+const maxButtonLabel = 40
+
+// telegramMessage prepares how a request is sent. primary is tried first;
+// fallback is used when primary turns out not to fit one message untruncated.
+//
+// Permissions and plans offer Allow/Approve only at content level full and
+// only when the whole command, plan or tool input is shown without cutting;
+// otherwise the only button is the safe one (Deny / Keep planning). Questions
+// get buttons only when exactly one single-select question can be shown whole
+// and the buttons cannot be confused with each other.
+func telegramMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl channel.Level, id string) (primary, fallback replyPlan) {
+	data := func(choice string) string { return reply.CallbackData(id, choice) }
 	switch kind {
-	case event.KindPermission:
-		return a, telegram.SendOptions{Keyboard: [][]telegram.Button{{
-			{Text: "✅ Allow", Data: reply.CallbackData(id, reply.ChoiceAllow)},
-			{Text: "❌ Deny", Data: reply.CallbackData(id, reply.ChoiceDeny)},
-		}}}, true
-	case event.KindPlan:
-		return a, telegram.SendOptions{Keyboard: [][]telegram.Button{{
-			{Text: "✅ Approve", Data: reply.CallbackData(id, reply.ChoiceAllow)},
-			{Text: "✏️ Keep planning", Data: reply.CallbackData(id, reply.ChoiceDeny)},
-		}}}, true
+	case event.KindPermission, event.KindPlan:
+		allow, deny := "✅ Allow", "❌ Deny"
+		if kind == event.KindPlan {
+			allow, deny = "✅ Approve", "✏️ Keep planning"
+		}
+		safe := func(footer string) replyPlan {
+			return replyPlan{a, telegram.SendOptions{
+				Keyboard: [][]telegram.Button{{{Text: deny, Data: data(reply.ChoiceDeny)}}}, Footer: footer,
+			}, true}
+		}
+		fallback = safe(footerTooLong)
+		if lvl != channel.LevelFull {
+			p := safe(footerNeedFull)
+			return p, p
+		}
+		rv, ok := reply.Reviewable(in.ToolName, in.ToolInput)
+		if !ok {
+			return fallback, fallback
+		}
+		return replyPlan{a, telegram.SendOptions{
+			Keyboard: [][]telegram.Button{{
+				{Text: allow, Data: data(reply.ChoiceAllow)},
+				{Text: deny, Data: data(reply.ChoiceDeny)},
+			}},
+			Review: &telegram.Review{Description: rv.Description, Content: rv.Content},
+		}, true}, fallback
 	}
+
+	terminal := replyPlan{a, telegram.SendOptions{Footer: footerTerminal}, false}
 	q, ok := reply.SingleQuestion(in.ToolInput)
 	if !ok || lvl == channel.LevelMinimal {
-		return a, telegram.SendOptions{Footer: "Answer in the terminal"}, false
+		return terminal, terminal
 	}
-	// The question itself is the message; the buttons are its options.
-	a.Message, a.Preview = q.Text, ""
+	text := channel.Sanitize(q.Text)
+	if utf8.RuneCountInString(text) > channel.MessageLimit {
+		return terminal, terminal
+	}
+	labels := make([]string, len(q.Options))
+	btns := make([]string, len(q.Options))
+	cut := make([]bool, len(q.Options))
+	for i, l := range q.Options {
+		labels[i] = channel.Sanitize(l)
+		if labels[i] == "" {
+			return terminal, terminal
+		}
+		btns[i] = channel.Truncate(labels[i], maxButtonLabel)
+		cut[i] = utf8.RuneCountInString(labels[i]) > maxButtonLabel
+	}
+	for i := range btns {
+		for j := range btns {
+			if i != j && (cut[i] || cut[j]) && btns[i] == btns[j] {
+				return terminal, terminal // buttons that look the same cannot be told apart
+			}
+		}
+	}
+	// The question itself is the message; the buttons are its options, which
+	// are also listed in full in the body.
+	qa := a
+	qa.Message, qa.Preview = text, ""
 	var kb [][]telegram.Button
-	for i, label := range q.Options {
-		kb = append(kb, btn(channel.Truncate(label, 40), "o"+strconv.Itoa(i)))
+	lines := []string{"", "Options:"}
+	for i := range labels {
+		kb = append(kb, []telegram.Button{{Text: btns[i], Data: data("o" + strconv.Itoa(i))}})
+		lines = append(lines, strconv.Itoa(i+1)+". "+labels[i])
 	}
-	return a, telegram.SendOptions{Keyboard: kb}, true
+	return replyPlan{qa, telegram.SendOptions{Keyboard: kb, Lines: lines, Strict: true}, true}, terminal
+}
+
+// replyStore opens the state directory for replies, or returns nil (and logs
+// why) when it cannot be trusted: replies are then inactive.
+func replyStore(cfg config.Config, log *logx.Logger) *state.Store {
+	if !cfg.RepliesActive() {
+		return nil
+	}
+	st, err := state.ReplyStore()
+	if err != nil {
+		log.Error("replies inactive: state directory is not usable", "err", err)
+		return nil
+	}
+	return st
 }
 
 func messageRecord(a event.Alert, r channel.MessageRef) state.MessageRecord {
@@ -268,7 +372,11 @@ func resolveSession(cfg config.Config, log *logx.Logger, sessionID string, now t
 		return
 	}
 	var ids []string
-	err := state.OpenDefault().Update(func(s *state.State) error {
+	st := replyStore(cfg, log)
+	if st == nil {
+		return
+	}
+	err := st.Update(func(s *state.State) error {
 		ids = reply.ResolveSession(s, sessionID, now)
 		return nil
 	})
@@ -297,7 +405,11 @@ func runToolDone(cfg config.Config, log *logx.Logger, stdin io.Reader) {
 	}
 	var id string
 	var found bool
-	err = state.OpenDefault().Update(func(s *state.State) error {
+	st := replyStore(cfg, log)
+	if st == nil {
+		return
+	}
+	err = st.Update(func(s *state.State) error {
 		id, found = reply.MarkTerminal(s, in.SessionID, in.ToolName, reply.InputHash(in.ToolInput), time.Now())
 		return nil
 	})

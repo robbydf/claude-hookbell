@@ -200,6 +200,8 @@ Every alert includes the kind, project name, git branch and session name (when k
 | `summary` (default) | Claude's notification message and the tool name | e.g. "Claude needs your permission to use Bash" |
 | `full` | a preview of the question, plan or tool input, truncated to 300 characters | Most useful, most revealing |
 
+The `full` preview is a compact, 300-character cut and is for awareness only. Phone approvals under [Replies](#replies-telegram) use a separate, uncut view of the command or plan, and only at `full`. In every level, control characters and Unicode bidirectional controls are stripped from text that comes from Claude or your repository before it is shown.
+
 Alerts travel through Slack's or Telegram's servers, which you may not control. If you work with sensitive code, use `minimal`, or set `minimal` per channel (for example on Telegram) and a richer level elsewhere.
 
 ## Replies (Telegram)
@@ -212,7 +214,7 @@ enabled = true
 timeout = "30m"
 
 [channels.telegram]
-content_level = "summary"   # replies at "minimal" mean approving blind
+content_level = "full"      # required to approve from the phone; see below
 ```
 
 Then re-run `hookbell install` (or update the plugin) and `hookbell doctor`.
@@ -221,9 +223,15 @@ What you can do from the phone:
 
 | Kind | Buttons | Result |
 |---|---|---|
-| 🔐 Permission | ✅ Allow, ❌ Deny | Allow runs the tool. Deny blocks it and Claude is told "Denied from phone via hookbell." |
-| ❓ Question (`AskUserQuestion`) | one button per option | Claude receives that option as the answer. Only for exactly one single-select question and a content level of `summary` or `full`; otherwise the alert says "Answer in the terminal" |
-| 📋 Plan (`ExitPlanMode`) | ✅ Approve, ✏️ Keep planning | Approve leaves plan mode (to `default` mode, for this session). Keep planning stays in plan mode and tells Claude to ask what to change |
+| 🔐 Permission | ✅ Allow, ❌ Deny (Allow only at `full`, see below) | Allow runs the tool. Deny blocks it and Claude is told "Denied from phone via hookbell." |
+| ❓ Question (`AskUserQuestion`) | one button per option | Claude receives that option as the answer. Only for exactly one single-select question and a content level of `summary` or `full`; the message also lists every option in full. If the question text would have to be cut, or option labels cut to fit a button become indistinguishable, there are no buttons and the alert says "Answer in the terminal" |
+| 📋 Plan (`ExitPlanMode`) | ✅ Approve (only at `full`), ✏️ Keep planning | Approve leaves plan mode (to `default` mode, for this session). Keep planning stays in plan mode and tells Claude to ask what to change |
+
+**Only `full` can approve from the phone.** Approving means you have seen what you approve, so Allow and Approve appear only when the content level for Telegram is `full` and the whole thing fits one message without cutting:
+
+- Bash shows the `command` itself, Claude's own `description` (labelled "Claude's description:", never presented as the command) and nothing is shortened. A plan shows the full plan text. Any other tool shows its pretty-printed `tool_input`.
+- Content longer than about 3000 characters (or that does not fit Telegram's 4096-character message limit once escaped) is never cut. The message then says "Too long to review here — approve in the terminal" and offers only ❌ Deny / ✏️ Keep planning.
+- At `minimal` and `summary` the command or plan is not shown, so the message offers only ❌ Deny / ✏️ Keep planning with the line `Set content_level = "full" for Telegram to approve from your phone`. `summary` is not "informed": it names the tool but not what it will do. `hookbell doctor` warns about any level below `full`.
 
 How the race with the terminal works:
 
@@ -239,7 +247,10 @@ Security:
 
 - Only the Telegram users in `channels.telegram.allowed_user_ids` can answer, and only from the configured chat. For a private chat the default is the chat ID itself (your own user ID). **For a group chat (negative `chat_id`) replies are off until you list the allowed user IDs.** `doctor` warns about this.
 - Every request has a random ID, can be answered once (a second tap says "Already answered"), expires after `replies.timeout` and is refused once the terminal has answered ("Expired").
-- Each accepted answer writes an audit line `reply` to the log with the request ID, kind, tool, choice and Telegram user ID, never any content.
+- Each request stores the allowed user IDs and chat of the configuration that created it, and a tap is accepted only if it satisfies both that and the configuration of the process that happens to be polling Telegram (per-project environments can differ). An answer in the state file from a user the request did not allow is ignored.
+- Each accepted answer writes an audit line `reply` to the log with the request ID, kind, tool name, choice, Telegram user ID, the first 8 characters of the session ID, the first 12 hex characters of the input hash and the Telegram message ID, never any content. The decision that is printed back to Claude Code is logged as `decision emitted` with the request ID and choice. The log therefore contains tool names.
+- Replies keep their state in a directory that must be a real directory (not a symlink) owned by you; on Linux and macOS it is tightened to mode 0700 and the lock file is never followed through a symlink. If the per-user cache directory cannot be determined, or the directory belongs to someone else, replies are inactive (logged, and `doctor` says so) instead of falling back to a shared temporary directory. These checks are skipped on Windows, where the per-user profile directory's ACLs apply.
+- `HOOKBELL_TELEGRAM_API_URL` and `HOOKBELL_SLACK_API_URL` are test overrides that a repository's `.claude/settings.json` could set to capture your bot token. They are honoured only for loopback hosts (`127.0.0.0/8`, `::1`, `localhost`); anything else is ignored, logged and reported by `doctor`.
 - The bot token can read what the bot sends. Anyone who can message your bot cannot answer unless their user ID is allowed, but treat the Telegram account that owns the chat as having approval power over your sessions.
 - This is effectively remote control. If your organisation has disabled remote control, get IT/security approval before turning replies on.
 

@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/robbydf/claude-hookbell/internal/event"
 	"github.com/robbydf/claude-hookbell/internal/state"
@@ -45,6 +46,24 @@ const idAlphabet = "abcdefghijklmnopqrstuvwxyz234567"
 
 // idLen is the length of a request ID.
 const idLen = 6
+
+// newID is NewID; tests replace it to force collisions.
+var newID = NewID
+
+// ReserveID picks a request ID that is not in use in s and reserves it with
+// an already-expired placeholder, so a concurrent process cannot draw the same
+// one. Call it inside a state update. The caller overwrites the placeholder
+// with the real request, or deletes it.
+func ReserveID(s *state.State, now time.Time) string {
+	for {
+		id := newID()
+		if _, taken := s.Pending[id]; taken {
+			continue
+		}
+		s.Pending[id] = state.PendingRequest{ID: id, Created: now, Expires: now, Resolved: state.ResolvedExpired}
+		return id
+	}
+}
 
 // NewID returns a random request ID of 6 lowercase base32 characters.
 func NewID() string {
@@ -130,6 +149,56 @@ func ValidChoice(kind, choice string) bool {
 		return ok
 	}
 	return false
+}
+
+// ReviewMax is the most runes of reviewable content (command, plan or tool
+// input) a phone message will carry. The message as a whole must also fit
+// Telegram's limit after escaping and the rest of the text; content that does
+// not is "too long", never cut.
+const ReviewMax = 3000
+
+// Review is what a person has to read before approving a tool or a plan.
+type Review struct {
+	Description string // Claude's own description (Bash), for a separate labelled line
+	Content     string // the command, the plan, or the pretty-printed tool input
+}
+
+// Reviewable extracts the reviewable content of a PermissionRequest. A Bash
+// request yields the command itself, ExitPlanMode the plan text, any other
+// tool its pretty-printed tool_input. ok is false when the content is longer
+// than ReviewMax runes.
+func Reviewable(tool string, input json.RawMessage) (rv Review, ok bool) {
+	switch tool {
+	case "Bash":
+		var ti struct {
+			Command     string `json:"command"`
+			Description string `json:"description"`
+		}
+		if json.Unmarshal(input, &ti) == nil && ti.Command != "" {
+			rv = Review{Description: ti.Description, Content: ti.Command}
+		}
+	case ToolExitPlanMode:
+		var ti struct {
+			Plan string `json:"plan"`
+		}
+		if json.Unmarshal(input, &ti) == nil && ti.Plan != "" {
+			rv = Review{Content: ti.Plan}
+		}
+	}
+	if rv.Content == "" {
+		var buf bytes.Buffer
+		if len(input) == 0 {
+			rv.Content = "(no input)"
+		} else if json.Indent(&buf, input, "", "  ") == nil {
+			rv.Content = buf.String()
+		} else {
+			rv.Content = string(input)
+		}
+	}
+	if utf8.RuneCountInString(rv.Content) > ReviewMax {
+		return rv, false
+	}
+	return rv, true
 }
 
 // Question is the single, single-select question hookbell can answer.

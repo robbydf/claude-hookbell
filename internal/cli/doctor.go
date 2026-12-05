@@ -48,6 +48,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	doctorIdle(r, cfg)
 	doctorHooks(r)
 	doctorReplies(r, cfg)
+	doctorOverrides(r)
 	logPath := cfg.General.LogFile
 	if logPath == "" {
 		logPath = logx.DefaultPath()
@@ -255,6 +256,13 @@ func doctorHooks(r *report) {
 	}
 }
 
+// doctorOverrides reports API URL overrides that hookbell refuses to use.
+func doctorOverrides(r *report) {
+	for _, n := range ignoredOverrides() {
+		r.warn("%s points to a non-loopback host (%s) and is ignored: only loopback overrides are honoured", n, overrideHost(n))
+	}
+}
+
 // doctorReplies checks the two-way reply setup.
 func doctorReplies(r *report, cfg config.Config) {
 	if !cfg.Replies.Enabled {
@@ -282,8 +290,11 @@ func doctorReplies(r *report, cfg config.Config) {
 		users = append(users, strconv.FormatInt(u, 10))
 	}
 	r.ok("replies: Telegram user IDs allowed to answer: %s", strings.Join(users, ", "))
-	if channel.Level(cfg.LevelFor("telegram")) == channel.LevelMinimal {
-		r.warn("replies: the telegram content level is minimal: you would be approving blind (use summary or full)")
+	if lvl := cfg.LevelFor("telegram"); channel.Level(lvl) != channel.LevelFull {
+		r.warn("replies: the telegram content level is %s: phone approval is disabled and permissions and plans get only Deny / Keep planning buttons (set content_level = \"full\" for Telegram to approve from your phone)", lvl)
+	}
+	if _, err := state.ReplyStore(); err != nil {
+		r.warn("replies: the state directory cannot be trusted, so replies are inactive: %s", cleanText(err))
 	}
 
 	path := install.SettingsPath()

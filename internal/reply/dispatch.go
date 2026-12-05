@@ -30,7 +30,7 @@ type Dispatcher struct {
 	Store   *state.Store
 	TG      *telegram.Notifier
 	ChatID  int64   // the configured chat; taps from other chats are refused
-	Allowed []int64 // Telegram user IDs allowed to answer
+	Allowed []int64 // Telegram user IDs allowed to answer (this process's configuration)
 	Log     *logx.Logger
 	Now     func() time.Time // time.Now when nil
 }
@@ -66,7 +66,7 @@ func (d *Dispatcher) Handle(ctx context.Context, cb telegram.Callback) (accepted
 
 	toast := toastExpired
 	var job *editJob
-	var kind, tool string
+	var kind, tool, session, inputHash string
 	now := d.now()
 	err := d.Store.Update(func(s *state.State) error {
 		r, found := s.Pending[id]
@@ -76,6 +76,10 @@ func (d *Dispatcher) Handle(ctx context.Context, cb telegram.Callback) (accepted
 			toast = toastAnswered
 		case r.Resolved != "" || !now.Before(r.Expires):
 		case r.MessageID != strconv.FormatInt(cb.MessageID, 10) || r.ChatID != strconv.FormatInt(cb.ChatID, 10):
+		case !slices.Contains(r.AllowedUsers, cb.FromID) || r.AuthChatID != cb.ChatID:
+			// The request carries the authorization of the process that
+			// created it; the polling process's own configuration may differ.
+			toast = toastDenied
 		case !ValidChoice(r.Kind, choice):
 		case !optionInRange(r, choice):
 			toast = toastDenied
@@ -83,7 +87,7 @@ func (d *Dispatcher) Handle(ctx context.Context, cb telegram.Callback) (accepted
 			r.Answer = &state.Answer{Choice: choice, By: cb.FromID, At: now}
 			job = &editJob{r.ChatID, r.MessageID, r.Text + "\n\n" + telegram.Escape(ResultLine(r.Kind, choice, now))}
 			r.Text = ""
-			kind, tool = r.Kind, r.Tool
+			kind, tool, session, inputHash = r.Kind, r.Tool, r.SessionID, r.InputHash
 			toast = Toast(r.Kind, choice)
 			s.Pending[id] = r
 		}
@@ -99,7 +103,8 @@ func (d *Dispatcher) Handle(ctx context.Context, cb telegram.Callback) (accepted
 		d.ack(ctx, cb, toast)
 		return false
 	}
-	d.Log.Info("reply", "id", id, "kind", kind, "tool", tool, "choice", choice, "user", cb.FromID)
+	d.Log.Info("reply", "id", id, "kind", kind, "tool", tool, "choice", choice, "user", cb.FromID,
+		"session", prefix(session, 8), "input_hash", prefix(inputHash, 12), "message", cb.MessageID)
 	d.ack(ctx, cb, toast)
 	ectx, cancel := context.WithTimeout(ctx, apiTimeout)
 	defer cancel()
@@ -128,4 +133,12 @@ func (d *Dispatcher) ack(ctx context.Context, cb telegram.Callback, text string)
 	if err := d.TG.AnswerCallback(actx, cb.ID, text); err != nil {
 		d.Log.Error("answer callback", "err", err)
 	}
+}
+
+// prefix returns at most the first n bytes of s (IDs and hex hashes are ASCII).
+func prefix(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
 }

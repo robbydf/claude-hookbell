@@ -250,3 +250,56 @@ func TestResolveSession(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewable(t *testing.T) {
+	tests := []struct {
+		name, tool, input string
+		wantDesc, want    string
+		wantOK            bool
+	}{
+		{"bash is the command itself", "Bash", `{"command":"ls -la && rm x","description":"Just listing"}`, "Just listing", "ls -la && rm x", true},
+		{"bash keeps multiple lines", "Bash", `{"command":"a\nb"}`, "", "a\nb", true},
+		{"plan is the plan text", "ExitPlanMode", `{"plan":"1. do\n2. more","planFilePath":"/x"}`, "", "1. do\n2. more", true},
+		{"other tools are pretty JSON", "Write", `{"file_path":"/a","content":"hi"}`, "", "{\n  \"file_path\": \"/a\",\n  \"content\": \"hi\"\n}", true},
+		{"bash without command falls back to JSON", "Bash", `{"description":"x"}`, "", "{\n  \"description\": \"x\"\n}", true},
+		{"no input", "Foo", ``, "", "(no input)", true},
+		{"too long", "Bash", `{"command":"` + strings.Repeat("a", ReviewMax+1) + `"}`, "", "", false},
+		{"exactly the limit", "Bash", `{"command":"` + strings.Repeat("a", ReviewMax) + `"}`, "", strings.Repeat("a", ReviewMax), true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rv, ok := Reviewable(tc.tool, json.RawMessage(tc.input))
+			if ok != tc.wantOK {
+				t.Fatalf("ok = %v", ok)
+			}
+			if !ok {
+				return
+			}
+			if rv.Content != tc.want || rv.Description != tc.wantDesc {
+				t.Errorf("got %+v", rv)
+			}
+		})
+	}
+}
+
+func TestReserveIDRegeneratesOnCollision(t *testing.T) {
+	old := newID
+	t.Cleanup(func() { newID = old })
+	seq := []string{"aaaaaa", "aaaaaa", "bbbbbb"}
+	newID = func() string { v := seq[0]; seq = seq[1:]; return v }
+
+	s := &state.State{Pending: map[string]state.PendingRequest{
+		"aaaaaa": {ID: "aaaaaa", SessionID: "other", Created: time.Now()},
+	}}
+	id := ReserveID(s, time.Now())
+	if id != "bbbbbb" {
+		t.Fatalf("id = %q, want bbbbbb", id)
+	}
+	if s.Pending["aaaaaa"].SessionID != "other" {
+		t.Error("the existing request was overwritten")
+	}
+	ph, ok := s.Pending["bbbbbb"]
+	if !ok || ph.Resolved == "" {
+		t.Errorf("the new ID is not reserved with an inert placeholder: %+v", ph)
+	}
+}

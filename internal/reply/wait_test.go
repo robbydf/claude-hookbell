@@ -157,7 +157,8 @@ func (e *env) addPending(t *testing.T, id, kind string, msg int64, ttl time.Dura
 	t.Helper()
 	r := state.PendingRequest{ID: id, SessionID: "sess-" + id, Kind: kind, Tool: "Bash", InputHash: "h",
 		Created: time.Now(), Expires: time.Now().Add(ttl), ChatID: strconv.FormatInt(testChat, 10),
-		MessageID: strconv.FormatInt(msg, 10), Text: "<b>orig " + id + "</b>"}
+		MessageID: strconv.FormatInt(msg, 10), Text: "<b>orig " + id + "</b>",
+		AllowedUsers: []int64{testUser}, AuthChatID: testChat}
 	if err := e.store.Update(func(s *state.State) error { s.Pending[id] = r; return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -629,5 +630,113 @@ func TestWaitClosingEditWhenRequestVanishes(t *testing.T) {
 	ed := e.f.last("editMessageText")
 	if ed == nil || !strings.Contains(ed["text"].(string), "orig abcdef") || ed["message_id"] != float64(7) {
 		t.Errorf("edit: %v", ed)
+	}
+}
+
+func TestDispatchUsesRequestAuthorizationNotOnlyLeaders(t *testing.T) {
+	// The polling process (e.Disp) allows testUser and testChat. A request
+	// created under a configuration that did not allow that user must refuse.
+	tests := []struct {
+		name string
+		prep func(*state.PendingRequest)
+	}{
+		{"user missing from the request's list", func(r *state.PendingRequest) { r.AllowedUsers = []int64{777} }},
+		{"empty list on the request", func(r *state.PendingRequest) { r.AllowedUsers = nil }},
+		{"other configured chat", func(r *state.PendingRequest) { r.AuthChatID = -5 }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.addPending(t, "abcdef", "permission", 7, time.Hour)
+			if err := e.store.Update(func(s *state.State) error {
+				r := s.Pending["abcdef"]
+				tc.prep(&r)
+				s.Pending["abcdef"] = r
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			ok := e.disp.Handle(context.Background(), telegram.Callback{ID: "c", FromID: testUser, Data: "hb:abcdef:a",
+				ChatID: testChat, MessageID: 7, HasMessage: true})
+			if ok || e.pending(t, "abcdef").Answer != nil {
+				t.Fatal("tap accepted although the request's own authorization refuses it")
+			}
+			if ts := e.f.toasts(); len(ts) != 1 || ts[0] != "Not allowed" {
+				t.Errorf("toasts: %v", ts)
+			}
+		})
+	}
+	// And the leader's own list still applies to a request that would allow the user.
+	e := newEnv(t)
+	e.addPending(t, "abcdef", "permission", 7, time.Hour)
+	e.disp.Allowed = []int64{1}
+	if e.disp.Handle(context.Background(), telegram.Callback{ID: "c", FromID: testUser, Data: "hb:abcdef:a",
+		ChatID: testChat, MessageID: 7, HasMessage: true}) {
+		t.Fatal("tap accepted from a user the leader does not allow")
+	}
+}
+
+func TestWaitIgnoresAnswerFromUserNotAllowedByRequest(t *testing.T) {
+	e := newEnv(t)
+	r := e.addPending(t, "abcdef", "permission", 7, time.Hour)
+	// A tampered state file: an answer by a user the request never allowed.
+	if err := e.store.Update(func(s *state.State) error {
+		p := s.Pending["abcdef"]
+		p.Answer = &state.Answer{Choice: "a", By: 999, At: time.Now()}
+		s.Pending["abcdef"] = p
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := e.waiter("abcdef", r).Wait(context.Background())
+	if out.Answer != nil {
+		t.Fatalf("forged answer was honoured: %+v", out)
+	}
+	if !strings.Contains(e.logText(), "ignoring answer") {
+		t.Errorf("no error logged:\n%s", e.logText())
+	}
+	if got := e.pending(t, "abcdef"); got.Answer != nil || got.Resolved == "" {
+		t.Errorf("request after: %+v", got)
+	}
+}
+
+func TestPollGapFloor(t *testing.T) {
+	e := newEnv(t)
+	r := e.addPending(t, "abcdef", "permission", 7, 700*time.Millisecond)
+	w := e.waiter("abcdef", r)
+	w.Timing = Timing{Tick: 10 * time.Millisecond, PollTimeout: 1, MinPollInterval: 120 * time.Millisecond,
+		ErrBackoff: 10 * time.Millisecond, ConflictBackoff: 10 * time.Millisecond}
+	w.Wait(context.Background())
+	e.f.mu.Lock()
+	n := len(e.f.calls["getUpdates"])
+	e.f.mu.Unlock()
+	// getUpdates answers at once here; without a floor this would be hundreds of calls.
+	if n < 2 || n > 8 {
+		t.Errorf("getUpdates calls in 700ms with a 120ms floor: %d", n)
+	}
+}
+
+func TestAuditLineHasSessionHashAndMessage(t *testing.T) {
+	e := newEnv(t)
+	e.addPending(t, "abcdef", "permission", 7, time.Hour)
+	if err := e.store.Update(func(s *state.State) error {
+		r := s.Pending["abcdef"]
+		r.SessionID = "0123456789abcdef-long-session"
+		r.InputHash = "0123456789abcdef0123456789abcdef"
+		s.Pending["abcdef"] = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.disp.Handle(context.Background(), telegram.Callback{ID: "c", FromID: testUser, Data: "hb:abcdef:a",
+		ChatID: testChat, MessageID: 7, HasMessage: true})
+	log := e.logText()
+	for _, want := range []string{`"session":"01234567"`, `"input_hash":"0123456789ab"`, `"message":7`} {
+		if !strings.Contains(log, want) {
+			t.Errorf("missing %s in audit line:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, "long-session") || strings.Contains(log, "0123456789abc") {
+		t.Errorf("audit line carries more than the prefixes:\n%s", log)
 	}
 }

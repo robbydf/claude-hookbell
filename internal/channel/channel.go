@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode"
 
 	"github.com/robbydf/claude-hookbell/internal/event"
 )
@@ -89,18 +90,54 @@ type Rendered struct {
 func Fields(a event.Alert, lvl Level) Rendered {
 	r := Rendered{
 		Title:       Prefix(a.Kind),
-		Project:     a.Project,
-		Branch:      a.Branch,
-		SessionName: a.SessionName,
+		Project:     Sanitize(a.Project),
+		Branch:      Sanitize(a.Branch),
+		SessionName: Sanitize(a.SessionName),
 	}
 	if lvl == LevelSummary || lvl == LevelFull {
-		r.Message = Truncate(a.Message, MessageLimit)
-		r.Tool = a.Tool
+		r.Message = Truncate(Sanitize(a.Message), MessageLimit)
+		r.Tool = Sanitize(a.Tool)
 	}
 	if lvl == LevelFull {
-		r.Preview = Truncate(a.Preview, PreviewLimit)
+		r.Preview = Truncate(Sanitize(a.Preview), PreviewLimit)
 	}
 	return r
+}
+
+// Sanitize removes characters that could disguise text on a phone screen:
+// control characters other than newline and tab, and Unicode bidirectional
+// controls (U+202A to U+202E, U+2066 to U+2069, U+200E, U+200F, U+061C). It
+// is applied to everything derived from Claude or the repository before it is
+// rendered.
+func Sanitize(s string) string {
+	clean := true
+	for _, r := range s {
+		if drop(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if drop(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func drop(r rune) bool {
+	switch {
+	case r == '\n' || r == '\t':
+		return false
+	case unicode.IsControl(r):
+		return true
+	case r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069:
+		return true
+	}
+	return r == 0x200E || r == 0x200F || r == 0x061C
 }
 
 // Truncate shortens s to at most n runes, ending with "…" when cut.

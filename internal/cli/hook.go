@@ -75,6 +75,7 @@ func runHook(args []string, stdin io.Reader, stdout io.Writer) int {
 	for _, w := range warnings {
 		log.Error("config warning", "detail", w)
 	}
+	logIgnoredOverrides(log)
 
 	if deliverFile != "" {
 		deliverFromFile(cfg, log, deliverFile)
@@ -106,7 +107,7 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 	if kind == "finished" || kind == "turn-start" {
 		resolveSession(cfg, log, in.SessionID, time.Now())
 	}
-	if handledByRespond(cfg, state.OpenDefault(), kind, in, time.Now()) {
+	if handledByRespond(cfg, log, kind, in, time.Now()) {
 		log.Debug("handled by the respond hook", "kind", kind)
 		return
 	}
@@ -161,7 +162,7 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 // recently (so it is known to be installed; otherwise, e.g. after upgrading
 // the binary without re-running install, nothing would alert). Elicitation
 // questions (Notification) are not covered by the respond hook and stay legacy.
-func handledByRespond(cfg config.Config, st *state.Store, kind string, in event.HookInput, now time.Time) bool {
+func handledByRespond(cfg config.Config, log *logx.Logger, kind string, in event.HookInput, now time.Time) bool {
 	if !cfg.RepliesActive() {
 		return false
 	}
@@ -173,6 +174,10 @@ func handledByRespond(cfg config.Config, st *state.Store, kind string, in event.
 		}
 	default:
 		return false
+	}
+	st := replyStore(cfg, log)
+	if st == nil {
+		return false // untrusted state: the one-way alerts stay on
 	}
 	snap, err := st.Read()
 	return err == nil && snap.RespondActive(now)

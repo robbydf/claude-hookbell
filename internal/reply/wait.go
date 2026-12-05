@@ -6,9 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
-
-	"github.com/gofrs/flock"
 
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
 	"github.com/robbydf/claude-hookbell/internal/logx"
@@ -34,11 +33,13 @@ type Timing struct {
 	PollGap         time.Duration // pause between polls
 	ErrBackoff      time.Duration // after a poll error
 	ConflictBackoff time.Duration // after HTTP 409 (another getUpdates consumer)
+	MinPollInterval time.Duration // least time between the starts of two getUpdates calls
 }
 
 // DefaultTiming is the production timing.
 func DefaultTiming() Timing {
-	return Timing{Tick: time.Second, PollTimeout: 10, ErrBackoff: 3 * time.Second, ConflictBackoff: 5 * time.Second}
+	return Timing{Tick: time.Second, PollTimeout: 10, ErrBackoff: 3 * time.Second, ConflictBackoff: 5 * time.Second,
+		MinPollInterval: 250 * time.Millisecond}
 }
 
 // Outcome is how a wait ended.
@@ -89,7 +90,7 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 	if t.Tick <= 0 {
 		t = DefaultTiming()
 	}
-	lock := flock.New(w.LockPath)
+	lock := state.NewLock(w.LockPath)
 	wake := make(chan struct{}, 1)
 	var p poller
 	// stopPoll aborts the long-poll at once and waits a bounded time for the
@@ -221,6 +222,15 @@ func (w *Waiter) finish(how string) Outcome {
 			out = Outcome{}
 			return nil
 		}
+		if r.Answer != nil && !slices.Contains(r.AllowedUsers, r.Answer.By) {
+			// Only the dispatcher writes answers, and it checks the request's
+			// own list. Anything else was written by hand.
+			w.Log.Error("ignoring answer from a user the request does not allow", "id", w.ID, "user", r.Answer.By)
+			r.Answer = nil
+			if how == state.ResolvedPhone {
+				how = state.ResolvedTerminal
+			}
+		}
 		switch {
 		case r.Answer != nil:
 			r.Resolved = state.ResolvedPhone
@@ -288,6 +298,7 @@ func (w *Waiter) poll(ctx context.Context, t Timing, wake chan<- struct{}) {
 			continue
 		}
 		off := snap.TelegramOffset
+		started := time.Now()
 		cbs, next, err := w.TG.GetCallbacks(ctx, off, t.PollTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -324,6 +335,9 @@ func (w *Waiter) poll(ctx context.Context, t Timing, wake chan<- struct{}) {
 			}
 		}
 		sleep(ctx, t.PollGap)
+		// A getUpdates that returns at once (a proxy, a misbehaving server)
+		// must not turn the loop into a busy one.
+		sleep(ctx, t.MinPollInterval-time.Since(started))
 	}
 }
 

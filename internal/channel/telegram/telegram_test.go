@@ -305,3 +305,72 @@ func TestAPIErrorStatusAndRedaction(t *testing.T) {
 		t.Errorf("token leaked: %v", err)
 	}
 }
+
+func sendCapture(t *testing.T) (*Notifier, *[]map[string]any) {
+	t.Helper()
+	var got []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		got = append(got, m)
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":1,"chat":{"id":5}}}`)
+	}))
+	t.Cleanup(srv.Close)
+	return New(tok, "5", WithBaseURL(srv.URL)), &got
+}
+
+func TestSendReviewShowsFullContentAndLabelsDescription(t *testing.T) {
+	n, got := sendCapture(t)
+	a := event.Alert{Kind: event.KindPermission, Project: "p", Message: "Claude needs your permission to use Bash", Tool: "Bash", Preview: "SHORT PREVIEW"}
+	content := "echo hi\nrm -rf <dir> && true\u202e"
+	_, text, err := n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{
+		Review: &Review{Description: "List files", Content: content}, Footer: "foot",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(text, "<pre>echo hi\nrm -rf &lt;dir&gt; &amp;&amp; true</pre>") {
+		t.Errorf("command not shown escaped and sanitized: %q", text)
+	}
+	if !strings.Contains(text, "Claude's description: List files") {
+		t.Errorf("description not labelled: %q", text)
+	}
+	if strings.Contains(text, "SHORT PREVIEW") {
+		t.Errorf("legacy preview shown next to the full content: %q", text)
+	}
+	if len(*got) != 1 {
+		t.Fatalf("requests: %d", len(*got))
+	}
+}
+
+func TestSendReviewTooLongIsNotSentAndNeverCut(t *testing.T) {
+	n, got := sendCapture(t)
+	a := event.Alert{Kind: event.KindPermission, Project: "p", Message: "m", Tool: "Bash"}
+	// 2900 raw runes, but each "<" escapes to four characters.
+	content := strings.Repeat("<", 2900)
+	_, _, err := n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{Review: &Review{Content: content}})
+	if !errors.Is(err, ErrTooLong) {
+		t.Fatalf("err = %v, want ErrTooLong", err)
+	}
+	if len(*got) != 0 {
+		t.Errorf("a too-long message was sent anyway: %v", *got)
+	}
+	// Just under the limit is sent whole.
+	_, text, err := n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{Review: &Review{Content: strings.Repeat("x", 3500)}})
+	if err != nil || !strings.Contains(text, strings.Repeat("x", 3500)) {
+		t.Errorf("err=%v, content cut", err)
+	}
+}
+
+func TestSendStripsControlAndBidiFromEveryField(t *testing.T) {
+	n, _ := sendCapture(t)
+	a := event.Alert{Kind: event.KindPermission, Project: "p\u202e", Branch: "b\x07", SessionName: "s\u2066", Message: "m\u200f", Tool: "t\x1b", Preview: "v\u061c"}
+	_, text, err := n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{Footer: "f\u202e", Lines: []string{"l\u202e"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if channel.Sanitize(text) != text {
+		t.Errorf("unsanitized text: %q", text)
+	}
+}
