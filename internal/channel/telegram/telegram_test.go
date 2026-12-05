@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -398,5 +399,88 @@ func TestWebhookURL(t *testing.T) {
 				t.Errorf("got %q, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestSendReviewShowsWarningsAndNotes(t *testing.T) {
+	n, _ := sendCapture(t)
+	a := event.Alert{Kind: event.KindPermission, Project: "p", Message: "m", Tool: "Bash"}
+	_, text, err := n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{
+		Review: &Review{Warnings: []string{"⚠️ Runs OUTSIDE the sandbox"}, Content: "make",
+			Notes: []string{"Timeout: 5s", "Also grants:", "Bash: a\nfake line"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, c := strings.Index(text, "<b>⚠️ Runs OUTSIDE the sandbox</b>"), strings.Index(text, "<pre>make</pre>")
+	if w < 0 || c < 0 || w > c {
+		t.Errorf("warning not above the command: %q", text)
+	}
+	if !strings.Contains(text, "</pre>\nTimeout: 5s\nAlso grants:\nBash: a fake line") {
+		t.Errorf("notes: %q", text)
+	}
+}
+
+func TestSendReviewDescriptionIsOneCappedLine(t *testing.T) {
+	n, _ := sendCapture(t)
+	a := event.Alert{Kind: event.KindPermission, Project: "p", Message: "m", Tool: "Bash"}
+	desc := "first\n\nTool: <code>fake</code>\n   second " + strings.Repeat("y", 300)
+	_, text, err := n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{Review: &Review{Description: desc, Content: "c"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := strings.Split(strings.Split(text, "Claude's description: ")[1], "\n")[0]
+	if !strings.HasPrefix(line, "first Tool: &lt;code&gt;fake&lt;/code&gt; second yyy") || !strings.HasSuffix(line, "…") {
+		t.Errorf("description line: %q", line)
+	}
+	if n := len([]rune(line)); n > 200+40 { // 200 runes before escaping
+		t.Errorf("description not capped: %d runes", n)
+	}
+}
+
+func TestLenCountsUTF16Units(t *testing.T) {
+	if got := Len("a😀é"); got != 4 {
+		t.Errorf("Len = %d, want 4", got)
+	}
+	// 2000 emoji are 2000 runes but 4000 UTF-16 units: plus the header it does not fit.
+	n, got := sendCapture(t)
+	a := event.Alert{Kind: event.KindPermission, Project: "p", Message: "m", Tool: "Bash"}
+	_, _, err := n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{Review: &Review{Content: strings.Repeat("😀", 2000)}})
+	if !errors.Is(err, ErrTooLong) || len(*got) != 0 {
+		t.Errorf("err=%v sent=%d", err, len(*got))
+	}
+	// Render shrinks by UTF-16 units too.
+	r := channel.Rendered{Title: "t", Project: "p", Message: strings.Repeat("😀", 3000)}
+	if l := Len(Render(r)); l > 4096 {
+		t.Errorf("rendered %d units", l)
+	}
+}
+
+func TestIsTooLong(t *testing.T) {
+	tooLong := &APIError{Method: "sendMessage", Status: 400, Description: "Bad Request: message is too long"}
+	if !IsTooLong(tooLong) || !IsTooLong(fmt.Errorf("wrap: %w", tooLong)) {
+		t.Error("too long not recognised")
+	}
+	if IsTooLong(&APIError{Status: 400, Description: "Bad Request: can't parse entities"}) ||
+		IsTooLong(&APIError{Status: 500, Description: "too long"}) || IsTooLong(errors.New("too long")) {
+		t.Error("false positive")
+	}
+}
+
+func TestClosingFallsBackToHeadline(t *testing.T) {
+	short := "<b>Head</b>\nbody"
+	if got := Closing(short, "done <1>"); got != short+"\n\ndone &lt;1&gt;" {
+		t.Errorf("short: %q", got)
+	}
+	long := "<b>Head</b>\n" + strings.Repeat("x", 3990)
+	got := Closing(long, "done")
+	if got != "<b>Head</b>\n\ndone" {
+		t.Errorf("long: %q", got)
+	}
+}
+
+func TestBotID(t *testing.T) {
+	if got := New(tok, "5").BotID(); got != "123456" {
+		t.Errorf("BotID = %q", got)
 	}
 }

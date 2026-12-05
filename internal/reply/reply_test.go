@@ -3,6 +3,7 @@ package reply
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -263,6 +264,10 @@ func TestReviewable(t *testing.T) {
 		{"other tools are pretty JSON", "Write", `{"file_path":"/a","content":"hi"}`, "", "{\n  \"file_path\": \"/a\",\n  \"content\": \"hi\"\n}", true},
 		{"bash without command falls back to JSON", "Bash", `{"description":"x"}`, "", "{\n  \"description\": \"x\"\n}", true},
 		{"no input", "Foo", ``, "", "(no input)", true},
+		{"bash settings are shown", "Bash", `{"command":"make","timeout":120000,"run_in_background":true,"dangerouslyDisableSandbox":true}`, "", "make", true},
+		{"bash unknown key falls back to JSON", "Bash", `{"command":"make","sandbox":{"x":1}}`, "", "{\n  \"command\": \"make\",\n  \"sandbox\": {\n    \"x\": 1\n  }\n}", true},
+		{"plan grants are shown", "ExitPlanMode", `{"plan":"P","planFilePath":"/x","allowedPrompts":[{"tool":"Bash","prompt":"run tests"}]}`, "", "P", true},
+		{"plan unknown key falls back to JSON", "ExitPlanMode", `{"plan":"P","extra":true}`, "", "{\n  \"plan\": \"P\",\n  \"extra\": true\n}", true},
 		{"too long", "Bash", `{"command":"` + strings.Repeat("a", ReviewMax+1) + `"}`, "", "", false},
 		{"exactly the limit", "Bash", `{"command":"` + strings.Repeat("a", ReviewMax) + `"}`, "", strings.Repeat("a", ReviewMax), true},
 	}
@@ -301,5 +306,28 @@ func TestReserveIDRegeneratesOnCollision(t *testing.T) {
 	ph, ok := s.Pending["bbbbbb"]
 	if !ok || ph.Resolved == "" {
 		t.Errorf("the new ID is not reserved with an inert placeholder: %+v", ph)
+	}
+}
+
+func TestReviewableExtras(t *testing.T) {
+	rv, _ := Reviewable("Bash", json.RawMessage(`{"command":"make","timeout":120000,"run_in_background":true,"dangerouslyDisableSandbox":true}`))
+	if len(rv.Warnings) != 1 || !strings.Contains(rv.Warnings[0], "OUTSIDE the sandbox") {
+		t.Errorf("warnings: %v", rv.Warnings)
+	}
+	if want := []string{"Timeout: 120s", "Runs in background"}; !slices.Equal(rv.Notes, want) {
+		t.Errorf("notes: %v", rv.Notes)
+	}
+	rv, _ = Reviewable("Bash", json.RawMessage(`{"command":"make","run_in_background":false,"dangerouslyDisableSandbox":false}`))
+	if len(rv.Warnings) != 0 || len(rv.Notes) != 0 {
+		t.Errorf("false flags shown: %+v", rv)
+	}
+	rv, _ = Reviewable("ExitPlanMode", json.RawMessage(`{"plan":"P","allowedPrompts":[{"tool":"Bash","prompt":"run tests"},{"tool":"Bash","prompt":"npm install"}]}`))
+	if want := []string{"Also grants:", "Bash: run tests", "Bash: npm install"}; !slices.Equal(rv.Notes, want) {
+		t.Errorf("notes: %v", rv.Notes)
+	}
+	// A nested key that would be granted but not shown forces the full view.
+	rv, _ = Reviewable("ExitPlanMode", json.RawMessage(`{"plan":"P","allowedPrompts":[{"tool":"Bash","prompt":"x","scope":"all"}]}`))
+	if !strings.Contains(rv.Content, "scope") || len(rv.Notes) != 0 {
+		t.Errorf("hidden nested key: %+v", rv)
 	}
 }

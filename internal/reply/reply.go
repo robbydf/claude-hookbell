@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -158,34 +159,30 @@ func ValidChoice(kind, choice string) bool {
 const ReviewMax = 3000
 
 // Review is what a person has to read before approving a tool or a plan.
+// Everything that approving would grant must be visible in it.
 type Review struct {
-	Description string // Claude's own description (Bash), for a separate labelled line
-	Content     string // the command, the plan, or the pretty-printed tool input
+	Warnings    []string // prominent, shown above the rest
+	Description string   // Claude's own description (Bash), for a separate labelled line
+	Content     string   // the command, the plan, or the pretty-printed tool input
+	Notes       []string // plain lines after the content: settings and extra grants
 }
 
 // Reviewable extracts the reviewable content of a PermissionRequest. A Bash
-// request yields the command itself, ExitPlanMode the plan text, any other
-// tool its pretty-printed tool_input. ok is false when the content is longer
-// than ReviewMax runes.
+// request yields the command plus its settings (timeout, background, sandbox
+// override), ExitPlanMode the plan text plus the permissions it grants, any
+// other tool its pretty-printed tool_input. A request with a key that is not
+// handled explicitly falls back to the full pretty-printed input, so nothing
+// that gets approved stays hidden. ok is false when the content is longer than
+// ReviewMax runes.
 func Reviewable(tool string, input json.RawMessage) (rv Review, ok bool) {
 	switch tool {
 	case "Bash":
-		var ti struct {
-			Command     string `json:"command"`
-			Description string `json:"description"`
-		}
-		if json.Unmarshal(input, &ti) == nil && ti.Command != "" {
-			rv = Review{Description: ti.Description, Content: ti.Command}
-		}
+		rv = reviewBash(input)
 	case ToolExitPlanMode:
-		var ti struct {
-			Plan string `json:"plan"`
-		}
-		if json.Unmarshal(input, &ti) == nil && ti.Plan != "" {
-			rv = Review{Content: ti.Plan}
-		}
+		rv = reviewPlan(input)
 	}
 	if rv.Content == "" {
+		rv = Review{}
 		var buf bytes.Buffer
 		if len(input) == 0 {
 			rv.Content = "(no input)"
@@ -199,6 +196,84 @@ func Reviewable(tool string, input json.RawMessage) (rv Review, ok bool) {
 		return rv, false
 	}
 	return rv, true
+}
+
+// knownKeys decodes input as an object and reports whether every key is in
+// known. The empty Review's Content tells the caller to use the generic view.
+func knownKeys(input json.RawMessage, known ...string) bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(input, &m) != nil {
+		return false
+	}
+	for k := range m {
+		if !slices.Contains(known, k) {
+			return false
+		}
+	}
+	return true
+}
+
+func reviewBash(input json.RawMessage) Review {
+	if !knownKeys(input, "command", "description", "timeout", "run_in_background", "dangerouslyDisableSandbox") {
+		return Review{}
+	}
+	var ti struct {
+		Command     string   `json:"command"`
+		Description string   `json:"description"`
+		Timeout     *float64 `json:"timeout"`
+		Background  bool     `json:"run_in_background"`
+		NoSandbox   bool     `json:"dangerouslyDisableSandbox"`
+	}
+	if json.Unmarshal(input, &ti) != nil || ti.Command == "" {
+		return Review{}
+	}
+	rv := Review{Description: ti.Description, Content: ti.Command}
+	if ti.NoSandbox {
+		rv.Warnings = append(rv.Warnings, "⚠️ Runs OUTSIDE the sandbox")
+	}
+	// Claude Code's Bash timeout is in milliseconds.
+	if ti.Timeout != nil {
+		rv.Notes = append(rv.Notes, "Timeout: "+strconv.FormatFloat(*ti.Timeout/1000, 'f', -1, 64)+"s")
+	}
+	if ti.Background {
+		rv.Notes = append(rv.Notes, "Runs in background")
+	}
+	return rv
+}
+
+func reviewPlan(input json.RawMessage) Review {
+	if !knownKeys(input, "plan", "planFilePath", "allowedPrompts") {
+		return Review{}
+	}
+	var raw struct {
+		AllowedPrompts []json.RawMessage `json:"allowedPrompts"`
+	}
+	if json.Unmarshal(input, &raw) != nil {
+		return Review{}
+	}
+	for _, p := range raw.AllowedPrompts {
+		if !knownKeys(p, "tool", "prompt") {
+			return Review{}
+		}
+	}
+	var ti struct {
+		Plan           string `json:"plan"`
+		AllowedPrompts []struct {
+			Tool   string `json:"tool"`
+			Prompt string `json:"prompt"`
+		} `json:"allowedPrompts"`
+	}
+	if json.Unmarshal(input, &ti) != nil || ti.Plan == "" {
+		return Review{}
+	}
+	rv := Review{Content: ti.Plan}
+	if len(ti.AllowedPrompts) > 0 {
+		rv.Notes = append(rv.Notes, "Also grants:")
+		for _, p := range ti.AllowedPrompts {
+			rv.Notes = append(rv.Notes, p.Tool+": "+p.Prompt)
+		}
+	}
+	return rv
 }
 
 // Question is the single, single-select question hookbell can answer.

@@ -299,14 +299,16 @@ func doctorReplies(r *report, cfg config.Config) {
 	}
 	r.ok("replies: enabled, timeout %s", cfg.Replies.Timeout.D())
 	tg := cfg.Channels.Telegram
-	switch {
-	case !tg.Enabled || tg.ChatID == "":
+	if !tg.Enabled || tg.ChatID == "" {
 		r.warn("replies are enabled but Telegram is not enabled and configured: replies are off and alerts stay one-way")
 		return
-	case len(cfg.AllowedTelegramUsers()) == 0:
-		if _, ok := cfg.ChatIDInt(); !ok {
-			r.warn("replies: channels.telegram.chat_id %q is not a numeric chat ID: replies are off", string(tg.ChatID))
-		} else if len(tg.AllowedUserIDs) > 0 {
+	}
+	if _, ok := cfg.ChatIDInt(); !ok {
+		r.warn("replies: channels.telegram.chat_id %q is not a numeric chat ID: replies are off and alerts stay one-way (use the numeric ID, not @name)", string(tg.ChatID))
+		return
+	}
+	if len(cfg.AllowedTelegramUsers()) == 0 {
+		if len(tg.AllowedUserIDs) > 0 {
 			r.warn("replies: channels.telegram.allowed_user_ids has no valid user ID: replies are off")
 		} else {
 			r.warn("replies: chat_id %s is a group chat and channels.telegram.allowed_user_ids is empty: replies are off (list the Telegram user IDs allowed to answer)", string(tg.ChatID))

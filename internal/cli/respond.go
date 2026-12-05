@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os/signal"
 	"strconv"
@@ -23,6 +24,10 @@ const (
 	kindRespond  = "respond"   // PermissionRequest hook: waits for a phone answer
 	kindToolDone = "tool-done" // PostToolUse hook: the terminal answered
 )
+
+// sendOthers delivers the plain alert to the non-Telegram channels; tests
+// replace it to inject failures.
+var sendOthers = sendAll
 
 // replyTiming is the wait-loop timing; tests shorten it.
 var replyTiming = reply.DefaultTiming()
@@ -52,6 +57,12 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Debug("replies not active")
 		return nil
 	}
+	chatID, ok := cfg.ChatIDInt()
+	if !ok {
+		drainInput(stdin)
+		log.Error("replies need a numeric channels.telegram.chat_id")
+		return nil
+	}
 	st := replyStore(cfg, log)
 	if st == nil {
 		drainInput(stdin)
@@ -74,11 +85,6 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	kind := reply.KindFor(in.ToolName)
 	if !cfg.Events.Enabled(string(kind)) {
 		log.Debug("suppressed", "kind", string(kind), "reason", "disabled")
-		return nil
-	}
-	chatID, ok := cfg.ChatIDInt()
-	if !ok {
-		log.Error("replies need a numeric channels.telegram.chat_id")
 		return nil
 	}
 	now := time.Now()
@@ -150,8 +156,16 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	var otherRes []sendResult
 	go func() {
 		defer close(otherDone)
+		// A panic here would take the whole hook process down (exit 2 denies
+		// the tool); the other channels' alerts are lost, nothing else.
+		defer func() {
+			if p := recover(); p != nil {
+				log.Error("panic sending to other channels", "panic", fmt.Sprint(p))
+				otherRes = nil
+			}
+		}()
 		if len(others) > 0 {
-			otherRes = sendAll(sctx, cfg, a, others, hc)
+			otherRes = sendOthers(sctx, cfg, a, others, hc)
 		}
 	}()
 
@@ -173,7 +187,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	tctx, tcancel := context.WithTimeout(sctx, cfg.General.HTTPTimeout.D())
 	ref, text, serr := tg.SendWith(tctx, primary.alert, lvl, primary.opts)
 	interactive := primary.interactive
-	if errors.Is(serr, telegram.ErrTooLong) {
+	if errors.Is(serr, telegram.ErrTooLong) || telegram.IsTooLong(serr) {
 		ref, text, serr = tg.SendWith(tctx, fallback.alert, lvl, fallback.opts)
 		interactive = fallback.interactive
 	}
@@ -303,7 +317,7 @@ func telegramMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl cha
 				{Text: allow, Data: data(reply.ChoiceAllow)},
 				{Text: deny, Data: data(reply.ChoiceDeny)},
 			}},
-			Review: &telegram.Review{Description: rv.Description, Content: rv.Content},
+			Review: &telegram.Review{Warnings: rv.Warnings, Description: rv.Description, Content: rv.Content, Notes: rv.Notes},
 		}, true}, fallback
 	}
 

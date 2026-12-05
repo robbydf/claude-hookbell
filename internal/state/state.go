@@ -89,6 +89,7 @@ type State struct {
 	// Two-way replies.
 	Pending        map[string]PendingRequest `json:"pending"`
 	TelegramOffset int64                     `json:"telegram_offset"` // next getUpdates offset
+	TelegramBotID  string                    `json:"telegram_bot_id"` // bot the offset belongs to
 
 	// RespondSeen is when the PermissionRequest respond hook last ran with
 	// replies active. It proves the hook is wired up, which decides whether

@@ -740,3 +740,45 @@ func TestAuditLineHasSessionHashAndMessage(t *testing.T) {
 		t.Errorf("audit line carries more than the prefixes:\n%s", log)
 	}
 }
+
+func TestOffsetResetWhenBotChanges(t *testing.T) {
+	e := newEnv(t)
+	// An offset left by another bot must not skip this bot's updates.
+	err := e.store.Update(func(s *state.State) error {
+		s.TelegramOffset, s.TelegramBotID = 500, "999999"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := e.addPending(t, "abcdef", "permission", 7, time.Hour)
+	e.f.tap(testUser, testChat, 7, "hb:abcdef:a")
+	if out := e.waiter("abcdef", r).Wait(context.Background()); out.Answer == nil {
+		t.Fatalf("outcome: %+v", out)
+	}
+	e.f.mu.Lock()
+	first := e.f.offsets[0]
+	e.f.mu.Unlock()
+	if first != 0 {
+		t.Errorf("first poll used offset %d, want 0", first)
+	}
+	s, _ := e.store.Read()
+	if s.TelegramBotID != "123456" || s.TelegramOffset != 2 {
+		t.Errorf("state: bot %q offset %d", s.TelegramBotID, s.TelegramOffset)
+	}
+}
+
+func TestPanicInDispatcherDoesNotEscape(t *testing.T) {
+	e := newEnv(t)
+	r := e.addPending(t, "abcdef", "permission", 7, 400*time.Millisecond)
+	e.f.tap(testUser, testChat, 7, "hb:abcdef:a")
+	w := e.waiter("abcdef", r)
+	w.Disp = &Dispatcher{Store: nil, TG: e.f.notifier(), ChatID: testChat, Allowed: []int64{testUser}, Log: e.log} // nil store panics
+	out := w.Wait(context.Background())
+	if out.Resolved != state.ResolvedExpired {
+		t.Fatalf("outcome: %+v", out)
+	}
+	if !strings.Contains(e.logText(), "panic handling a tap") {
+		t.Errorf("panic not logged:\n%s", e.logText())
+	}
+}

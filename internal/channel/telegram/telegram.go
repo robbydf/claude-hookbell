@@ -14,7 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"unicode/utf16"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/event"
@@ -56,6 +56,12 @@ func New(token, chatID string, opts ...Option) *Notifier {
 		c.client = &http.Client{Timeout: 15 * time.Second}
 	}
 	return &Notifier{token: token, chatID: chatID, base: c.baseURL, client: c.client}
+}
+
+// BotID is the numeric bot ID, the part of the token before the colon.
+func (n *Notifier) BotID() string {
+	id, _, _ := strings.Cut(n.token, ":")
+	return id
 }
 
 // Name implements channel.Notifier.
@@ -130,8 +136,23 @@ var ErrTooLong = errors.New("telegram: message too long to send untruncated")
 // Review is content a person must read in full to make a decision. It is
 // rendered in a <pre> block and never truncated.
 type Review struct {
-	Description string // Claude's own description of the action, shown labelled; may be empty
-	Content     string // the command, plan or tool input itself
+	Warnings    []string // prominent lines above everything else, e.g. "runs outside the sandbox"
+	Description string   // Claude's own description of the action, shown labelled; may be empty
+	Content     string   // the command, plan or tool input itself
+	Notes       []string // plain lines after the content: further settings and grants
+}
+
+// descriptionMax caps Claude's own description, which is only a hint.
+const descriptionMax = 200
+
+// oneLine collapses every whitespace run (newlines included) to one space and
+// caps the result, so text from Claude cannot fake extra lines.
+func oneLine(s string, max int) string {
+	s = strings.Join(strings.Fields(channel.Sanitize(s)), " ")
+	if max > 0 {
+		s = channel.Truncate(s, max)
+	}
+	return s
 }
 
 // SendOptions customises SendWith.
@@ -162,10 +183,16 @@ func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Leve
 		text = Render(r)
 	}
 	if o.Review != nil {
-		if d := channel.Sanitize(o.Review.Description); d != "" {
+		for _, w := range o.Review.Warnings {
+			text += "\n<b>" + esc(oneLine(w, 0)) + "</b>"
+		}
+		if d := oneLine(o.Review.Description, descriptionMax); d != "" {
 			text += "\n" + "Claude's description: " + esc(d)
 		}
 		text += "\n<pre>" + esc(o.Review.Content) + "</pre>"
+		for _, n := range o.Review.Notes {
+			text += "\n" + esc(oneLine(n, 0))
+		}
 	}
 	for _, l := range o.Lines {
 		text += "\n" + esc(l)
@@ -173,7 +200,7 @@ func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Leve
 	if o.Footer != "" {
 		text += "\n\n" + esc(o.Footer)
 	}
-	if strict && utf8.RuneCountInString(text) > textLimit {
+	if strict && Len(text) > textLimit {
 		return channel.MessageRef{}, "", ErrTooLong
 	}
 	payload := map[string]any{
@@ -348,8 +375,37 @@ var escaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 // esc sanitizes (see channel.Sanitize) and HTML-escapes s.
 func esc(s string) string { return escaper.Replace(channel.Sanitize(s)) }
 
-// textLimit keeps the body under Telegram's 4096-character cap.
+// textLimit keeps the body under Telegram's cap of 4096 UTF-16 code units.
 const textLimit = 4000
+
+// Len is the length of s in UTF-16 code units, which is how Telegram counts
+// the size of a message.
+func Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16.RuneLen(r)
+	}
+	return n
+}
+
+// IsTooLong reports whether err is Telegram refusing a message for its size.
+func IsTooLong(err error) bool {
+	var ae *APIError
+	return errors.As(err, &ae) && ae.Status == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(ae.Description), "too long")
+}
+
+// Closing appends the result line to a sent message for the closing edit. When
+// both do not fit one message, the old text is dropped except for its first
+// line (the headline).
+func Closing(text, line string) string {
+	out := text + "\n\n" + esc(line)
+	if Len(out) <= textLimit {
+		return out
+	}
+	head, _, _ := strings.Cut(text, "\n")
+	return head + "\n\n" + esc(line)
+}
 
 // Render builds the Telegram HTML message body. When escaping makes it exceed
 // textLimit, fields are shortened and it is re-rendered so tags and entities
@@ -357,7 +413,7 @@ const textLimit = 4000
 func Render(r channel.Rendered) string {
 	for {
 		out := render(r)
-		if utf8.RuneCountInString(out) <= textLimit {
+		if Len(out) <= textLimit {
 			return out
 		}
 		var ok bool

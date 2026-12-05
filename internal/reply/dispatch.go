@@ -85,7 +85,7 @@ func (d *Dispatcher) Handle(ctx context.Context, cb telegram.Callback) (accepted
 			toast = toastDenied
 		default:
 			r.Answer = &state.Answer{Choice: choice, By: cb.FromID, At: now}
-			job = &editJob{r.ChatID, r.MessageID, r.Text + "\n\n" + telegram.Escape(ResultLine(r.Kind, choice, now))}
+			job = &editJob{r.ChatID, r.MessageID, telegram.Closing(r.Text, ResultLine(r.Kind, choice, now))}
 			r.Text = ""
 			kind, tool, session, inputHash = r.Kind, r.Tool, r.SessionID, r.InputHash
 			toast = Toast(r.Kind, choice)

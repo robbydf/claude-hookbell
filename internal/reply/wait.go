@@ -3,6 +3,7 @@ package reply
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -164,6 +165,9 @@ func (p *poller) start(parent context.Context, run func(context.Context)) {
 	done := p.done
 	go func() {
 		defer close(done)
+		// Backstop: a panic must never take the hook process down (exit 2
+		// would deny the tool). run logs its own panics.
+		defer func() { _ = recover() }()
 		run(ctx)
 	}()
 }
@@ -282,7 +286,7 @@ func (w *Waiter) cleanup(out Outcome) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	if err := w.TG.EditMessage(ctx, chatID, messageID, w.Text+"\n\n"+telegram.Escape(line)); err != nil {
+	if err := w.TG.EditMessage(ctx, chatID, messageID, telegram.Closing(w.Text, line)); err != nil {
 		w.Log.Error("edit message", "id", w.ID, "err", err)
 	}
 }
@@ -290,6 +294,12 @@ func (w *Waiter) cleanup(out Outcome) {
 // poll long-polls Telegram until ctx is cancelled, dispatching every tap and
 // persisting the offset after each batch so another process can take over.
 func (w *Waiter) poll(ctx context.Context, t Timing, wake chan<- struct{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			w.Log.Error("panic in telegram poller", "panic", fmt.Sprint(r))
+		}
+	}()
+	bot := w.TG.BotID()
 	for ctx.Err() == nil {
 		snap, err := w.Store.Read()
 		if err != nil {
@@ -298,6 +308,9 @@ func (w *Waiter) poll(ctx context.Context, t Timing, wake chan<- struct{}) {
 			continue
 		}
 		off := snap.TelegramOffset
+		if snap.TelegramBotID != bot {
+			off = 0 // the stored offset belongs to another bot
+		}
 		started := time.Now()
 		cbs, next, err := w.TG.GetCallbacks(ctx, off, t.PollTimeout)
 		if err != nil {
@@ -315,11 +328,13 @@ func (w *Waiter) poll(ctx context.Context, t Timing, wake chan<- struct{}) {
 			continue
 		}
 		for _, cb := range cbs {
-			w.Disp.Handle(ctx, cb)
+			w.handle(ctx, cb)
 		}
-		if next > off {
+		if next > off || snap.TelegramBotID != bot {
 			err := w.Store.Update(func(s *state.State) error {
-				if next > s.TelegramOffset {
+				if s.TelegramBotID != bot {
+					s.TelegramBotID, s.TelegramOffset = bot, next
+				} else if next > s.TelegramOffset {
 					s.TelegramOffset = next
 				}
 				return nil
@@ -339,6 +354,16 @@ func (w *Waiter) poll(ctx context.Context, t Timing, wake chan<- struct{}) {
 		// must not turn the loop into a busy one.
 		sleep(ctx, t.MinPollInterval-time.Since(started))
 	}
+}
+
+// handle dispatches one tap; a panic costs that tap only.
+func (w *Waiter) handle(ctx context.Context, cb telegram.Callback) {
+	defer func() {
+		if r := recover(); r != nil {
+			w.Log.Error("panic handling a tap", "panic", fmt.Sprint(r))
+		}
+	}()
+	w.Disp.Handle(ctx, cb)
 }
 
 func sleep(ctx context.Context, d time.Duration) {

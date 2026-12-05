@@ -34,6 +34,9 @@ type replyTG struct {
 	// autoTap, when set, answers every sendMessage that has buttons: it gets
 	// the callback_data values and returns the one to tap ("" = no tap).
 	autoTap func(data []string) string
+	// rejectLong makes the next N sendMessage calls fail with Telegram's
+	// "message is too long" 400.
+	rejectLong int
 }
 
 func newReplyTG(t *testing.T) *replyTG {
@@ -53,6 +56,13 @@ func (f *replyTG) handle(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	switch r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:] {
 	case "sendMessage":
+		if f.rejectLong > 0 {
+			f.rejectLong--
+			f.sent = append(f.sent, body)
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}`)
+			return
+		}
 		f.nextMsg++
 		f.sent = append(f.sent, body)
 		if f.autoTap != nil {

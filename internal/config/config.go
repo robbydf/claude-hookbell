@@ -264,10 +264,16 @@ func (c Config) AllowedTelegramUsers() []int64 {
 }
 
 // RepliesActive reports whether two-way replies are in effect: enabled,
-// Telegram enabled with a chat, and at least one user allowed to answer.
+// Telegram enabled with a numeric chat ID (taps are matched against it), and
+// at least one user allowed to answer.
 func (c Config) RepliesActive() bool {
-	return c.Replies.Enabled && c.Channels.Telegram.Enabled &&
-		c.Channels.Telegram.ChatID != "" && len(c.AllowedTelegramUsers()) > 0
+	if !c.Replies.Enabled || !c.Channels.Telegram.Enabled || c.Channels.Telegram.ChatID == "" {
+		return false
+	}
+	if _, ok := c.ChatIDInt(); !ok {
+		return false
+	}
+	return len(c.AllowedTelegramUsers()) > 0
 }
 
 // Defaults returns the built-in configuration.
