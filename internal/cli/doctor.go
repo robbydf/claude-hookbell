@@ -293,11 +293,12 @@ func doctorReplies(r *report, cfg config.Config) {
 		return
 	}
 	st := install.Inspect(data)
-	var respond, done int
+	var respond int
+	done := map[string]int{}
 	for _, h := range st.Handlers {
 		switch h.Entry.Kind {
 		case install.KindToolDone:
-			done++
+			done[h.Entry.Event]++
 		case install.KindRespond:
 			respond++
 			if h.Async {
@@ -325,8 +326,12 @@ func doctorReplies(r *report, cfg config.Config) {
 			r.ok("replies: the respond hook has not run in the last 7 days (or ever): the one-way permission, question and plan alerts stay active until it does, so nothing is lost; it runs on the next permission prompt once it is installed (`hookbell install`)")
 		}
 	}
-	if done == 0 && !st.PluginEnabled {
-		r.warn("replies: no PostToolUse hook is installed; a terminal answer will leave the phone buttons live until they time out; run `hookbell install`")
+	if !st.PluginEnabled {
+		for _, ev := range []string{"PostToolUse", "PostToolUseFailure"} {
+			if done[ev] == 0 {
+				r.warn("replies: no %s hook is installed; a terminal answer will leave the phone buttons live until they time out; run `hookbell install`", ev)
+			}
+		}
 	}
 }
 

@@ -49,7 +49,7 @@ Commands:
   doctor      check configuration, secrets, connectivity and hooks
   hook <kind> run as a Claude Code hook (reads JSON on stdin; prints only for respond)
               kinds: permission, idle, question, plan, finished, turn-start, session-start,
-              respond (PermissionRequest, two-way replies), tool-done (PostToolUse)
+              respond (PermissionRequest, two-way replies), tool-done (PostToolUse, PostToolUseFailure)
   version     print version information
   help        show this help
 

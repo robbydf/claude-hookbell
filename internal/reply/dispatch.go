@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
+	"github.com/robbydf/claude-hookbell/internal/event"
 	"github.com/robbydf/claude-hookbell/internal/logx"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
@@ -76,6 +77,8 @@ func (d *Dispatcher) Handle(ctx context.Context, cb telegram.Callback) (accepted
 		case r.Resolved != "" || !now.Before(r.Expires):
 		case r.MessageID != strconv.FormatInt(cb.MessageID, 10) || r.ChatID != strconv.FormatInt(cb.ChatID, 10):
 		case !ValidChoice(r.Kind, choice):
+		case !optionInRange(r, choice):
+			toast = toastDenied
 		default:
 			r.Answer = &state.Answer{Choice: choice, By: cb.FromID, At: now}
 			job = &editJob{r.ChatID, r.MessageID, r.Text + "\n\n" + telegram.Escape(ResultLine(r.Kind, choice, now))}
@@ -104,6 +107,16 @@ func (d *Dispatcher) Handle(ctx context.Context, cb telegram.Callback) (accepted
 		d.Log.Error("edit message", "id", id, "err", err)
 	}
 	return true
+}
+
+// optionInRange reports whether a question choice indexes one of the buttons
+// that were actually offered. Other kinds have no options.
+func optionInRange(r state.PendingRequest, choice string) bool {
+	if event.Kind(r.Kind) != event.KindQuestion {
+		return true
+	}
+	n, ok := OptionIndex(choice)
+	return ok && n < r.Options
 }
 
 func (d *Dispatcher) ack(ctx context.Context, cb telegram.Callback, text string) {

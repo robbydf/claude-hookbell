@@ -66,6 +66,7 @@ type PendingRequest struct {
 	ChatID    string    `json:"chat_id"`
 	MessageID string    `json:"message_id"`
 	Text      string    `json:"text,omitempty"`
+	Options   int       `json:"options,omitempty"` // number of answer buttons of a question
 	Answer    *Answer   `json:"answer,omitempty"`
 	Resolved  string    `json:"resolved,omitempty"` // "", phone, terminal or expired
 }

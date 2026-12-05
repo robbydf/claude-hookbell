@@ -45,13 +45,14 @@ func Entries(binary string) []Entry {
 		{"SessionStart", "", "session-start"},
 		{"PermissionRequest", "*", KindRespond},
 		{"PostToolUse", "*", KindToolDone},
+		{"PostToolUseFailure", "*", KindToolDone},
 	}
 }
 
 // Hook kinds of the two-way reply hooks.
 const (
 	KindRespond  = "respond"   // PermissionRequest: waits for a phone answer; not async
-	KindToolDone = "tool-done" // PostToolUse: tells a waiting respond hook the terminal answered
+	KindToolDone = "tool-done" // PostToolUse and PostToolUseFailure: tells a waiting respond hook the terminal answered
 )
 
 // RespondTimeout is the timeout (seconds) of the PermissionRequest hook. The

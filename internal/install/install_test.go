@@ -111,7 +111,7 @@ func TestRoundTripAndIdempotent(t *testing.T) {
 			if err != nil || changed2 || !bytes.Equal(m1, m2) {
 				t.Fatalf("merge not idempotent: changed=%v err=%v", changed2, err)
 			}
-			if st := Inspect(m1); len(st.Missing) != 0 || len(st.InstalledEntries) != 10 {
+			if st := Inspect(m1); len(st.Missing) != 0 || len(st.InstalledEntries) != len(Entries("hookbell")) {
 				t.Fatalf("inspect after merge: %+v", st)
 			}
 			u, changedU, err := Unmerge(m1)
@@ -201,7 +201,7 @@ func TestInvalid(t *testing.T) {
 
 func TestInspect(t *testing.T) {
 	st := Inspect([]byte(`{"enabledPlugins":{"hookbell@robbydf":true},"disableAllHooks":true}`))
-	if !st.PluginEnabled || !st.DisableAllHooks || len(st.Missing) != 10 {
+	if !st.PluginEnabled || !st.DisableAllHooks || len(st.Missing) != len(Entries("hookbell")) {
 		t.Fatalf("%+v", st)
 	}
 	st = Inspect([]byte(`{"enabledPlugins":{"hookbell@x":false}}`))
@@ -668,6 +668,10 @@ func TestReplyHooksWiring(t *testing.T) {
 	if done["command"] != "hookbell hook tool-done" || done["async"] != true || done["timeout"] != float64(10) {
 		t.Errorf("tool-done handler: %v", done)
 	}
+	fail := handlerFor(t, out, "PostToolUseFailure", "tool-done")
+	if fail["command"] != "hookbell hook tool-done" || fail["async"] != true || fail["timeout"] != float64(10) {
+		t.Errorf("tool-done failure handler: %v", fail)
+	}
 	st := Inspect(out)
 	found := map[string]Handler{}
 	for _, h := range st.Handlers {
@@ -722,6 +726,9 @@ func TestUninstallRemovesReplyHooks(t *testing.T) {
 	if strings.Contains(string(un), "hookbell") || !strings.Contains(string(un), "guard.sh") || !strings.Contains(string(un), "lint.sh") {
 		t.Errorf("uninstall result:\n%s", un)
 	}
+	if strings.Contains(string(un), "PostToolUseFailure") {
+		t.Error("PostToolUseFailure group left behind")
+	}
 	if mustNormalize(t, user) != string(un) {
 		t.Errorf("round trip changed user hooks:\n%s", un)
 	}
@@ -737,7 +744,7 @@ func TestExecFormReplyHooks(t *testing.T) {
 		event, kind string
 		async       bool
 		timeout     float64
-	}{{"PermissionRequest", "respond", false, 3600}, {"PostToolUse", "tool-done", true, 10}} {
+	}{{"PermissionRequest", "respond", false, 3600}, {"PostToolUse", "tool-done", true, 10}, {"PostToolUseFailure", "tool-done", true, 10}} {
 		var f struct {
 			Hooks map[string][]struct {
 				Hooks []map[string]any `json:"hooks"`

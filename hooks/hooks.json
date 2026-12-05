@@ -120,6 +120,19 @@
           }
         ]
       }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hookbell hook tool-done",
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

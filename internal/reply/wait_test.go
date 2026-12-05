@@ -201,6 +201,18 @@ func TestDispatchValidation(t *testing.T) {
 		{name: "unknown id", from: testUser, chat: testChat, msg: 7, data: "hb:zzzzzz:a", toast: "Expired"},
 		{name: "garbage data", from: testUser, chat: testChat, msg: 7, data: "nonsense", toast: "Expired"},
 		{name: "bad choice for kind", from: testUser, chat: testChat, msg: 7, data: "hb:abcdef:o1", toast: "Expired"},
+		{name: "question option out of range", from: testUser, chat: testChat, msg: 7, data: "hb:abcdef:o2", toast: "Not allowed",
+			prep: func(s *state.State) {
+				r := s.Pending["abcdef"]
+				r.Kind, r.Options = "question", 2
+				s.Pending["abcdef"] = r
+			}},
+		{name: "question option in range", from: testUser, chat: testChat, msg: 7, data: "hb:abcdef:o1", toast: "Answer sent", accepted: true,
+			prep: func(s *state.State) {
+				r := s.Pending["abcdef"]
+				r.Kind, r.Options = "question", 2
+				s.Pending["abcdef"] = r
+			}},
 		{name: "resolved in terminal", from: testUser, chat: testChat, msg: 7, data: "hb:abcdef:a", toast: "Expired",
 			prep: func(s *state.State) {
 				r := s.Pending["abcdef"]
@@ -355,6 +367,14 @@ func TestLeaderDispatchesForOtherRequests(t *testing.T) {
 	e := newEnv(t)
 	ra := e.addPending(t, "aaaaaa", "permission", 11, time.Hour)
 	rb := e.addPending(t, "bbbbbb", "question", 12, time.Hour)
+	if err := e.store.Update(func(s *state.State) error {
+		r := s.Pending["bbbbbb"]
+		r.Options = 2
+		s.Pending["bbbbbb"] = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	e.f.tap(testUser, testChat, 12, "hb:bbbbbb:o1")
 	e.f.tap(testUser, testChat, 11, "hb:aaaaaa:d")
 
@@ -561,5 +581,53 @@ func TestWaitCleanupIsBoundedWhenTelegramStalls(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3500*time.Millisecond {
 		t.Errorf("cleanup took %v, want about 2s at most", d)
+	}
+}
+
+func TestWaitExpiresOnWallClockJump(t *testing.T) {
+	e := newEnv(t)
+	r := e.addPending(t, "abcdef", "permission", 7, time.Hour)
+	w := e.waiter("abcdef", r)
+	// The monotonic timer still has an hour to go, but the wall clock jumped
+	// past the expiry (suspend, clock change).
+	w.Now = func() time.Time { return r.Expires.Add(time.Second) }
+	done := make(chan Outcome, 1)
+	go func() { done <- w.Wait(context.Background()) }()
+	select {
+	case out := <-done:
+		if out.Resolved != state.ResolvedExpired {
+			t.Fatalf("outcome: %+v", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait kept waiting after the wall-clock expiry")
+	}
+	ed := e.f.last("editMessageText")
+	if ed == nil || !strings.Contains(ed["text"].(string), LineExpired) {
+		t.Errorf("edit: %v", ed)
+	}
+	if got := e.pending(t, "abcdef"); got.Resolved != state.ResolvedExpired {
+		t.Errorf("state: %+v", got)
+	}
+}
+
+func TestWaitClosingEditWhenRequestVanishes(t *testing.T) {
+	e := newEnv(t)
+	r := e.addPending(t, "abcdef", "permission", 7, time.Hour)
+	w := e.waiter("abcdef", r)
+	w.ChatID, w.MessageID = r.ChatID, r.MessageID
+	done := make(chan Outcome, 1)
+	go func() { done <- w.Wait(context.Background()) }()
+	time.Sleep(50 * time.Millisecond)
+	if err := e.store.Update(func(s *state.State) error { delete(s.Pending, "abcdef"); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Wait ignored the vanished request")
+	}
+	ed := e.f.last("editMessageText")
+	if ed == nil || !strings.Contains(ed["text"].(string), "orig abcdef") || ed["message_id"] != float64(7) {
+		t.Errorf("edit: %v", ed)
 	}
 }

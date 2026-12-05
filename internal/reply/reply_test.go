@@ -215,3 +215,38 @@ func TestMarkTerminal(t *testing.T) {
 		t.Error("wrong request resolved")
 	}
 }
+
+func TestResolveSession(t *testing.T) {
+	now := time.Now()
+	mk := func(id, sess string) state.PendingRequest {
+		return state.PendingRequest{ID: id, SessionID: sess, Tool: "Bash", Created: now, Expires: now.Add(time.Hour), Text: "t"}
+	}
+	s := &state.State{Pending: map[string]state.PendingRequest{}}
+	for _, r := range []state.PendingRequest{mk("a", "s1"), mk("b", "s1"), mk("other", "s2")} {
+		s.Pending[r.ID] = r
+	}
+	answered := mk("answered", "s1")
+	answered.Answer = &state.Answer{Choice: "a"}
+	s.Pending["answered"] = answered
+	expired := mk("expired", "s1")
+	expired.Expires = now.Add(-time.Second)
+	s.Pending["expired"] = expired
+
+	if ids := ResolveSession(s, "", now); len(ids) != 0 {
+		t.Errorf("empty session resolved %v", ids)
+	}
+	ids := ResolveSession(s, "s1", now)
+	if len(ids) != 2 {
+		t.Fatalf("resolved %v", ids)
+	}
+	for _, id := range []string{"a", "b"} {
+		if r := s.Pending[id]; r.Resolved != state.ResolvedTerminal || r.Text != "" {
+			t.Errorf("%s: %+v", id, r)
+		}
+	}
+	for _, id := range []string{"other", "answered", "expired"} {
+		if s.Pending[id].Resolved != "" {
+			t.Errorf("%s must stay open: %+v", id, s.Pending[id])
+		}
+	}
+}

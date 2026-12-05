@@ -169,6 +169,9 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		InputHash: reply.InputHash(in.ToolInput), Created: now, Expires: now.Add(cfg.Replies.Timeout.D()),
 		ChatID: ref.ChatID, MessageID: ref.MessageID, Text: text,
 	}
+	if kind == event.KindQuestion {
+		req.Options = len(opts.Keyboard)
+	}
 	waiting := serr == nil && interactive
 	if waiting {
 		if err := st.Update(func(s *state.State) error {
@@ -203,7 +206,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	}
 
 	w := &reply.Waiter{
-		ID: id, Text: text, Expires: req.Expires, Store: st, TG: tg, Log: log, Timing: replyTiming,
+		ID: id, Text: text, Expires: req.Expires, ChatID: req.ChatID, MessageID: req.MessageID, Store: st, TG: tg, Log: log, Timing: replyTiming,
 		LockPath: reply.LockPathIn(state.Dir()),
 		Disp:     &reply.Dispatcher{Store: st, TG: tg, ChatID: chatID, Allowed: cfg.AllowedTelegramUsers(), Log: log},
 	}
@@ -257,8 +260,30 @@ func messageRecord(a event.Alert, r channel.MessageRef) state.MessageRecord {
 		ChatID: r.ChatID, MessageID: r.MessageID, Time: time.Now()}
 }
 
-// runToolDone is the PostToolUse hook: the tool ran, so whoever answered, the
-// phone buttons of a matching waiting request are stale. It marks that request
+// resolveSession marks every open request of the session as answered in the
+// terminal: the session moved on (turn ended or a new prompt), so none of them
+// can still be waiting for an answer. Cheap; does nothing without requests.
+func resolveSession(cfg config.Config, log *logx.Logger, sessionID string, now time.Time) {
+	if !cfg.RepliesActive() || sessionID == "" {
+		return
+	}
+	var ids []string
+	err := state.OpenDefault().Update(func(s *state.State) error {
+		ids = reply.ResolveSession(s, sessionID, now)
+		return nil
+	})
+	if err != nil {
+		log.Error("update state", "kind", "resolve-session", "err", err)
+		return
+	}
+	if len(ids) > 0 {
+		log.Debug("session moved on; resolved open requests", "ids", ids)
+	}
+}
+
+// runToolDone is the PostToolUse and PostToolUseFailure hook: the tool ran
+// (or failed), so whoever answered, the phone buttons of a matching waiting
+// request are stale. It marks that request
 // as answered in the terminal; its respond process then cleans up. It prints
 // nothing.
 func runToolDone(cfg config.Config, log *logx.Logger, stdin io.Reader) {

@@ -513,6 +513,72 @@ func TestRespondEndsWhenToolDoneArrives(t *testing.T) {
 	}
 }
 
+func TestToolDoneFromPostToolUseFailure(t *testing.T) {
+	setup(t, repliesOn)
+	tg := newReplyTG(t)
+	fastReplies(t)
+	done := make(chan string, 1)
+	go func() { _, out := respondRun(t, permReq("Bash", bashReq)); done <- out }()
+	tg.waitSent(t, 1)
+	fail := `{"session_id":"sess-1","hook_event_name":"PostToolUseFailure","tool_name":"Bash","tool_input":{"command":"rm -rf build"},"error":"Exit code 2","is_interrupt":false}`
+	if code, out := hook(t, "tool-done", fail); code != 0 || out != "" {
+		t.Fatalf("tool-done: %d %q", code, out)
+	}
+	select {
+	case out := <-done:
+		if out != "" {
+			t.Fatalf("printed %q", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("respond did not notice the failed tool")
+	}
+	if edits := tg.editTexts(); len(edits) != 1 || !strings.Contains(edits[0], "Answered in terminal") {
+		t.Errorf("edits: %v", edits)
+	}
+}
+
+func TestSessionMovingOnResolvesOpenRequests(t *testing.T) {
+	for _, tc := range []struct{ kind, in string }{
+		{"finished", `{"session_id":"s","hook_event_name":"Stop","last_assistant_message":"done"}`},
+		{"turn-start", `{"session_id":"s","hook_event_name":"UserPromptSubmit","prompt":"next"}`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			setup(t, repliesOn)
+			t.Setenv("HOOKBELL_NO_DETACH", "1")
+			err := state.OpenDefault().Update(func(s *state.State) error {
+				for id, sess := range map[string]string{"mine01": "s", "other1": "other"} {
+					s.Pending[id] = state.PendingRequest{ID: id, SessionID: sess, Tool: "Bash", Created: time.Now(), Expires: time.Now().Add(time.Hour), Text: "t"}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			hook(t, tc.kind, tc.in)
+			st, _ := state.OpenDefault().Read()
+			if got := st.Pending["mine01"]; got.Resolved != state.ResolvedTerminal || got.Text != "" {
+				t.Errorf("own request: %+v", got)
+			}
+			if got := st.Pending["other1"]; got.Resolved != "" {
+				t.Errorf("other session's request resolved: %+v", got)
+			}
+		})
+	}
+}
+
+func TestSessionMovingOnInactiveWithoutReplies(t *testing.T) {
+	setup(t, "")
+	t.Setenv("HOOKBELL_NO_DETACH", "1")
+	_ = state.OpenDefault().Update(func(s *state.State) error {
+		s.Pending["mine01"] = state.PendingRequest{ID: "mine01", SessionID: "s", Tool: "Bash", Created: time.Now(), Expires: time.Now().Add(time.Hour)}
+		return nil
+	})
+	hook(t, "turn-start", `{"session_id":"s","hook_event_name":"UserPromptSubmit"}`)
+	if st, _ := state.OpenDefault().Read(); st.Pending["mine01"].Resolved != "" {
+		t.Error("resolved while replies are off")
+	}
+}
+
 func TestToolDoneInactiveWithoutReplies(t *testing.T) {
 	setup(t, "")
 	err := state.OpenDefault().Update(func(s *state.State) error {

@@ -144,6 +144,7 @@ All entries are `async: true` with `timeout: 10` (seconds), except `respond`. Th
 | `SessionStart` | none | `hookbell hook session-start` | internal: caches session name, no alert |
 | `PermissionRequest` | `*` | `hookbell hook respond` | 🔐 / ❓ / 📋 with buttons when replies are on. **Not async, `timeout: 3600`**: it waits for your answer |
 | `PostToolUse` | `*` | `hookbell hook tool-done` | internal: tells a waiting `respond` hook that you answered in the terminal |
+| `PostToolUseFailure` | `*` | `hookbell hook tool-done` | internal: the same, when the tool you approved then fails |
 
 When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (Slack gets the normal plain alert), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. They stay silent only while `respond` has actually run within the last 7 days (it records that in the state file whenever it runs with replies active, even if it then exits early); until then the one-way alerts keep working, so nothing is lost if the hook is not installed. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the two new entries exist; `hookbell doctor` checks this.
 
@@ -227,7 +228,7 @@ What you can do from the phone:
 How the race with the terminal works:
 
 - The terminal dialog stays fully live. The `respond` hook runs at the same time, and whichever answer comes first wins.
-- Answer in the terminal: pressing No or Esc terminates the hook, which edits the Telegram message to "↩️ Answered in terminal" and removes the buttons. Pressing Yes lets the tool run; the `PostToolUse` hook (`tool-done`) then tells the waiting hook, which does the same cleanup.
+- Answer in the terminal: pressing No or Esc terminates the hook, which edits the Telegram message to "↩️ Answered in terminal" and removes the buttons. Pressing Yes lets the tool run; the `PostToolUse` hook (`tool-done`), or `PostToolUseFailure` if the tool fails, then tells the waiting hook, which does the same cleanup. As a fallback, the `finished` and `turn-start` hooks resolve every open request of their session, so a stale request never outlives the turn.
 - Answer on the phone: the message is edited ("✅ Allowed from phone 14:02"), the buttons disappear and the dialog in the terminal is dismissed.
 - Nobody answers within `replies.timeout`: the message is edited ("⌛ Timed out") and hookbell makes no decision, so the terminal dialog keeps waiting. **hookbell never allows anything on a timeout.**
 - Nothing is printed on any error (Telegram down, bad config, rate limit, you are at the keyboard with `only_when_away`), so the terminal dialog is simply the only way to answer.
@@ -317,11 +318,11 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 - **`claude -p` (non-interactive).** Hooks run, but Claude Code tears them down at exit. hookbell detaches its delivery to cope; very short runs may still be missed.
 - **No retries or spool.** A failed delivery is logged, not re-sent.
 - **Replies are Telegram only.** Slack alerts are one-way.
-- **Windows and the terminal answer.** On Windows only `os.Interrupt` can be caught, so a `respond` hook that Claude Code terminates (you pressed No or Esc) cannot clean up. Its Telegram message may keep its buttons until the next hook or the request times out; a late tap answers "Expired" and does nothing. A Yes in the terminal is still detected by the `PostToolUse` hook.
+- **Windows and the terminal answer.** On Windows only `os.Interrupt` can be caught, so a `respond` hook that Claude Code terminates (you pressed No or Esc) cannot clean up. Its Telegram message may keep its buttons until the next hook or the request times out; a late tap answers "Expired" and does nothing. A Yes in the terminal is still detected by the `PostToolUse` and `PostToolUseFailure` hooks.
 - **Questions.** Multi-select questions and messages with several questions cannot be answered from the phone (the alert says so); neither can the free-text "Other" answer. Answer those in the terminal.
 - **Plans.** Approving from the phone always switches to `default` permission mode for the session, whatever mode you would pick in the terminal. Plan text is only shown at content level `full`, truncated to 300 characters.
-- **Terminal answer detection.** For ordinary tools the `PostToolUse` hook matches the waiting request by session, tool name and a hash of the tool input. If Claude Code ever changes the input between the two hooks, the buttons stay until the timeout (a late tap is still harmless: the dialog is gone, and the decision is ignored).
-- **Wiring.** Replies need the new `PermissionRequest` and `PostToolUse` entries. With replies on but the entries missing, replies cannot work; the one-way permission, question and plan alerts keep being sent until `respond` has run (and again if it has not run for 7 days). `doctor` reports the missing entry as a failure and says when `respond` last ran.
+- **Terminal answer detection.** For ordinary tools the `PostToolUse` and `PostToolUseFailure` hooks match the waiting request by session, tool name and a hash of the tool input. If Claude Code ever changes the input between the two hooks, the buttons stay until the timeout (a late tap is still harmless: the dialog is gone, and the decision is ignored).
+- **Wiring.** Replies need the new `PermissionRequest`, `PostToolUse` and `PostToolUseFailure` entries. With replies on but the entries missing, replies cannot work; the one-way permission, question and plan alerts keep being sent until `respond` has run (and again if it has not run for 7 days). `doctor` reports the missing entry as a failure and says when `respond` last ran.
 - Hook events and the notification message text are Claude Code's, and can change between versions.
 
 ## Roadmap

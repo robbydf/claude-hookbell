@@ -107,7 +107,13 @@ func TestDoctorReplies(t *testing.T) {
 				s := installedSettings(t)
 				return s[:strings.Index(s, `"PostToolUse"`)-len("],\n    ")] + "]\n  }\n}\n"
 			},
-			want: []string{"no PostToolUse hook is installed"}},
+			want: []string{"no PostToolUse hook is installed", "no PostToolUseFailure hook is installed"}},
+		{name: "no PostToolUseFailure", extra: repliesOn,
+			settings: func(t *testing.T) string {
+				s := installedSettings(t)
+				return s[:strings.Index(s, `"PostToolUseFailure"`)-len("],\n    ")] + "]\n  }\n}\n"
+			},
+			want: []string{"no PostToolUseFailure hook is installed"}, notWant: []string{"no PostToolUse hook"}},
 		{name: "group chat without allowed users", extra: repliesOn, settings: good,
 			env:  map[string]string{"HOOKBELL_TELEGRAM_CHAT_ID": "-100123"},
 			want: []string{"group chat", "replies are off"}, notWant: []string{"PermissionRequest hook installed"}},

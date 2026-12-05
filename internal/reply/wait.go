@@ -54,12 +54,31 @@ type Waiter struct {
 	Text    string // the sent message (HTML), for the closing edit
 	Expires time.Time
 
+	// ChatID and MessageID address the sent message, so the closing edit works
+	// even when the request has vanished from state.
+	ChatID, MessageID string
+
 	Store    *state.Store
 	TG       *telegram.Notifier
 	Disp     *Dispatcher
 	LockPath string
 	Log      *logx.Logger
 	Timing   Timing
+	Now      func() time.Time // time.Now when nil
+}
+
+func (w *Waiter) now() time.Time {
+	if w.Now != nil {
+		return w.Now()
+	}
+	return time.Now()
+}
+
+// expired compares against the wall clock like the dispatcher does. The timer
+// below is monotonic and stops while the machine sleeps, so after a suspend or
+// clock jump only this check notices that taps are already being refused.
+func (w *Waiter) expired() bool {
+	return !w.now().Before(w.Expires.Round(0))
 }
 
 // Wait blocks until the request is answered on the phone, resolved elsewhere
@@ -97,6 +116,13 @@ func (w *Waiter) Wait(ctx context.Context) Outcome {
 			}
 		}
 		if out, done := w.check(); done {
+			p.abort()
+			w.cleanup(out)
+			stopPoll()
+			return out
+		}
+		if w.expired() {
+			out := w.finish(state.ResolvedExpired)
 			p.abort()
 			w.cleanup(out)
 			stopPoll()
@@ -216,12 +242,13 @@ func (w *Waiter) finish(how string) Outcome {
 	return out
 }
 
-// cleanup edits the message for outcomes the waiter owns. A phone answer was
+// cleanup edits the message for outcomes the waiter owns (a request that
+// vanished from state counts as answered elsewhere). A phone answer was
 // already edited by the dispatcher.
 func (w *Waiter) cleanup(out Outcome) {
 	var line string
 	switch out.Resolved {
-	case state.ResolvedTerminal:
+	case state.ResolvedTerminal, "": // "": the request vanished from state
 		line = LineTerminal
 	case state.ResolvedExpired:
 		line = LineExpired
@@ -231,17 +258,21 @@ func (w *Waiter) cleanup(out Outcome) {
 	if w.TG == nil || w.Disp == nil {
 		return
 	}
-	snap, err := w.Store.Read()
-	if err != nil {
-		return
-	}
-	r, ok := snap.Pending[w.ID]
-	if !ok {
-		return
+	chatID, messageID := w.ChatID, w.MessageID
+	if chatID == "" || messageID == "" {
+		snap, err := w.Store.Read()
+		if err != nil {
+			return
+		}
+		r, ok := snap.Pending[w.ID]
+		if !ok {
+			return
+		}
+		chatID, messageID = r.ChatID, r.MessageID
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	if err := w.TG.EditMessage(ctx, r.ChatID, r.MessageID, w.Text+"\n\n"+telegram.Escape(line)); err != nil {
+	if err := w.TG.EditMessage(ctx, chatID, messageID, w.Text+"\n\n"+telegram.Escape(line)); err != nil {
 		w.Log.Error("edit message", "id", w.ID, "err", err)
 	}
 }

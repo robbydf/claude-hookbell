@@ -309,3 +309,25 @@ func MarkTerminal(s *state.State, sessionID, tool, inputHash string, now time.Ti
 	s.Pending[best.ID] = *best
 	return best.ID, true
 }
+
+// ResolveSession resolves every unresolved, unanswered, unexpired pending
+// request of the session as answered in the terminal and returns their IDs. It
+// is for when the session has moved on (its turn ended or the user sent a new
+// prompt), which means no earlier prompt of it can still be open. Requests of
+// other sessions are left alone.
+func ResolveSession(s *state.State, sessionID string, now time.Time) []string {
+	if sessionID == "" {
+		return nil
+	}
+	var ids []string
+	for id, r := range s.Pending {
+		if r.SessionID != sessionID || r.Resolved != "" || r.Answer != nil || !now.Before(r.Expires) {
+			continue
+		}
+		r.Resolved = state.ResolvedTerminal
+		r.Text = ""
+		s.Pending[id] = r
+		ids = append(ids, id)
+	}
+	return ids
+}

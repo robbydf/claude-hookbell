@@ -103,6 +103,9 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 		log.Error("parse hook input", "kind", kind, "err", err)
 		return
 	}
+	if kind == "finished" || kind == "turn-start" {
+		resolveSession(cfg, log, in.SessionID, time.Now())
+	}
 	if handledByRespond(cfg, state.OpenDefault(), kind, in, time.Now()) {
 		log.Debug("handled by the respond hook", "kind", kind)
 		return
