@@ -49,7 +49,7 @@ func ReadFile(path string) Info {
 	if err != nil {
 		return Info{}
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	dec := json.NewDecoder(io.LimitReader(f, maxFile))
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
 		return Info{}

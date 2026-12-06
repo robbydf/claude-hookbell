@@ -134,8 +134,8 @@ func TestAccountOnlyAtSummaryAndFull(t *testing.T) {
 }
 
 func TestAccountIsOneSanitisedLine(t *testing.T) {
-	a := event.Alert{Account: "me@example.com\nSession: fake‮"}
-	if got := Fields(a, LevelSummary).Account; strings.ContainsAny(got, "\n‮") {
+	a := event.Alert{Account: "me@example.com\nSession: fake\u202e"}
+	if got := Fields(a, LevelSummary).Account; strings.ContainsAny(got, "\n\u202e") {
 		t.Errorf("account not flattened: %q", got)
 	}
 }
