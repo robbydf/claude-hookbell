@@ -620,6 +620,45 @@ func TestRetriesConfig(t *testing.T) {
 	}
 }
 
+func TestShowAccount(t *testing.T) {
+	load := func(toml string, env map[string]string) (Config, error) {
+		return LoadFrom(writeTOML(t, toml), envMap(env))
+	}
+	cases := []struct {
+		name    string
+		toml    string
+		env     map[string]string
+		want    string
+		wantErr bool
+	}{
+		{"default off", "", nil, "off", false},
+		{"email", "[general]\nshow_account = \"email\"\n", nil, "email", false},
+		{"org", "[general]\nshow_account = \"org\"\n", nil, "org", false},
+		{"normalised", "[general]\nshow_account = \" EMAIL \"\n", nil, "email", false},
+		{"env overrides file", "[general]\nshow_account = \"email\"\n", map[string]string{"HOOKBELL_SHOW_ACCOUNT": "org"}, "org", false},
+		{"bad", "[general]\nshow_account = \"name\"\n", nil, "", true},
+		{"env bad", "", map[string]string{"HOOKBELL_SHOW_ACCOUNT": "yes"}, "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := load(tc.toml, tc.env)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v", err)
+			}
+			if err == nil && cfg.General.ShowAccount != tc.want {
+				t.Errorf("show_account=%q want %q", cfg.General.ShowAccount, tc.want)
+			}
+		})
+	}
+}
+
+func TestLenientShowAccountBadValueFallsBackToOff(t *testing.T) {
+	cfg, warns, err := loadFrom(writeTOML(t, "[general]\nshow_account = \"name\"\n"), envMap(nil), true)
+	if err != nil || cfg.General.ShowAccount != "off" || len(warns) != 1 || !strings.Contains(warns[0], "general.show_account") {
+		t.Errorf("lenient: %v %q %v", err, cfg.General.ShowAccount, warns)
+	}
+}
+
 func TestLenientRetriesOutOfRangeKeepsAlerts(t *testing.T) {
 	p := writeTOML(t, "[general]\nretries = 9\n")
 	if _, err := LoadFrom(p, envMap(nil)); err == nil {

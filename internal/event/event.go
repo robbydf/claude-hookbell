@@ -34,6 +34,7 @@ type Alert struct {
 	SessionName string    `json:"session_name,omitempty"`
 	Project     string    `json:"project,omitempty"`
 	Branch      string    `json:"branch,omitempty"`
+	Account     string    `json:"account,omitempty"` // signed-in Claude account (summary+, opt-in)
 	Message     string    `json:"message,omitempty"` // Claude's notification text (summary+)
 	Tool        string    `json:"tool,omitempty"`    // tool name (summary+)
 	Preview     string    `json:"preview,omitempty"` // question/plan/tool input preview (full only)

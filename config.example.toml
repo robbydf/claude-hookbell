@@ -39,6 +39,15 @@ http_timeout = "3s"
 # did reach the server. Does not apply to `hookbell test` or the respond hook.
 retries = 2
 
+# Show which Claude account sent an alert: "off" (default), "email" or "org"
+# (the organisation ID). Added as an "Account:" line at the summary and full
+# content levels only, never at minimal. Useful when you switch between
+# accounts (for example with CLAUDE_CONFIG_DIR). It is read from Claude Code's
+# local .claude.json and goes through Slack's or Telegram's servers like the
+# rest of the alert. If no account is found the line is simply left out.
+# Env: HOOKBELL_SHOW_ACCOUNT.
+show_account = "off"
+
 # Path to a PEM bundle of extra root CAs (e.g. for a TLS-intercepting proxy).
 # Added to the OS trust store. Env: HOOKBELL_CA_BUNDLE. If unset,
 # NODE_EXTRA_CA_CERTS (as used by Claude Code) is honoured.

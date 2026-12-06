@@ -166,6 +166,7 @@ Set `HOOKBELL_CONFIG` to use another path. Precedence: environment variables, th
 | `general.log_file` | `HOOKBELL_LOG_FILE` | cache dir (see below) | Log file path |
 | `general.http_timeout` | `HOOKBELL_HTTP_TIMEOUT` | `3s` | Per-request timeout |
 | `general.retries` | `HOOKBELL_RETRIES` | `2` | Retries of a failed alert delivery, 0 to 5 (0 disables); see "How it works" |
+| `general.show_account` | `HOOKBELL_SHOW_ACCOUNT` | `off` | `email` or `org` adds an `Account:` line (the signed-in Claude account) to alerts at the `summary` and `full` levels, never at `minimal`. Read from `.claude.json` in `CLAUDE_CONFIG_DIR` (or your home folder); see "Which Claude account" |
 | `events.permission` | `HOOKBELL_EVENTS_PERMISSION` | `true` | Enable the kind |
 | `events.question` | `HOOKBELL_EVENTS_QUESTION` | `true` | |
 | `events.plan` | `HOOKBELL_EVENTS_PLAN` | `true` | |
@@ -205,6 +206,14 @@ Every alert includes the kind, project name, git branch and session name (when k
 The `full` preview is a compact, 300-character cut and is for awareness only. Phone approvals under [Replies](#replies) use a separate, uncut view of the command or plan, and only at `full`. In every level, control characters and Unicode bidirectional controls are stripped from text that comes from Claude or your repository before it is shown.
 
 Alerts travel through Slack's or Telegram's servers, which you may not control. If you work with sensitive code, use `minimal`, or set `minimal` per channel (for example on Telegram) and a richer level elsewhere.
+
+### Which Claude account
+
+Claude Code does not tell hooks which account is signed in, so hookbell reads it from Claude Code's own `.claude.json` (in `CLAUDE_CONFIG_DIR` if set, otherwise your home folder). Set `general.show_account = "email"` to add `Account: you@example.com` to each alert, or `"org"` for the organisation ID (for a personal plan the email is more useful). It is off by default.
+
+- Only at the `summary` and `full` content levels; `minimal` never includes it.
+- It travels through Slack's or Telegram's servers like the rest of the alert.
+- If the file is missing, unreadable or has no OAuth login (API-key use), the line is left out and nothing else changes. `hookbell test` shows it too, so use that to check.
 
 ## Replies
 

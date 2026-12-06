@@ -573,3 +573,13 @@ func TestTelegramDialErrorTransientNoLeak(t *testing.T) {
 		t.Errorf("leak: %v", err)
 	}
 }
+
+func TestRenderAccountLine(t *testing.T) {
+	out := Render(channel.Rendered{Title: "t", Project: "p", Account: "a<b>@x.co"})
+	if !strings.Contains(out, "\nAccount: a&lt;b&gt;@x.co") {
+		t.Errorf("account line missing or unescaped: %q", out)
+	}
+	if strings.Contains(Render(channel.Rendered{Title: "t", Project: "p"}), "Account") {
+		t.Error("account line shown when empty")
+	}
+}

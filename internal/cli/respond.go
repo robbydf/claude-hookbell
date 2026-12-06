@@ -110,7 +110,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 
 	sctx, scancel := context.WithTimeout(ctx, deliverDeadline)
 	a := event.Build(kind, in, now)
-	enrichAlert(sctx, st, &a, in.TranscriptPath)
+	enrichAlert(sctx, st, cfg, &a, in.TranscriptPath)
 	switch kind {
 	case event.KindPermission:
 		a.Message = "Claude needs your permission to use " + in.ToolName

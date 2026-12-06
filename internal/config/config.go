@@ -10,6 +10,7 @@
 //	HOOKBELL_LOG_FILE               log file path
 //	HOOKBELL_HTTP_TIMEOUT           duration, e.g. 3s
 //	HOOKBELL_RETRIES                integer 0..5, retries of a failed alert delivery
+//	HOOKBELL_SHOW_ACCOUNT           off | email | org, add the Claude account to alerts
 //	HOOKBELL_CA_BUNDLE              path of a PEM file of extra root CAs
 //	HOOKBELL_MIN_TASK_DURATION      duration
 //	HOOKBELL_DEDUPE_WINDOW          duration
@@ -134,6 +135,9 @@ type General struct {
 	// Retries is how many times the detached alert delivery retries a
 	// transient failure (0 disables).
 	Retries int `toml:"retries"`
+	// ShowAccount adds the signed-in Claude account to alerts at the summary
+	// and full content levels: off | email | org.
+	ShowAccount string `toml:"show_account"`
 }
 
 // Events enables or disables each alert kind.
@@ -336,7 +340,7 @@ func (c Config) RepliesActive() bool {
 // Defaults returns the built-in configuration.
 func Defaults() Config {
 	return Config{
-		General: General{ContentLevel: "summary", HTTPTimeout: Duration(3 * time.Second), Retries: DefaultRetries},
+		General: General{ContentLevel: "summary", HTTPTimeout: Duration(3 * time.Second), Retries: DefaultRetries, ShowAccount: "off"},
 		Events:  Events{Permission: true, Question: true, Plan: true, Idle: true, Finished: true},
 		Noise: Noise{
 			MinTaskDuration:   Duration(30 * time.Second),
@@ -421,6 +425,10 @@ func loadFrom(path string, env func(string) string, lenient bool) (Config, []str
 		fix("general.content_level", &cfg.General.ContentLevel, false)
 		fix("channels.slack.content_level", &cfg.Channels.Slack.ContentLevel, true)
 		fix("channels.telegram.content_level", &cfg.Channels.Telegram.ContentLevel, true)
+	}
+	if lenient && !validShowAccount[cfg.General.ShowAccount] {
+		warnings = append(warnings, fmt.Sprintf("general.show_account %q: want off, email or org; using off", cfg.General.ShowAccount))
+		cfg.General.ShowAccount = "off"
 	}
 	if lenient && (cfg.General.Retries < 0 || cfg.General.Retries > MaxRetries) {
 		warnings = append(warnings, fmt.Sprintf("general.retries %d: want between 0 and %d; using %d", cfg.General.Retries, MaxRetries, DefaultRetries))
@@ -516,6 +524,10 @@ func hasControl(s string) bool {
 // "Full" or " summary " are accepted.
 func (c *Config) normalize() {
 	c.General.ContentLevel = normEnum(c.General.ContentLevel)
+	c.General.ShowAccount = normEnum(c.General.ShowAccount)
+	if c.General.ShowAccount == "" {
+		c.General.ShowAccount = "off"
+	}
 	c.Channels.Slack.ContentLevel = normEnum(c.Channels.Slack.ContentLevel)
 	c.Channels.Telegram.ContentLevel = normEnum(c.Channels.Telegram.ContentLevel)
 	c.Channels.Slack.Mode = normEnum(c.Channels.Slack.Mode)
@@ -548,6 +560,8 @@ func Write(path string, cfg Config) error {
 
 var validLevels = map[string]bool{"minimal": true, "summary": true, "full": true}
 
+var validShowAccount = map[string]bool{"off": true, "email": true, "org": true}
+
 // Validate checks enumerated values and ranges. general.ca_bundle is accepted
 // as is: whether the file exists and parses is reported by doctor.
 func (c Config) Validate() error { return c.validate(false) }
@@ -570,6 +584,9 @@ func (c Config) validate(skipCA bool) error {
 	}
 	if m := c.Channels.Slack.Mode; m != "bot" && m != "webhook" {
 		return fmt.Errorf("channels.slack.mode %q: want bot or webhook", m)
+	}
+	if !validShowAccount[c.General.ShowAccount] {
+		return fmt.Errorf("general.show_account %q: want off, email or org", c.General.ShowAccount)
 	}
 	if c.General.HTTPTimeout <= 0 {
 		return errors.New("general.http_timeout must be positive")
@@ -653,6 +670,9 @@ func applyEnv(c *Config, env func(string) string) error {
 		} else {
 			c.General.Retries = n
 		}
+	}
+	if v := env("HOOKBELL_SHOW_ACCOUNT"); v != "" {
+		c.General.ShowAccount = v
 	}
 	if v := env("HOOKBELL_CA_BUNDLE"); v != "" {
 		c.General.CABundle = fsutil.ExpandCwd(v)
