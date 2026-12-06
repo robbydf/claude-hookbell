@@ -351,3 +351,23 @@ func TestSlackTimeoutIsTransient(t *testing.T) {
 		t.Errorf("timeout should be transient: %v", err)
 	}
 }
+
+func TestRenderAccountLine(t *testing.T) {
+	a := alert()
+	a.Account = "a<b>@x.co"
+	text, fallback := Render(channel.Fields(a, channel.LevelSummary))
+	if !strings.Contains(text, "\nAccount: a&lt;b&gt;@x.co") {
+		t.Errorf("account line missing or unescaped: %q", text)
+	}
+	if strings.Contains(fallback, "x.co") {
+		t.Errorf("account in fallback text: %q", fallback)
+	}
+	text, _ = Render(channel.Fields(a, channel.LevelMinimal))
+	if strings.Contains(text, "Account") || strings.Contains(text, "x.co") {
+		t.Errorf("minimal leaked the account: %q", text)
+	}
+	text, _ = Render(channel.Fields(alert(), channel.LevelFull))
+	if strings.Contains(text, "Account") {
+		t.Errorf("account line shown with no account: %q", text)
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/robbydf/claude-hookbell/internal/account"
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/config"
 	"github.com/robbydf/claude-hookbell/internal/event"
@@ -323,7 +324,7 @@ func deliverCmd(exe, name, dir string) *exec.Cmd {
 	cmd.Dir = dir
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	env := os.Environ()
-	for _, k := range []string{"HOOKBELL_CONFIG", "HOOKBELL_STATE_DIR", "HOOKBELL_CA_BUNDLE", "HOOKBELL_LOG_FILE", "NODE_EXTRA_CA_CERTS"} {
+	for _, k := range []string{"HOOKBELL_CONFIG", "HOOKBELL_STATE_DIR", "HOOKBELL_CA_BUNDLE", "HOOKBELL_LOG_FILE", "NODE_EXTRA_CA_CERTS", "CLAUDE_CONFIG_DIR"} {
 		// The child runs in another cwd: hand it the normalised value.
 		if v := os.Getenv(k); v != "" {
 			if abs := fsutil.ExpandCwd(v); abs != v {
@@ -373,7 +374,7 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 		log.Debug("idle unknown, failing open", "method", det.Method(), "reason", d.Reason)
 	}
 
-	enrichAlert(ctx, st, &a, sp.TranscriptPath)
+	enrichAlert(ctx, st, cfg, &a, sp.TranscriptPath)
 
 	// Build the HTTP client first: an alert that cannot be delivered because
 	// of client setup must not consume dedupe and rate-limit slots.
@@ -430,8 +431,10 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 	}
 }
 
-// enrichAlert fills in the project, branch and session name of a.
-func enrichAlert(ctx context.Context, st *state.Store, a *event.Alert, transcriptPath string) {
+// enrichAlert fills in the project, branch, session name and (when
+// general.show_account is on) the Claude account of a.
+func enrichAlert(ctx context.Context, st *state.Store, cfg config.Config, a *event.Alert, transcriptPath string) {
+	a.Account = account.For(cfg.General.ShowAccount)
 	gctx, gcancel := context.WithTimeout(ctx, gitTimeout)
 	a.Project, a.Branch = event.ProjectAndBranch(gctx, a.Cwd)
 	gcancel()

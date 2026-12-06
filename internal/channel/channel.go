@@ -75,6 +75,7 @@ type Rendered struct {
 	Project     string
 	Branch      string
 	SessionName string
+	Account     string // summary and full, only when show_account is on
 	Message     string // summary and full
 	Tool        string // summary and full
 	Preview     string // full only, at most PreviewLimit runes
@@ -95,6 +96,7 @@ func Fields(a event.Alert, lvl Level) Rendered {
 		SessionName: Sanitize(a.SessionName),
 	}
 	if lvl == LevelSummary || lvl == LevelFull {
+		r.Account = OneLine(a.Account, 100)
 		r.Message = Truncate(Sanitize(a.Message), MessageLimit)
 		r.Tool = Sanitize(a.Tool)
 	}
@@ -156,7 +158,7 @@ func Truncate(s string, n int) string {
 // reports false when every field is already empty. Renderers call it in a loop
 // until the escaped body fits the channel's size limit, so markup is never cut.
 func Shrink(r Rendered) (Rendered, bool) {
-	fields := []*string{&r.Message, &r.Preview, &r.Tool, &r.SessionName, &r.Branch, &r.Project, &r.Title}
+	fields := []*string{&r.Message, &r.Preview, &r.Tool, &r.Account, &r.SessionName, &r.Branch, &r.Project, &r.Title}
 	var best *string
 	bl := 0
 	for _, f := range fields {

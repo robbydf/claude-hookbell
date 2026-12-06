@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/robbydf/claude-hookbell/internal/account"
 	"github.com/robbydf/claude-hookbell/internal/config"
 	"github.com/robbydf/claude-hookbell/internal/event"
 )
@@ -55,6 +56,13 @@ func sendTest(cfg config.Config, only string, stdout io.Writer) int {
 		Kind: "test", Project: project, Branch: branch,
 		Message: "This is a test alert from hookbell.", Tool: "Bash", Preview: "echo hello",
 		Time: time.Now(),
+	}
+	if mode := cfg.General.ShowAccount; mode != "off" {
+		if a.Account = account.For(mode); a.Account == "" {
+			pf(stdout, "! show_account = %q but no account was found in %s (API-key login, or wrong CLAUDE_CONFIG_DIR?)\n", mode, account.Path())
+		} else {
+			pf(stdout, "✓ account shown in alerts: %s\n", a.Account)
+		}
 	}
 	failed := false
 	for _, r := range sendAll(ctx, cfg, a, names, hc) {

@@ -321,6 +321,9 @@ func render(r channel.Rendered) (text, fallback string) {
 	if r.SessionName != "" {
 		b.WriteString("\nSession: " + esc(r.SessionName))
 	}
+	if r.Account != "" {
+		b.WriteString("\nAccount: " + esc(r.Account))
+	}
 	if r.Message != "" {
 		b.WriteString("\n" + esc(r.Message))
 	}

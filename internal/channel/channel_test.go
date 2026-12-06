@@ -117,3 +117,25 @@ func TestFieldsSanitizeEverything(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountOnlyAtSummaryAndFull(t *testing.T) {
+	a := event.Alert{Kind: event.KindFinished, Project: "p", Account: "me@example.com"}
+	if got := Fields(a, LevelMinimal).Account; got != "" {
+		t.Errorf("minimal leaked account %q", got)
+	}
+	if got := Fields(a, Level("weird")).Account; got != "" {
+		t.Errorf("unknown level leaked account %q", got)
+	}
+	for _, l := range []Level{LevelSummary, LevelFull} {
+		if got := Fields(a, l).Account; got != "me@example.com" {
+			t.Errorf("%s: account %q", l, got)
+		}
+	}
+}
+
+func TestAccountIsOneSanitisedLine(t *testing.T) {
+	a := event.Alert{Account: "me@example.com\nSession: fake\u202e"}
+	if got := Fields(a, LevelSummary).Account; strings.ContainsAny(got, "\n\u202e") {
+		t.Errorf("account not flattened: %q", got)
+	}
+}
