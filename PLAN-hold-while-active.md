@@ -95,8 +95,8 @@ other tools only when `only_when_away` and
 session (it uses `state.OpenDefault()` when replies are off).
 
 **Holding lifecycle:** the child (not `hookParent`) manages it. At hold start (after the
-first `Away` says `user-active`) it writes `Holding[S|K] = {Start, Owner: its token,
-Held: true}` under the lock (takeover: overwrites any previous owner). On every exit
+first `Away` says `user-active`) it writes `Holding[S|K] = {Start, T, Owner: its token,
+Held: true}` under the lock, claiming only if its `T` >= the stored `T` (see Takeover). On every exit
 (send, stale, timeout, superseded) it deletes the record only if `Owner` still matches.
 A record is **live** iff `Held` and `Start + hold_while_active_timeout + 30s > now`; that
 single definition feeds the cap, takeover, the idle-vs-finished rule and pruning (dead
@@ -231,6 +231,7 @@ new network calls, no secrets in new state.
   entries per session.
 - Takeover order: the newer alert's child claims `Holding` first, the older claims
   second: the older exits `superseded`, the newer sends.
+- Respond: a placeholder and a real request of the same tool in one session: `finished`/`turn-start` resolves both (`ResolveSession`); a single tool-done may resolve only the oldest (documented in `docs/limitations.md`).
 - Idle vs finished: `finished` disabled, or suppressed as a short turn, then a held `idle`
   is sent; Done sent, then a held `idle` is dropped; both held: one alert, the Done.
 - Parallel tools: unrelated `tool-done` does not cancel a held permission; matching tool does.
