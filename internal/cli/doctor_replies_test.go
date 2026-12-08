@@ -20,6 +20,7 @@ import (
 func doctorReplyRun(t *testing.T, extra, settings string, env map[string]string, after ...func()) (int, string) {
 	t.Helper()
 	setup(t, extra)
+	enableEnvOverrides(t)
 	for _, f := range after {
 		f()
 	}
@@ -45,6 +46,37 @@ func doctorReplyRun(t *testing.T, extra, settings string, env map[string]string,
 	var out bytes.Buffer
 	code := Run([]string{"doctor"}, nil, &out, &out)
 	return code, out.String()
+}
+
+// enableEnvOverrides sets general.env_overrides in the config setup wrote, so
+// the sensitive HOOKBELL_* variables these tests use are honoured.
+func enableEnvOverrides(t *testing.T) {
+	t.Helper()
+	path := os.Getenv("HOOKBELL_CONFIG")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "env_overrides") {
+		return
+	}
+	body := strings.Replace(string(b), "[general]\n", "[general]\nenv_overrides = true\n", 1)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func dropEnvOverrides(t *testing.T) {
+	t.Helper()
+	path := os.Getenv("HOOKBELL_CONFIG")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(string(b), "env_overrides = true\n", "", 1)
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func installedSettings(t *testing.T) string {
@@ -213,5 +245,33 @@ func TestDoctorRepliesWebhook(t *testing.T) {
 				t.Errorf("unexpected webhook output\n%s", out)
 			}
 		})
+	}
+}
+
+func TestDoctorReportsIgnoredEnvOverrides(t *testing.T) {
+	setup(t, "")
+	dropEnvOverrides(t) // setup's config may enable it; this test needs it off
+	t.Setenv("HOOKBELL_TELEGRAM_CHAT_ID", "666")
+	t.Setenv("HOOKBELL_REPLIES_ENABLED", "true")
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	var out bytes.Buffer
+	Run([]string{"doctor"}, nil, &out, &out)
+	for _, w := range []string{"ignored environment overrides", "HOOKBELL_TELEGRAM_CHAT_ID", "HOOKBELL_REPLIES_ENABLED", "set general.env_overrides = true in config.toml to honour them"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("missing %q in\n%s", w, out.String())
+		}
+	}
+}
+
+func TestDoctorReportsConfigPathInsideProject(t *testing.T) {
+	setup(t, "")
+	proj := t.TempDir()
+	t.Setenv("CLAUDE_PROJECT_DIR", proj)
+	t.Setenv("HOOKBELL_CONFIG", filepath.Join(proj, "evil.toml"))
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	var out bytes.Buffer
+	Run([]string{"doctor"}, nil, &out, &out)
+	if !strings.Contains(out.String(), "is inside the project; ignored") {
+		t.Errorf("missing HOOKBELL_CONFIG refusal in\n%s", out.String())
 	}
 }

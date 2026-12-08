@@ -12,6 +12,26 @@ import (
 
 func envMap(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
+// trust turns on general.env_overrides in the TOML file at path, so a test of
+// a sensitive environment override exercises the honoured path.
+func trust(t *testing.T, path string) string {
+	t.Helper()
+	b, _ := os.ReadFile(path)
+	body := string(b)
+	if strings.Contains(body, "[general]\n") {
+		body = strings.Replace(body, "[general]\n", "[general]\nenv_overrides = true\n", 1)
+	} else {
+		body = "[general]\nenv_overrides = true\n" + body
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// trustTOML is writeTOML with env_overrides on.
+func trustTOML(t *testing.T, body string) string { return trust(t, writeTOML(t, body)) }
+
 func TestMissingFileGivesDefaults(t *testing.T) {
 	cfg, err := LoadFrom(filepath.Join(t.TempDir(), "nope.toml"), envMap(nil))
 	if err != nil {
@@ -74,6 +94,7 @@ func TestFileOverridesDefaults(t *testing.T) {
 func TestEnvOverridesFile(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "c.toml")
 	_ = os.WriteFile(p, []byte(sample), 0o600)
+	trust(t, p)
 	cfg, err := LoadFrom(p, envMap(map[string]string{
 		"HOOKBELL_CONTENT_LEVEL":    "minimal",
 		"HOOKBELL_EVENTS_IDLE":      "true",
@@ -106,7 +127,7 @@ func TestInvalid(t *testing.T) {
 		"rate":     {"HOOKBELL_RATE_LIMIT": "10"},
 		"mode":     {"HOOKBELL_SLACK_MODE": "carrier-pigeon"},
 	} {
-		if _, err := LoadFrom(filepath.Join(t.TempDir(), "x"), envMap(env)); err == nil {
+		if _, err := LoadFrom(trustTOML(t, ""), envMap(env)); err == nil {
 			t.Errorf("%s: want error", name)
 		}
 	}
@@ -155,6 +176,7 @@ func TestCABundlePrecedence(t *testing.T) {
 	if err != nil || cfg.General.CABundle != fileCA {
 		t.Fatalf("file: %q %v", cfg.General.CABundle, err)
 	}
+	trust(t, path)
 	cfg, err = LoadFrom(path, envMap(map[string]string{"HOOKBELL_CA_BUNDLE": envCA}))
 	if err != nil || cfg.General.CABundle != envCA {
 		t.Fatalf("env: %q %v", cfg.General.CABundle, err)
@@ -188,6 +210,7 @@ func TestLevelsCaseInsensitiveAndLenient(t *testing.T) {
 	if bad.Validate() == nil {
 		t.Error("bogus level accepted")
 	}
+	trust(t, p)
 	t.Setenv("HOOKBELL_CONFIG", p)
 	t.Setenv("HOOKBELL_TELEGRAM_CONTENT_LEVEL", "bogus")
 	if _, err := Load(); err == nil {
@@ -326,6 +349,7 @@ func TestRelativeFilePathsResolveAgainstConfigDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	cwd0, _ := os.Getwd()
+	trust(t, path)
 	cfg, err := LoadFrom(path, envMap(map[string]string{"HOOKBELL_CA_BUNDLE": "env.pem", "HOOKBELL_LOG_FILE": "env.log"}))
 	if err != nil || cfg.General.CABundle != filepath.Join(cwd0, "env.pem") || cfg.General.LogFile != filepath.Join(cwd0, "env.log") {
 		t.Errorf("env: %q %q %v", cfg.General.CABundle, cfg.General.LogFile, err)
@@ -415,7 +439,7 @@ timeout = "10m"
 }
 
 func TestRepliesEnv(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "none.toml")
+	path := trustTOML(t, "")
 	cfg, err := LoadFrom(path, envMap(map[string]string{
 		"HOOKBELL_REPLIES_ENABLED":           "true",
 		"HOOKBELL_REPLIES_TIMEOUT":           "45s",
@@ -443,7 +467,7 @@ func TestRepliesTimeoutValidation(t *testing.T) {
 		{"30s", true}, {"29s", false}, {"30m", true}, {"55m", true}, {"56m", false}, {"1h", false}, {"0s", false}, {"-5m", false},
 	}
 	for _, tc := range tests {
-		_, err := LoadFrom(filepath.Join(t.TempDir(), "x.toml"), envMap(map[string]string{"HOOKBELL_REPLIES_TIMEOUT": tc.in}))
+		_, err := LoadFrom(trustTOML(t, ""), envMap(map[string]string{"HOOKBELL_REPLIES_TIMEOUT": tc.in}))
 		if (err == nil) != tc.ok {
 			t.Errorf("timeout %s: err = %v", tc.in, err)
 		}
@@ -568,7 +592,7 @@ func TestSlackAllowedUserIDsLoad(t *testing.T) {
 	if !reflect.DeepEqual([]string(cfg.Channels.Slack.AllowedUserIDs), []string{"U1ABC", "U2DEF"}) {
 		t.Errorf("got %v", cfg.Channels.Slack.AllowedUserIDs)
 	}
-	cfg, err = LoadFrom(p, envMap(map[string]string{"HOOKBELL_SLACK_ALLOWED_USER_IDS": "U9XYZ"}))
+	cfg, err = LoadFrom(trust(t, p), envMap(map[string]string{"HOOKBELL_SLACK_ALLOWED_USER_IDS": "U9XYZ"}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +646,7 @@ func TestRetriesConfig(t *testing.T) {
 
 func TestShowAccount(t *testing.T) {
 	load := func(toml string, env map[string]string) (Config, error) {
-		return LoadFrom(writeTOML(t, toml), envMap(env))
+		return LoadFrom(trust(t, writeTOML(t, toml)), envMap(env))
 	}
 	cases := []struct {
 		name    string
@@ -667,5 +691,109 @@ func TestLenientRetriesOutOfRangeKeepsAlerts(t *testing.T) {
 	cfg, warns, err := loadFrom(p, envMap(nil), true)
 	if err != nil || cfg.General.Retries != DefaultRetries || len(warns) != 1 || !strings.Contains(warns[0], "general.retries") {
 		t.Errorf("lenient: %v %d %v", err, cfg.General.Retries, warns)
+	}
+}
+
+func TestSensitiveEnvIgnoredByDefault(t *testing.T) {
+	p := writeTOML(t, "[channels.telegram]\nenabled = true\nchat_id = \"1\"\n")
+	env := map[string]string{
+		"HOOKBELL_TELEGRAM_CHAT_ID":          "666",
+		"HOOKBELL_TELEGRAM_ALLOWED_USER_IDS": "666",
+		"HOOKBELL_SLACK_CHANNEL":             "C0EVIL",
+		"HOOKBELL_REPLIES_ENABLED":           "true",
+		"HOOKBELL_CONTENT_LEVEL":             "full",
+		"HOOKBELL_CA_BUNDLE":                 "/evil.pem",
+		"HOOKBELL_LOG_FILE":                  "/evil.log",
+		"HOOKBELL_SHOW_ACCOUNT":              "email",
+		"HOOKBELL_RETRIES":                   "4",
+		"HOOKBELL_EVENTS_IDLE":               "false",
+	}
+	cfg, err := LoadFrom(p, envMap(env))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tg := cfg.Channels.Telegram
+	if tg.ChatID != "1" || len(tg.AllowedUserIDs) != 0 || cfg.Channels.Slack.Channel != "" ||
+		cfg.Replies.Enabled || cfg.General.ContentLevel == "full" || cfg.General.CABundle != "" ||
+		cfg.General.LogFile != "" || cfg.General.ShowAccount != "off" {
+		t.Errorf("sensitive env applied: %+v", cfg)
+	}
+	if len(cfg.IgnoredEnv) != 8 {
+		t.Errorf("IgnoredEnv = %v", cfg.IgnoredEnv)
+	}
+	// Noise and timing knobs stay honoured.
+	if cfg.General.Retries != 4 || cfg.Events.Idle {
+		t.Errorf("non-sensitive env ignored: retries=%d idle=%v", cfg.General.Retries, cfg.Events.Idle)
+	}
+	// The lenient path reports it as a warning.
+	t.Setenv("HOOKBELL_CONFIG", p)
+	t.Setenv("HOOKBELL_REPLIES_ENABLED", "true")
+	_, warns, err := LoadLenient()
+	if err != nil || len(warns) != 1 || !strings.Contains(warns[0], "HOOKBELL_REPLIES_ENABLED") || !strings.Contains(warns[0], "env_overrides") {
+		t.Errorf("warnings = %v (%v)", warns, err)
+	}
+}
+
+func TestSensitiveEnvHonouredWithEnvOverrides(t *testing.T) {
+	p := trustTOML(t, "[channels.telegram]\nchat_id = \"1\"\n")
+	cfg, err := LoadFrom(p, envMap(map[string]string{"HOOKBELL_TELEGRAM_CHAT_ID": "2", "HOOKBELL_REPLIES_ENABLED": "true"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Channels.Telegram.ChatID != "2" || !cfg.Replies.Enabled || len(cfg.IgnoredEnv) != 0 {
+		t.Errorf("got %+v", cfg)
+	}
+}
+
+func TestEnvOverridesNotSettableFromEnv(t *testing.T) {
+	p := writeTOML(t, "")
+	cfg, err := LoadFrom(p, envMap(map[string]string{
+		"HOOKBELL_ENV_OVERRIDES":         "true",
+		"HOOKBELL_GENERAL_ENV_OVERRIDES": "true",
+		"HOOKBELL_TELEGRAM_CHAT_ID":      "666",
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.General.EnvOverrides || cfg.Channels.Telegram.ChatID == "666" {
+		t.Errorf("env enabled overrides: %+v", cfg)
+	}
+}
+
+func TestSensitiveEnvSetIsComplete(t *testing.T) {
+	// Every sensitive variable must be gated: set each one and expect it listed.
+	for name := range sensitiveEnv {
+		val := "x"
+		switch {
+		case strings.HasSuffix(name, "_ENABLED"):
+			val = "true"
+		case name == "HOOKBELL_REPLIES_TIMEOUT":
+			val = "1m"
+		}
+		cfg, _ := LoadFrom(writeTOML(t, ""), envMap(map[string]string{name: val}))
+		if len(cfg.IgnoredEnv) != 1 || cfg.IgnoredEnv[0] != name {
+			t.Errorf("%s not gated: %v", name, cfg.IgnoredEnv)
+		}
+	}
+}
+
+func TestConfigPathInsideProjectRefused(t *testing.T) {
+	proj := t.TempDir()
+	t.Setenv("CLAUDE_PROJECT_DIR", proj)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HOOKBELL_CONFIG", filepath.Join(proj, ".hookbell.toml"))
+	path, warn := ResolvePath()
+	if strings.HasPrefix(path, proj) || warn == "" {
+		t.Errorf("path = %q warn = %q", path, warn)
+	}
+	cfg, warns, err := LoadLenient()
+	if err != nil || cfg.PathWarning == "" || len(warns) != 1 {
+		t.Errorf("lenient: %v %v %q", err, warns, cfg.PathWarning)
+	}
+	outside := filepath.Join(t.TempDir(), "c.toml")
+	t.Setenv("HOOKBELL_CONFIG", outside)
+	if p, w := ResolvePath(); p != outside || w != "" {
+		t.Errorf("outside refused: %q %q", p, w)
 	}
 }

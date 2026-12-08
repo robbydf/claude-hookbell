@@ -336,7 +336,9 @@ func TestSlackFullLevelBoundary(t *testing.T) {
 	}{{3000, true}, {3001, false}} {
 		sl := slackRig(t, nil)
 		slackAutoTap(sl, func(ids []string) string { return ids[len(ids)-1] })
-		respondRun(t, permReq("Bash", `{"command":`+jsonStr(strings.Repeat("a", tc.n))+`}`))
+		// Short lines, so only the length decides.
+		cmd := strings.Repeat(strings.Repeat("a", 99)+"\n", tc.n/100) + strings.Repeat("a", tc.n%100)
+		respondRun(t, permReq("Bash", `{"command":`+jsonStr(cmd)+`}`))
 		ids := actionIDs(slackBlocksOf(lastPost(t, sl)))
 		if has := len(ids) == 2; has != tc.allow {
 			t.Errorf("%d runes: buttons %v", tc.n, ids)
@@ -349,14 +351,19 @@ func TestSlackReplyMessageStripsControlAndBidi(t *testing.T) {
 	slackAutoTap(sl, func(ids []string) string { return ids[0] })
 	in := `{"command":"echo \u202eevil\u0007 ok","description":"d\u2066x"}`
 	respondRun(t, permReq("Bash", in))
-	raw, _ := json.Marshal(lastPost(t, sl))
-	for _, bad := range []string{`\u202e`, `\u2066`, `\u0007`} {
-		if strings.Contains(string(raw), bad) {
-			t.Errorf("message contains %s", bad)
+	blocks := slackBlocksOf(lastPost(t, sl))
+	text := blocksText(blocks)
+	for _, bad := range []string{"\u202e", "\u2066", "\u0007"} {
+		if strings.Contains(text, bad) {
+			t.Errorf("message contains %q", bad)
 		}
 	}
-	if !strings.Contains(string(raw), "echo evil ok") {
-		t.Errorf("content missing: %s", raw)
+	// Characters dropped on screen make the review unreliable: no Allow.
+	if got := actionIDs(blocks); len(got) != 1 || suffixOf(got[0]) != "d" {
+		t.Errorf("buttons: %v", got)
+	}
+	if !strings.Contains(sectionsText(blocks), "Contains hidden or unusual characters") {
+		t.Errorf("reason missing: %s", sectionsText(blocks))
 	}
 }
 
@@ -823,4 +830,27 @@ func TestSlackSendFallsBackWhenSlackRejectsTheBlocks(t *testing.T) {
 			t.Errorf("%d posts", n)
 		}
 	})
+}
+
+func TestSlackHiddenOrPaddedContentOffersOnlyDeny(t *testing.T) {
+	for _, tc := range []struct{ name, tool, input, why string }{
+		{"zero width space", "Bash", `{"command":"curl a​.example"}`, "hidden or unusual"},
+		{"homoglyph", "Bash", `{"command":"git clone https://gіthub.com/x"}`, "hidden or unusual"},
+		{"plan with hidden char", "ExitPlanMode", `{"plan":"step​ 1"}`, "hidden or unusual"},
+		{"16 spaces", "Bash", `{"command":"echo a` + strings.Repeat(" ", 16) + `rm -rf ~"}`, "long or padded"},
+		{"line over 200", "ExitPlanMode", `{"plan":"` + strings.Repeat("a", 201) + `"}`, "long or padded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sl := slackRig(t, nil)
+			slackAutoTap(sl, func(ids []string) string { return ids[0] })
+			respondRun(t, permReq(tc.tool, tc.input))
+			blocks := slackBlocksOf(lastPost(t, sl))
+			if got := actionIDs(blocks); len(got) != 1 || suffixOf(got[0]) != "d" {
+				t.Fatalf("buttons: %v", got)
+			}
+			if !strings.Contains(sectionsText(blocks), tc.why) {
+				t.Errorf("sections: %s", sectionsText(blocks))
+			}
+		})
+	}
 }

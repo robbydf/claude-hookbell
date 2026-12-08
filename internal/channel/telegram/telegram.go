@@ -18,6 +18,7 @@ import (
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/httpx"
 	"github.com/robbydf/claude-hookbell/internal/logx"
 )
 
@@ -53,7 +54,7 @@ func New(token, chatID string, opts ...Option) *Notifier {
 		o(&c)
 	}
 	if c.client == nil {
-		c.client = &http.Client{Timeout: 15 * time.Second}
+		c.client = &http.Client{Timeout: 15 * time.Second, CheckRedirect: httpx.NoRedirect}
 	}
 	return &Notifier{token: token, chatID: chatID, base: c.baseURL, client: c.client}
 }

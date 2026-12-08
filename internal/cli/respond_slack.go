@@ -147,6 +147,10 @@ func slackMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl channe
 		if !ok {
 			return fallback, fallback
 		}
+		if why := rv.Misleading(); why != "" {
+			p := safe(why)
+			return p, p
+		}
 		return slackPlan{a, slack.SendOptions{
 			Buttons: []slack.Button{
 				{Text: allow, ID: data(reply.ChoiceAllow), Style: slack.StylePrimary},

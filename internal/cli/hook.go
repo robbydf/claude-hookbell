@@ -87,6 +87,9 @@ func runHook(args []string, stdin io.Reader, stdout io.Writer) int {
 		log.Error("config warning", "detail", w)
 	}
 	logIgnoredOverrides(log)
+	if why := state.IgnoredEnvReason(); why != "" {
+		log.Error("ignoring state directory override", "detail", why)
+	}
 
 	if deliverFile != "" {
 		deliverFromFile(cfg, log, deliverFile)
@@ -148,6 +151,12 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 	}
 	a := event.Build(event.Kind(kind), in, now)
 	snap, err := st.Read()
+	if errors.Is(err, state.ErrNoCacheDir) {
+		// No private state directory: alerts still go out, without dedupe,
+		// rate-limit or short-turn filtering.
+		log.Error("state unavailable, sending without dedupe or rate limit", "err", err)
+		snap, err = state.State{}, nil
+	}
 	if err != nil {
 		log.Error("read state", "err", err)
 		return
@@ -162,6 +171,12 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 		return
 	}
 	if err := spawnDeliver(sp); err != nil {
+		if errors.Is(err, errSpoolUnavailable) {
+			// No trusted spool: deliver in this process rather than lose it.
+			log.Error("spool unavailable, delivering synchronously", "err", err)
+			deliver(cfg, log, sp)
+			return
+		}
 		log.Error("spawn delivery", "err", err)
 	}
 }
@@ -251,11 +266,30 @@ func cleanSpool(dir string) {
 	}
 }
 
-func spoolDir() string { return filepath.Join(filepath.Dir(state.Dir()), "spool") }
+// errSpoolUnavailable means there is no trusted spool directory to hand the
+// alert to a detached child through.
+var errSpoolUnavailable = errors.New("spool directory unavailable")
+
+// spoolDir is the spool directory next to the state directory, or "" when
+// there is no state directory (never a shared temporary directory).
+func spoolDir() string {
+	d := state.Dir()
+	if d == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(d), "spool")
+}
 
 // absSpoolDir is spoolDir made absolute, so the path handed to the detached
-// child (which runs in another cwd) means the same thing there.
-func absSpoolDir() (string, error) { return filepath.Abs(spoolDir()) }
+// child (which runs in another cwd) means the same thing there. It fails with
+// errSpoolUnavailable when there is no spool directory.
+func absSpoolDir() (string, error) {
+	d := spoolDir()
+	if d == "" {
+		return "", fmt.Errorf("%w: %w", errSpoolUnavailable, state.ErrNoCacheDir)
+	}
+	return filepath.Abs(d)
+}
 
 // canonDir returns an absolute, cleaned, symlink-resolved form of p when
 // possible.
@@ -272,6 +306,9 @@ func canonDir(p string) string {
 
 // inSpoolDir reports whether file lives directly in the spool directory.
 func inSpoolDir(file string) bool {
+	if spoolDir() == "" {
+		return false
+	}
 	a, b := canonDir(filepath.Dir(file)), canonDir(spoolDir())
 	if runtime.GOOS == "windows" {
 		return strings.EqualFold(a, b)
@@ -289,8 +326,10 @@ func spawnDeliver(sp spool) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	// The spool must be a real directory owned by this user (mode 0700):
+	// otherwise another user could plant or swap the alert file.
+	if err := state.CheckTrustedDir(dir); err != nil {
+		return fmt.Errorf("%w: %w", errSpoolUnavailable, err)
 	}
 	cleanSpool(dir)
 	f, err := os.CreateTemp(dir, "alert-*.json")
@@ -332,12 +371,27 @@ func deliverCmd(exe, name, dir string) *exec.Cmd {
 			}
 		}
 	}
+	if state.IgnoredEnvReason() != "" {
+		// The child runs in another cwd and could judge the override
+		// differently: hand it none, so both use the default directory.
+		kept := env[:0:0]
+		for _, e := range env {
+			if !strings.HasPrefix(e, "HOOKBELL_STATE_DIR=") {
+				kept = append(kept, e)
+			}
+		}
+		env = kept
+	}
 	cmd.Env = env
 	return cmd
 }
 
 func deliverFromFile(cfg config.Config, log *logx.Logger, path string) {
-	data, err := os.ReadFile(path)
+	if err := state.CheckTrustedDir(filepath.Dir(path)); err != nil {
+		log.Error("spool directory is not trusted", "err", err)
+		return
+	}
+	data, err := readSpoolFile(path)
 	_ = os.Remove(path)
 	if err != nil {
 		log.Error("read spool file", "err", err)
@@ -349,6 +403,17 @@ func deliverFromFile(cfg config.Config, log *logx.Logger, path string) {
 		return
 	}
 	deliver(cfg, log, sp)
+}
+
+// readSpoolFile reads a spool file without following a symlink, requiring a
+// regular file owned by the current user, and caps the size read.
+func readSpoolFile(path string) ([]byte, error) {
+	f, err := state.OpenPrivateFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	return io.ReadAll(io.LimitReader(f, 8<<20))
 }
 
 // deliver completes an alert: enrich, away check, record, send, persist refs.
@@ -390,6 +455,10 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 		}
 		return nil
 	})
+	if errors.Is(err, state.ErrNoCacheDir) {
+		log.Error("state unavailable, sending without dedupe or rate limit", "err", err)
+		err, d = nil, filter.Decision{Send: true}
+	}
 	if err != nil {
 		log.Error("update state", "err", err)
 		return

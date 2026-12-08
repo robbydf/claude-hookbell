@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/event"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
@@ -198,6 +199,22 @@ func Reviewable(tool string, input json.RawMessage) (rv Review, ok bool) {
 	return rv, true
 }
 
+// Misleading returns a non-empty explanation (suitable as the footer of a
+// deny-only message) when the review could look different on a phone than it
+// is: hidden or look-alike characters in the content, description or notes, or
+// very long or padded lines in the content.
+func (rv Review) Misleading() string {
+	for _, s := range append([]string{rv.Content, rv.Description}, rv.Notes...) {
+		if reason, bad := channel.Suspicious(s); bad {
+			return reason
+		}
+	}
+	if reason, bad := channel.PaddedLines(rv.Content); bad {
+		return reason
+	}
+	return ""
+}
+
 // knownKeys decodes input as an object and reports whether every key is in
 // known. The empty Review's Content tells the caller to use the generic view.
 func knownKeys(input json.RawMessage, known ...string) bool {
@@ -258,6 +275,7 @@ func reviewPlan(input json.RawMessage) Review {
 	}
 	var ti struct {
 		Plan           string `json:"plan"`
+		PlanFilePath   string `json:"planFilePath"`
 		AllowedPrompts []struct {
 			Tool   string `json:"tool"`
 			Prompt string `json:"prompt"`
@@ -267,6 +285,9 @@ func reviewPlan(input json.RawMessage) Review {
 		return Review{}
 	}
 	rv := Review{Content: ti.Plan}
+	if ti.PlanFilePath != "" {
+		rv.Notes = append(rv.Notes, "Plan file: "+ti.PlanFilePath)
+	}
 	if len(ti.AllowedPrompts) > 0 {
 		rv.Notes = append(rv.Notes, "Also grants:")
 		for _, p := range ti.AllowedPrompts {

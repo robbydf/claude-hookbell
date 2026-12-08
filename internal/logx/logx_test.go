@@ -98,3 +98,57 @@ func TestRedactSlackAppTokenAndTicket(t *testing.T) {
 		}
 	}
 }
+
+func TestLogDoesNotFollowSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("orig"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "x.log")
+	if err := os.Symlink(target, p); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	New(p, false).Error("boom")
+	if b, _ := os.ReadFile(target); string(b) != "orig" {
+		t.Errorf("symlink target written: %q", b)
+	}
+}
+
+func TestRotateRefusesSymlinkedBackup(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("orig"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "x.log")
+	if err := os.Symlink(target, p+".1"); err != nil {
+		t.Skip("symlinks unavailable:", err)
+	}
+	big := make([]byte, MaxSize+1)
+	if err := os.WriteFile(p, big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	New(p, false).Error("boom")
+	if fi, err := os.Lstat(p + ".1"); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("backup symlink was replaced")
+	}
+	if b, _ := os.ReadFile(target); string(b) != "orig" {
+		t.Errorf("symlink target written: %q", b)
+	}
+	if fi, _ := os.Stat(p); fi.Size() <= MaxSize {
+		t.Error("log was rotated despite the symlinked backup")
+	}
+}
+
+func TestDefaultPathNeverTemp(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+	if _, err := os.UserCacheDir(); err == nil {
+		t.Skip("platform finds a cache dir without HOME")
+	}
+	if p := DefaultPath(); p != "" {
+		t.Errorf("DefaultPath = %q", p)
+	}
+	New("", false).Error("discarded") // must not panic or write anywhere
+}

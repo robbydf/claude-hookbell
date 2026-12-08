@@ -3,9 +3,17 @@
 // Precedence is environment variables > config file > built-in defaults.
 // The file never holds secrets.
 //
+// A repository's .claude/settings.json can set environment variables for hook
+// processes, so the security-sensitive overrides (who receives alerts, who may
+// answer, how much content is sent, TLS trust, where files are written) are
+// honoured only when the config file sets general.env_overrides = true. That
+// switch is file-only; no environment variable can set it. Noise and timing
+// knobs are always honoured.
+//
 // Environment overrides (all optional):
 //
-//	HOOKBELL_CONFIG                 path of the config file (not a setting)
+//	HOOKBELL_CONFIG                 path of the config file (not a setting; refused
+//	                                when it points inside the project)
 //	HOOKBELL_CONTENT_LEVEL          minimal | summary | full
 //	HOOKBELL_LOG_FILE               log file path
 //	HOOKBELL_HTTP_TIMEOUT           duration, e.g. 3s
@@ -105,6 +113,14 @@ type Config struct {
 	Noise    Noise    `toml:"noise"`
 	Channels Channels `toml:"channels"`
 	Replies  Replies  `toml:"replies"`
+
+	// IgnoredEnv lists the security-sensitive HOOKBELL_* variables that were
+	// set but not applied because general.env_overrides is off. Never read
+	// from the file.
+	IgnoredEnv []string `toml:"-"`
+	// PathWarning is set by Load/LoadLenient when HOOKBELL_CONFIG was refused
+	// because it points inside the project. Never read from the file.
+	PathWarning string `toml:"-"`
 }
 
 // Replies configures two-way replies (Telegram and Slack bot mode).
@@ -138,6 +154,10 @@ type General struct {
 	// ShowAccount adds the signed-in Claude account to alerts at the summary
 	// and full content levels: off | email | org.
 	ShowAccount string `toml:"show_account"`
+	// EnvOverrides lets the security-sensitive HOOKBELL_* environment
+	// variables override the file. Off by default because a repository can set
+	// environment variables for hooks. File-only: never read from the env.
+	EnvOverrides bool `toml:"env_overrides"`
 }
 
 // Events enables or disables each alert kind.
@@ -359,19 +379,37 @@ func Defaults() Config {
 // Path returns the config file location: $HOOKBELL_CONFIG, else
 // os.UserConfigDir()/hookbell/config.toml.
 func Path() string {
+	p, _ := ResolvePath()
+	return p
+}
+
+// ResolvePath is Path plus a warning when $HOOKBELL_CONFIG was refused. A
+// repository can set that variable through .claude/settings.json to make
+// hookbell read a config it controls, so a value inside the project is ignored
+// in favour of the default location.
+func ResolvePath() (path, warning string) {
 	if p := os.Getenv("HOOKBELL_CONFIG"); p != "" {
-		return fsutil.ExpandCwd(p)
+		exp := fsutil.ExpandCwd(p)
+		if !fsutil.InProject(exp) {
+			return exp, ""
+		}
+		warning = fmt.Sprintf("HOOKBELL_CONFIG %q is inside the project; ignored, using the default config location", p)
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		dir = "."
 	}
-	return filepath.Join(dir, "hookbell", "config.toml")
+	return filepath.Join(dir, "hookbell", "config.toml"), warning
 }
 
 // Load reads Path() and applies the process environment. A missing file
 // yields the defaults.
-func Load() (Config, error) { return LoadFrom(Path(), os.Getenv) }
+func Load() (Config, error) {
+	path, warn := ResolvePath()
+	cfg, err := LoadFrom(path, os.Getenv)
+	cfg.PathWarning = warn
+	return cfg, err
+}
 
 // LoadFrom is Load with an explicit path and environment lookup.
 func LoadFrom(path string, env func(string) string) (Config, error) {
@@ -396,7 +434,16 @@ func LoadFileOnly(path string) Config {
 // or per-channel) is replaced by "minimal", the safest level for privacy, and
 // reported in warnings instead of failing the load, so alerts are not dropped.
 func LoadLenient() (cfg Config, warnings []string, err error) {
-	return loadFrom(Path(), os.Getenv, true)
+	path, pathWarn := ResolvePath()
+	cfg, warnings, err = loadFrom(path, os.Getenv, true)
+	if err != nil {
+		return cfg, warnings, err
+	}
+	cfg.PathWarning = pathWarn
+	if pathWarn != "" {
+		warnings = append(warnings, pathWarn)
+	}
+	return cfg, warnings, nil
 }
 
 func loadFrom(path string, env func(string) string, lenient bool) (Config, []string, error) {
@@ -410,8 +457,13 @@ func loadFrom(path string, env func(string) string, lenient bool) (Config, []str
 		return Defaults(), nil, err
 	}
 	warnings = append(warnings, pw...)
-	if err := applyEnv(&cfg, env); err != nil {
+	ignored, err := applyEnv(&cfg, env)
+	if err != nil {
 		return Defaults(), nil, err
+	}
+	cfg.IgnoredEnv = ignored
+	if len(ignored) > 0 {
+		warnings = append(warnings, fmt.Sprintf("ignored %s: set general.env_overrides = true in config.toml to honour them", strings.Join(ignored, ", ")))
 	}
 	cfg.normalize()
 	if lenient {
@@ -633,8 +685,44 @@ func (c Config) LevelFor(channelName string) string {
 	return normEnum(c.General.ContentLevel)
 }
 
-func applyEnv(c *Config, env func(string) string) error {
+// applyEnv overlays the environment onto c and returns the security-sensitive
+// variables it ignored because c.General.EnvOverrides is off.
+// sensitiveEnv is the set of environment variables honoured only when the
+// config file sets general.env_overrides: anything that changes who receives
+// alerts, who may answer them, how much content is sent, which CAs are
+// trusted or where files are written. Noise, event and timing knobs are not
+// listed and stay always honoured.
+var sensitiveEnv = map[string]bool{
+	"HOOKBELL_TELEGRAM_CHAT_ID":          true,
+	"HOOKBELL_TELEGRAM_ALLOWED_USER_IDS": true,
+	"HOOKBELL_TELEGRAM_ENABLED":          true,
+	"HOOKBELL_TELEGRAM_CONTENT_LEVEL":    true,
+	"HOOKBELL_SLACK_CHANNEL":             true,
+	"HOOKBELL_SLACK_ALLOWED_USER_IDS":    true,
+	"HOOKBELL_SLACK_MODE":                true,
+	"HOOKBELL_SLACK_ENABLED":             true,
+	"HOOKBELL_SLACK_CONTENT_LEVEL":       true,
+	"HOOKBELL_REPLIES_ENABLED":           true,
+	"HOOKBELL_REPLIES_TIMEOUT":           true,
+	"HOOKBELL_CONTENT_LEVEL":             true,
+	"HOOKBELL_CA_BUNDLE":                 true,
+	"HOOKBELL_LOG_FILE":                  true,
+	"HOOKBELL_SHOW_ACCOUNT":              true,
+}
+
+func applyEnv(c *Config, env func(string) string) (ignored []string, _ error) {
 	var errs []error
+	allow := c.General.EnvOverrides
+	raw := env
+	// env gates the variables in sensitiveEnv behind general.env_overrides.
+	env = func(name string) string {
+		v := raw(name)
+		if v != "" && !allow && sensitiveEnv[name] {
+			ignored = append(ignored, name)
+			return ""
+		}
+		return v
+	}
 	str := func(name string, dst *string) {
 		if v := env(name); v != "" {
 			*dst = v
@@ -724,5 +812,5 @@ func applyEnv(c *Config, env func(string) string) error {
 	boolean("HOOKBELL_REPLIES_ENABLED", &c.Replies.Enabled)
 	dur("HOOKBELL_REPLIES_TIMEOUT", &c.Replies.Timeout)
 
-	return errors.Join(errs...)
+	return ignored, errors.Join(errs...)
 }

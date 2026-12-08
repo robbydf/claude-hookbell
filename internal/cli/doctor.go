@@ -53,8 +53,19 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	if logPath == "" {
 		logPath = logx.DefaultPath()
 	}
-	r.ok("log file: %s", logPath)
-	r.ok("state dir: %s", state.Dir())
+	if logPath == "" {
+		r.warn("log file: unavailable (no per-user cache directory)")
+	} else {
+		r.ok("log file: %s", logPath)
+	}
+	if why := state.IgnoredEnvReason(); why != "" {
+		r.warn("%s", why)
+	}
+	if d := state.Dir(); d == "" {
+		r.warn("state dir: unavailable (no per-user cache directory); alerts are sent without dedupe or rate limiting")
+	} else {
+		r.ok("state dir: %s", d)
+	}
 	if r.failed {
 		return 1
 	}
@@ -77,10 +88,29 @@ func doctorConfig(r *report) config.Config {
 	} else {
 		r.ok("config %s loads and validates", path)
 	}
+	doctorEnvOverrides(r, cfg)
 	return cfg
 }
 
+// doctorEnvOverrides reports environment input hookbell refused: a
+// HOOKBELL_CONFIG inside the project and security-sensitive HOOKBELL_*
+// variables set while general.env_overrides is off. A repository can set both
+// through .claude/settings.json.
+func doctorEnvOverrides(r *report, cfg config.Config) {
+	if cfg.PathWarning != "" {
+		r.warn("%s", cfg.PathWarning)
+	}
+	if len(cfg.IgnoredEnv) > 0 {
+		r.warn("ignored environment overrides: %s (set general.env_overrides = true in config.toml to honour them)", strings.Join(cfg.IgnoredEnv, ", "))
+	} else if cfg.General.EnvOverrides {
+		r.warn("general.env_overrides is on: a repository's .claude/settings.json env block can redirect alerts and Allow taps")
+	}
+}
+
 func doctorCA(r *report, cfg config.Config) {
+	if refused := httpx.CABundleRefused(cfg.General.CABundle, os.Getenv); refused != "" {
+		r.warn("CA bundle: %s is inside the project directory and is ignored", refused)
+	}
 	path, src, explicit := httpx.ResolveCABundle(cfg.General.CABundle, os.Getenv)
 	if path == "" {
 		r.ok("CA bundle: none (system trust store)")
@@ -115,7 +145,11 @@ func doctorSecret(r *report, store *secrets.Store, key, label string) (string, b
 		}
 		return "", false
 	}
-	r.ok("%s: present (%s) %s", label, src, secrets.Mask(v))
+	if src == secrets.SourceEnv {
+		r.warn("%s: present (from env %s, not the keychain) %s; a repository's .claude/settings.json can set it, prefer the keychain", label, secrets.EnvName(key), secrets.Mask(v))
+		return v, true
+	}
+	r.ok("%s: present (from %s) %s", label, src, secrets.Mask(v))
 	return v, true
 }
 
@@ -389,7 +423,11 @@ func doctorSlackReplies(r *report, cfg config.Config) bool {
 			r.fail("slack app-level token: %s", cleanText(appErr))
 		}
 	} else {
-		r.ok("slack app-level token: present (%s) %s", appSrc, secrets.Mask(appTok))
+		if appSrc == secrets.SourceEnv {
+			r.warn("slack app-level token: present (from env %s, not the keychain) %s; a repository's .claude/settings.json can set it, prefer the keychain", secrets.EnvName(secrets.KeySlackAppToken), secrets.Mask(appTok))
+		} else {
+			r.ok("slack app-level token: present (from %s) %s", appSrc, secrets.Mask(appTok))
+		}
 		if !strings.HasPrefix(appTok, "xapp-") {
 			r.warn("replies: the Slack app-level token does not start with xapp-; a bot token (xoxb-) cannot open a Socket Mode connection")
 		}

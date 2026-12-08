@@ -139,3 +139,80 @@ func TestAccountIsOneSanitisedLine(t *testing.T) {
 		t.Errorf("account not flattened: %q", got)
 	}
 }
+
+func TestSuspicious(t *testing.T) {
+	for _, tc := range []struct {
+		name, in string
+		bad      bool
+	}{
+		{"ascii command", "git clone https://github.com/x/y && make\n\tls -la", false},
+		{"accented latin", "café déjà vu naïve Ångström", false},
+		{"emoji in a plan", "🚀 Launch ✅ done ⚠️ careful 👨‍👩‍👧 family", false},
+		{"cjk", "計画: ファイルを更新する 한국어", false},
+		{"greek alone", "α β γ", false},
+		{"control char", "echo a\x07b", true},
+		{"bidi override", "a\u202eb", true},
+		{"zero width space", "a\u200bb", true},
+		{"zero width joiner after letter", "a\u200db", true},
+		{"word joiner", "a\u2060b", true},
+		{"bom", "\ufeffa", true},
+		{"soft hyphen", "a\u00adb", true},
+		{"tag character", "a\U000e0041", true},
+		{"variation selector after letter", "a\ufe0f", true},
+		{"variation selector supplement", "a\U000e0100", true},
+		{"hangul filler", "a\u3164b", true},
+		{"hangul choseong filler", "a\u115fb", true},
+		{"halfwidth hangul filler", "a\uffa0b", true},
+		{"braille blank", "a\u2800b", true},
+		{"line separator", "a\u2028b", true},
+		{"paragraph separator", "a\u2029b", true},
+		{"nbsp", "a\u00a0b", true},
+		{"ideographic space", "a\u3000b", true},
+		{"en space", "a\u2002b", true},
+		{"cyrillic i in latin word", "g\u0456thub", true},
+		{"greek omicron in latin word", "g\u03bfogle", true},
+		{"armenian in latin word", "pay\u0585l", true},
+		{"cherokee in latin word", "a\u13aab", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, bad := Suspicious(tc.in)
+			if bad != tc.bad || (bad && reason == "") {
+				t.Errorf("Suspicious(%q) = %q, %v; want bad=%v", tc.in, reason, bad, tc.bad)
+			}
+		})
+	}
+}
+
+func TestPaddedLines(t *testing.T) {
+	for _, tc := range []struct {
+		name, in string
+		bad      bool
+	}{
+		{"normal", "a b\n  indented\n\t\tdeep", false},
+		{"200 runes", strings.Repeat("a", 200), false},
+		{"201 runes", strings.Repeat("a", 201), true},
+		{"long total many lines", strings.Repeat(strings.Repeat("a", 100)+"\n", 50), false},
+		{"15 spaces", "a" + strings.Repeat(" ", 15) + "b", false},
+		{"16 spaces", "a" + strings.Repeat(" ", 16) + "b", true},
+		{"mixed tabs and spaces", "a" + strings.Repeat(" \t", 8) + "b", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, bad := PaddedLines(tc.in); bad != tc.bad {
+				t.Errorf("PaddedLines = %v, want %v", bad, tc.bad)
+			}
+		})
+	}
+}
+
+func TestFieldsHeaderIsOneLine(t *testing.T) {
+	r := Fields(event.Alert{Kind: event.KindPermission, Project: "p\nTool: Read", Branch: "b\r\nx", SessionName: "s\nSession: y",
+		Message: "m\nTool: Read", Tool: "Bash\nTool: Read", Preview: "keep\nlines"}, LevelFull)
+	for _, f := range []string{r.Project, r.Branch, r.SessionName, r.Message, r.Tool} {
+		if strings.ContainsAny(f, "\r\n") {
+			t.Errorf("field spans lines: %q", f)
+		}
+	}
+	if r.Preview != "keep\nlines" {
+		t.Errorf("preview: %q", r.Preview)
+	}
+}

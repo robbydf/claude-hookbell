@@ -100,7 +100,7 @@ func TestInitDeclineOverwrite(t *testing.T) {
 func TestInitKeepsFileCABundleNotEnv(t *testing.T) {
 	setup(t, "")
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
-	if err := os.WriteFile(cfgPath, []byte("[general]\nca_bundle = 'file-ca.pem'\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("[general]\nenv_overrides = true\nca_bundle = 'file-ca.pem'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOOKBELL_CONFIG", cfgPath)
@@ -130,7 +130,7 @@ func TestInitKeepsFileCABundleNotEnv(t *testing.T) {
 func TestInitReflectsOnlyThisRunsChoices(t *testing.T) {
 	setup(t, "")
 	cfgPath := filepath.Join(t.TempDir(), "config.toml")
-	old := "[general]\nca_bundle = 'keep.pem'\ncontent_level = \"full\"\n[channels.telegram]\nenabled = true\nchat_id = \"1\"\ncontent_level = \"full\"\n"
+	old := "[general]\nenv_overrides = true\nca_bundle = 'keep.pem'\ncontent_level = \"full\"\n[channels.telegram]\nenabled = true\nchat_id = \"1\"\ncontent_level = \"full\"\n"
 	if err := os.WriteFile(cfgPath, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}

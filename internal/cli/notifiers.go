@@ -49,6 +49,9 @@ func buildNotifier(cfg config.Config, name string, store *secrets.Store, hc *htt
 			if err != nil {
 				return nil, secretErr(secrets.KeySlackWebhookURL, err)
 			}
+			if err := httpx.ValidateWebhookURL(u); err != nil {
+				return nil, fmt.Errorf("slack webhook URL: %w", err)
+			}
 			return slack.NewWebhook(u, slackOptsWith(hc)...), nil
 		}
 		tok, _, err := store.Get(secrets.KeySlackBotToken)
@@ -164,6 +167,9 @@ func telegramOptsWith(hc *http.Client) []telegram.Option {
 func newHTTPClient(cfg config.Config, warn func(msg string)) (*http.Client, error) {
 	path, src, explicit := httpx.ResolveCABundle(cfg.General.CABundle, os.Getenv)
 	timeout := cfg.General.HTTPTimeout.D()
+	if refused := httpx.CABundleRefused(cfg.General.CABundle, os.Getenv); refused != "" && warn != nil {
+		warn(fmt.Sprintf("ignoring CA bundle %s inside the project; using the system trust store", refused))
+	}
 	hc, err := httpx.NewClient(path, timeout)
 	if err != nil && !explicit && path != "" {
 		if warn != nil {

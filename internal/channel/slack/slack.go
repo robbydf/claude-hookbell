@@ -13,10 +13,12 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/httpx"
 	"github.com/robbydf/claude-hookbell/internal/logx"
 )
 
@@ -53,7 +55,7 @@ func newConfig(opts []Option) config {
 		o(&c)
 	}
 	if c.client == nil {
-		c.client = &http.Client{Timeout: 15 * time.Second}
+		c.client = &http.Client{Timeout: 15 * time.Second, CheckRedirect: httpx.NoRedirect}
 	}
 	return c
 }
@@ -99,7 +101,7 @@ func (a *API) call(ctx context.Context, method string, payload any) (map[string]
 	}
 	hc := a.HTTP
 	if hc == nil {
-		hc = &http.Client{Timeout: 15 * time.Second}
+		hc = &http.Client{Timeout: 15 * time.Second, CheckRedirect: httpx.NoRedirect}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -289,7 +291,36 @@ var escaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 // esc sanitizes (see channel.Sanitize), applies Slack's escaping of & < > and
 // defuses code fences.
 func esc(s string) string {
-	return strings.ReplaceAll(escaper.Replace(channel.Sanitize(s)), "```", "ˋˋˋ")
+	return defuse(strings.ReplaceAll(escaper.Replace(channel.Sanitize(s)), "```", "ˋˋˋ"))
+}
+
+// defuse replaces mrkdwn formatting characters with look-alikes so text from
+// Claude or the repository cannot bold, italicise, strike or code-format the
+// message. Slack has no escape for them. * ~ and ` are always replaced; _ only
+// where Slack could read it as a marker (not inside snake_case words).
+func defuse(s string) string {
+	if !strings.ContainsAny(s, "*~`_") {
+		return s
+	}
+	rs := []rune(s)
+	alnum := func(i int) bool {
+		return i >= 0 && i < len(rs) && (unicode.IsLetter(rs[i]) || unicode.IsDigit(rs[i]))
+	}
+	for i, r := range rs {
+		switch r {
+		case '*':
+			rs[i] = '∗'
+		case '~':
+			rs[i] = '∼'
+		case '`':
+			rs[i] = 'ˋ'
+		case '_':
+			if !(alnum(i-1) && alnum(i+1)) {
+				rs[i] = '＿'
+			}
+		}
+	}
+	return string(rs)
 }
 
 // textLimit keeps the section text under Slack's 3000-character cap.

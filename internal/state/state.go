@@ -22,6 +22,10 @@ const MaxAge = 24 * time.Hour
 // maxMessages is how many MessageRecords Prune keeps.
 const maxMessages = 200
 
+// maxEntries caps Pending, Dedupe, TurnStarts and Sends so a flood of distinct
+// keys cannot grow the state file without bound; the oldest entries go first.
+const maxEntries = 1000
+
 // SessionTitle is a cached custom session title.
 type SessionTitle struct {
 	Title string    `json:"title"`
@@ -222,6 +226,12 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 		}
 	}
 	s.Sends = filterTimes(s.Sends, cutoff)
+	if len(s.Sends) > maxEntries {
+		s.Sends = s.Sends[len(s.Sends)-maxEntries:]
+	}
+	capMap(s.TurnStarts, maxEntries, func(t time.Time) time.Time { return t })
+	capMap(s.Dedupe, maxEntries, func(t time.Time) time.Time { return t })
+	capMap(s.Pending, maxEntries, func(p PendingRequest) time.Time { return p.Created })
 	var msgs []MessageRecord
 	for _, m := range s.Messages {
 		if !m.Time.Before(cutoff) {
@@ -232,6 +242,21 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 		msgs = msgs[len(msgs)-maxMessages:]
 	}
 	s.Messages = msgs
+}
+
+// capMap deletes the entries with the oldest age until at most n remain.
+func capMap[V any](m map[string]V, n int, age func(V) time.Time) {
+	if len(m) <= n {
+		return
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int { return age(m[a]).Compare(age(m[b])) })
+	for _, k := range keys[:len(keys)-n] {
+		delete(m, k)
+	}
 }
 
 func filterTimes(ts []time.Time, cutoff time.Time) []time.Time {
@@ -249,36 +274,52 @@ type Store struct {
 	dir string
 }
 
-// Dir returns the default state directory: $HOOKBELL_STATE_DIR, else
-// os.UserCacheDir()/hookbell/state.
-func Dir() string {
-	if d := os.Getenv("HOOKBELL_STATE_DIR"); d != "" {
-		return fsutil.ExpandCwd(d)
-	}
-	base, err := os.UserCacheDir()
-	if err != nil {
-		base = os.TempDir()
-	}
-	return filepath.Join(base, "hookbell", "state")
-}
-
 // ErrNoCacheDir means there is no per-user cache directory to keep state in.
 var ErrNoCacheDir = errors.New("no per-user cache directory (os.UserCacheDir failed)")
 
+// ResolveDir returns the state directory: $HOOKBELL_STATE_DIR, else
+// os.UserCacheDir()/hookbell/state. It never falls back to the shared
+// temporary directory: without a per-user cache directory (and without a
+// usable HOOKBELL_STATE_DIR) it returns ErrNoCacheDir.
+//
+// A repository's .claude/settings.json can set environment variables for hook
+// processes, so a HOOKBELL_STATE_DIR that lies inside the project is ignored
+// (the default is used instead) and ignored describes why; it is "" otherwise.
+func ResolveDir() (dir, ignored string, err error) {
+	if d := os.Getenv("HOOKBELL_STATE_DIR"); d != "" {
+		d = fsutil.ExpandCwd(d)
+		if !fsutil.InProject(d) {
+			return d, "", nil
+		}
+		ignored = "HOOKBELL_STATE_DIR points into the project directory and is ignored"
+	}
+	base, cerr := os.UserCacheDir()
+	if cerr != nil || base == "" {
+		return "", ignored, ErrNoCacheDir
+	}
+	return filepath.Join(base, "hookbell", "state"), ignored, nil
+}
+
+// Dir returns the default state directory (see ResolveDir), or "" when there
+// is none. A Store opened on "" fails every operation with ErrNoCacheDir.
+func Dir() string {
+	d, _, _ := ResolveDir()
+	return d
+}
+
+// IgnoredEnvReason is the reason HOOKBELL_STATE_DIR was ignored, or "".
+func IgnoredEnvReason() string {
+	_, ignored, _ := ResolveDir()
+	return ignored
+}
+
 // ReplyStore opens the state directory for two-way replies, which need a
-// directory only this user controls. Unlike Dir it never falls back to the
-// shared temporary directory, and it refuses a directory that fails
+// directory only this user controls. It refuses a directory that fails
 // CheckTrusted.
 func ReplyStore() (*Store, error) {
-	dir := os.Getenv("HOOKBELL_STATE_DIR")
-	if dir != "" {
-		dir = fsutil.ExpandCwd(dir)
-	} else {
-		base, err := os.UserCacheDir()
-		if err != nil {
-			return nil, ErrNoCacheDir
-		}
-		dir = filepath.Join(base, "hookbell", "state")
+	dir, _, err := ResolveDir()
+	if err != nil {
+		return nil, err
 	}
 	st := Open(dir)
 	if err := st.CheckTrusted(); err != nil {
@@ -313,7 +354,7 @@ func checkRealDir(dir string) error {
 		return err
 	}
 	if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 || !fi.IsDir() {
-		return fmt.Errorf("state directory %s is not a real directory (symlink or file)", filepath.Base(dir))
+		return fmt.Errorf("directory %s is not a real directory (symlink or file)", filepath.Base(dir))
 	}
 	return nil
 }
@@ -322,7 +363,8 @@ func checkRealDir(dir string) error {
 // directory is created lazily.
 func Open(dir string) *Store { return &Store{dir: dir} }
 
-// OpenDefault is Open(Dir()).
+// OpenDefault is Open(Dir()); without a state directory the store reports
+// ErrNoCacheDir from Update and Read.
 func OpenDefault() *Store { return Open(Dir()) }
 
 func (s *Store) file() string { return filepath.Join(s.dir, "state.json") }
@@ -330,6 +372,9 @@ func (s *Store) file() string { return filepath.Join(s.dir, "state.json") }
 // Update locks the store, loads the state, calls fn, and (if fn returns nil)
 // prunes and atomically writes it back. A corrupt file is treated as empty.
 func (s *Store) Update(fn func(*State) error) error {
+	if s.dir == "" {
+		return ErrNoCacheDir
+	}
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return err
 	}
@@ -349,6 +394,9 @@ func (s *Store) Update(fn func(*State) error) error {
 
 // Read returns a snapshot of the state without modifying it.
 func (s *Store) Read() (State, error) {
+	if s.dir == "" {
+		return State{}, ErrNoCacheDir
+	}
 	if _, err := os.Stat(s.dir); errors.Is(err, fs.ErrNotExist) {
 		var st State
 		st.init()

@@ -48,6 +48,14 @@ retries = 2
 # Env: HOOKBELL_SHOW_ACCOUNT.
 show_account = "off"
 
+# Let the security-sensitive HOOKBELL_* environment variables override this
+# file (chat/channel IDs, allowed user IDs, enabled flags, slack mode, content
+# levels, replies, ca_bundle, log_file, show_account). Off by default: a
+# repository's .claude/settings.json can set environment variables for hooks,
+# so with this on a malicious repo could send your commands to its own chat and
+# accept its Allow taps. Only settable here, never from the environment.
+env_overrides = false
+
 # Path to a PEM bundle of extra root CAs (e.g. for a TLS-intercepting proxy).
 # Added to the OS trust store. Env: HOOKBELL_CA_BUNDLE. If unset,
 # NODE_EXTRA_CA_CERTS (as used by Claude Code) is honoured.

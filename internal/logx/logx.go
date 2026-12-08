@@ -27,11 +27,13 @@ type Logger struct {
 	mu    sync.Mutex
 }
 
-// DefaultPath returns os.UserCacheDir()/hookbell/hookbell.log.
+// DefaultPath returns os.UserCacheDir()/hookbell/hookbell.log, or "" when
+// there is no per-user cache directory (the shared temporary directory is
+// never used; a Logger with no path discards everything).
 func DefaultPath() string {
 	base, err := os.UserCacheDir()
-	if err != nil {
-		base = os.TempDir()
+	if err != nil || base == "" {
+		return ""
 	}
 	return filepath.Join(base, "hookbell", "hookbell.log")
 }
@@ -91,11 +93,20 @@ func (l *Logger) log(level, msg string, kv []any) {
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
+	dir := filepath.Dir(l.path)
+	// MkdirAll with 0700 only affects directories it creates; an existing
+	// directory keeps its mode, so nothing is loosened.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
+	if def := DefaultPath(); def != "" && dir == filepath.Dir(def) {
+		// Our own cache directory: it must be a private real directory.
+		if err := tightenDir(dir); err != nil {
+			return
+		}
+	}
 	l.rotate()
-	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := openLog(l.path)
 	if err != nil {
 		return
 	}
@@ -105,9 +116,17 @@ func (l *Logger) log(level, msg string, kv []any) {
 
 // rotate moves an oversized log to <path>.1, replacing any older backup.
 // Another process may race us; losing a few lines is acceptable.
+//
+// Rotation is refused when the log or its backup exists and is not a regular
+// file (a symlink, for instance): the log then simply keeps growing and
+// appends continue (a symlinked log itself is refused by openLog, so nothing
+// is written through it). Nothing is ever removed or renamed over a link.
 func (l *Logger) rotate() {
-	st, err := os.Stat(l.path)
-	if err != nil || st.Size() < MaxSize {
+	st, err := os.Lstat(l.path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() < MaxSize {
+		return
+	}
+	if bk, err := os.Lstat(l.path + ".1"); err == nil && !bk.Mode().IsRegular() {
 		return
 	}
 	_ = os.Remove(l.path + ".1") // Windows cannot rename over an existing file
