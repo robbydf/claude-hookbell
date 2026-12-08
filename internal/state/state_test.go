@@ -231,3 +231,61 @@ func TestOldPendingJSONAndAnswerAllowed(t *testing.T) {
 		t.Error("slack answer without slack message allowed")
 	}
 }
+
+func TestHoldRecordLive(t *testing.T) {
+	now := time.Now()
+	h := HoldRecord{Start: now.Add(-9 * time.Minute), Held: true}
+	if !h.Live(10*time.Minute, now) {
+		t.Error("inside the timeout must be live")
+	}
+	if h.Live(8*time.Minute, now) {
+		t.Error("past timeout+grace must be dead")
+	}
+	if (HoldRecord{Start: now}).Live(time.Hour, now) {
+		t.Error("a record that never started holding is not live")
+	}
+}
+
+func TestToolDoneCapAndHeldSession(t *testing.T) {
+	var s State
+	s.init()
+	now := time.Now()
+	for i := 0; i < 40; i++ {
+		s.AddToolDone("a", "Read", now.Add(time.Duration(i)*time.Second))
+	}
+	if n := len(s.ToolDone["a"]); n != maxToolDone {
+		t.Errorf("ToolDone = %d, want %d", n, maxToolDone)
+	}
+	s.Holding[HoldKey("a", "permission")] = HoldRecord{Start: now, Held: true}
+	s.Holding[HoldKey("ab", "permission")] = HoldRecord{Start: now, Held: true}
+	if !s.HeldSession("a", time.Minute, now) || s.HeldSession("b", time.Minute, now) {
+		t.Error("HeldSession must match the exact session id")
+	}
+	if s.LiveHolds(time.Minute, now) != 2 || s.LiveHolds(time.Minute, now.Add(time.Hour)) != 0 {
+		t.Error("LiveHolds")
+	}
+}
+
+func TestPruneHoldSignals(t *testing.T) {
+	var s State
+	s.init()
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	s.LastFinished["old"], s.LastFinished["new"] = old, now
+	s.LastAlert["old"] = AlertRecord{Time: old, Kind: "idle"}
+	s.LastAlert["new"] = AlertRecord{Time: now, Kind: "idle"}
+	s.ToolDone["old"] = []ToolDoneRecord{{Time: old, Tool: "x"}}
+	s.ToolDone["mixed"] = []ToolDoneRecord{{Time: old, Tool: "x"}, {Time: now, Tool: "y"}}
+	s.Holding["dead"] = HoldRecord{Start: now.Add(-2 * time.Hour), Held: true}
+	s.Holding["live"] = HoldRecord{Start: now, Held: true}
+	s.Prune(now, MaxAge)
+	if len(s.LastFinished) != 1 || len(s.LastAlert) != 1 {
+		t.Errorf("old signals kept: %+v %+v", s.LastFinished, s.LastAlert)
+	}
+	if _, ok := s.ToolDone["old"]; ok || len(s.ToolDone["mixed"]) != 1 {
+		t.Errorf("ToolDone: %+v", s.ToolDone)
+	}
+	if _, ok := s.Holding["dead"]; ok || len(s.Holding) != 1 {
+		t.Errorf("Holding: %+v", s.Holding)
+	}
+}

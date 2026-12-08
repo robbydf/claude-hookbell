@@ -41,6 +41,7 @@ How the race with the terminal works:
 - Nobody answers within `replies.timeout`: the message is edited ("⌛ Timed out — answer in terminal") and hookbell makes no decision, so the terminal dialog keeps waiting. **hookbell never allows anything on a timeout.**
 - Nothing is printed on any error (Telegram down, bad config, rate limit, you are at the keyboard with `only_when_away`), so the terminal dialog is simply the only way to answer.
 - Several sessions can wait at once. Whichever waiting hook currently holds a lock file in the state directory long-polls Telegram for all of them and hands over when it finishes; the poll offset is kept in the state file (together with the ID of the bot it belongs to, so switching bots starts afresh) so no tap is lost or replayed.
+- With `noise.only_when_away` and `noise.hold_while_active_timeout` (default `10m`), a request made while you are at the keyboard is held by the `respond` hook, which keeps checking and sends the buttons once you go away. A terminal answer (or the turn moving on) ends the hold. The terminal dialog stays live the whole time, and the request never outlives the hook's one-hour timeout.
 - `noise.only_when_away` and the rate limit apply as for alerts; the dedupe window and minimum task duration do not, because a request blocks Claude.
 
 Security:

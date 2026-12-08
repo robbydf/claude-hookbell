@@ -31,6 +31,7 @@ Set `HOOKBELL_CONFIG` to use another path; a path inside the project directory i
 | `noise.hold_finished_while_background` | `HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND` | `true` | Skip `finished` while background subagents or shells are still running; the Done comes when the agent finishes after they complete |
 | `noise.only_when_away` | `HOOKBELL_ONLY_WHEN_AWAY` | `true` | Send only if you are idle |
 | `noise.away_idle_threshold` | `HOOKBELL_AWAY_IDLE_THRESHOLD` | `2m` | Idle time required |
+| `noise.hold_while_active_timeout` | `HOOKBELL_HOLD_WHILE_ACTIVE_TIMEOUT` | `10m` | Hold an alert that was suppressed only because you were active, and send it once you go away; `0` turns holding off, maximum `55m`. See [Holding alerts](#holding-alerts-while-you-are-active) |
 | `channels.slack.enabled` | `HOOKBELL_SLACK_ENABLED` | `false` | |
 | `channels.slack.mode` | `HOOKBELL_SLACK_MODE` | `bot` | `bot` or `webhook` |
 | `channels.slack.channel` | `HOOKBELL_SLACK_CHANNEL` | none | Bot mode: DM or channel ID |
@@ -84,6 +85,22 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 | Linux, Wayland or headless | unknown, so alerts are always sent |
 
 `hookbell doctor` shows the active method and the current idle time. Set `only_when_away = false` to always send.
+
+### Holding alerts while you are active
+
+The idle check normally runs once, when the alert fires. With `noise.hold_while_active_timeout` above `0` (default `10m`), an alert that is suppressed only because you were active is **held**: hookbell keeps checking every 5 seconds and sends the alert once you have been idle for `away_idle_threshold`. If you walk away from an unanswered question, you still get the phone alert.
+
+A held alert is dropped instead of sent when it has gone stale:
+
+- you sent a new prompt, or the turn finished;
+- a newer prompt of another kind (permission, question, plan) arrived for the same session;
+- the prompt was answered: a tool call of the same tool finished (for permission requests, questions and plans);
+- a held Waiting (`idle`) alert is dropped when the Done of the same turn was sent or is held;
+- the hold timeout passed. These drops are logged at info level (`hold-timeout`) so you can see why no alert arrived.
+
+Dedupe and the rate limit are applied when the alert is actually sent, not while it is held. A late alert shows `Held: 3m (you were active)` when it was held longer than `away_idle_threshold`. Set the timeout to `0` for the old behaviour: one check when the alert fires.
+
+With [Replies](replies.md) on, the `respond` hook holds in the same way, with Allow/Deny buttons sent when you go away. The hold is limited so that at least `min(replies.timeout, 5m)` of the hook's own one-hour timeout is left for the reply.
 
 ## Secrets
 

@@ -783,3 +783,60 @@ func TestPanicInDispatcherDoesNotEscape(t *testing.T) {
 		t.Errorf("panic not logged:\n%s", e.logText())
 	}
 }
+
+// A hold placeholder (an unresolved request without a message, written while
+// respond holds a request for an active user) must not be answerable from the
+// phone, and the existing terminal paths must resolve it.
+func TestHoldPlaceholderIsInertAndResolvable(t *testing.T) {
+	newPlaceholder := func(e *env) {
+		err := e.store.Update(func(s *state.State) error {
+			s.Pending["hold01"] = state.PendingRequest{ID: "hold01", SessionID: "sess-h", Kind: "permission",
+				Tool: "Bash", InputHash: "h", Created: time.Now(), Expires: time.Now().Add(time.Hour)}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := newEnv(t)
+	newPlaceholder(e)
+	// A tap naming the placeholder's ID from the right user and chat, for any
+	// message, is refused and edits nothing.
+	for _, msg := range []int64{0, 7} {
+		got := e.disp.Handle(context.Background(), telegram.Callback{ID: "cb", FromID: testUser, Data: "hb:hold01:a",
+			ChatID: testChat, MessageID: msg, HasMessage: true})
+		if got {
+			t.Errorf("msg %d: placeholder accepted a tap", msg)
+		}
+	}
+	if p := e.pending(t, "hold01"); p.Answer != nil || p.Resolved != "" {
+		t.Errorf("placeholder changed by taps: %+v", p)
+	}
+	if e.f.count("editMessageText") != 0 {
+		t.Error("message edited for a placeholder")
+	}
+
+	// tool-done path.
+	var id string
+	var ok bool
+	if err := e.store.Update(func(s *state.State) error {
+		id, ok = MarkTerminal(s, "sess-h", "Bash", "h", time.Now())
+		return nil
+	}); err != nil || !ok || id != "hold01" {
+		t.Fatalf("MarkTerminal: %v %v %v", id, ok, err)
+	}
+	if e.pending(t, "hold01").Resolved != state.ResolvedTerminal {
+		t.Error("placeholder not resolved by tool-done")
+	}
+
+	// finished / turn-start path.
+	e2 := newEnv(t)
+	newPlaceholder(e2)
+	var ids []string
+	if err := e2.store.Update(func(s *state.State) error {
+		ids = ResolveSession(s, "sess-h", time.Now())
+		return nil
+	}); err != nil || len(ids) != 1 {
+		t.Fatalf("ResolveSession: %v %v", ids, err)
+	}
+}

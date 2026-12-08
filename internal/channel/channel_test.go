@@ -216,3 +216,20 @@ func TestFieldsHeaderIsOneLine(t *testing.T) {
 		t.Errorf("preview: %q", r.Preview)
 	}
 }
+
+func TestHeldText(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		20 * time.Second: "20s", 90 * time.Second: "2m", 3 * time.Minute: "3m", 42*time.Minute + 10*time.Second: "42m",
+	} {
+		if got := HeldText(d); got != want {
+			t.Errorf("HeldText(%s) = %q, want %q", d, got, want)
+		}
+	}
+	a := event.Alert{Kind: event.KindQuestion, Project: "p", Message: "m", HeldFor: 3 * time.Minute}
+	if r := Fields(a, LevelMinimal); r.Held != "3m" {
+		t.Errorf("held is not content and shows at every level: %+v", r)
+	}
+	if r := Fields(event.Alert{Kind: event.KindQuestion}, LevelFull); r.Held != "" {
+		t.Errorf("unheld alert has Held %q", r.Held)
+	}
+}
