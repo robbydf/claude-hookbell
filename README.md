@@ -28,6 +28,7 @@ Every alert kind has a fixed prefix so you can scan a lock screen:
 
 Pick one:
 
+- On Windows, install with [Scoop](#windows): `scoop bucket add robbydf_scoop-extras https://github.com/robbydf/scoop-extras` then `scoop install robbydf_scoop-extras/claude-hookbell`.
 - Download the archive for your platform from [GitHub Releases](https://github.com/robbydf/claude-hookbell/releases) (darwin, windows, linux; amd64 and arm64; `.tar.gz`, `.zip` on Windows), verify it against `checksums.txt`, and extract `hookbell`.
 - With Go 1.26 or newer:
   ```sh
@@ -323,6 +324,12 @@ WSL and headless Linux often have no Secret Service. There, `init` cannot save t
 
 Windows is a first-class platform; everything below is PowerShell.
 
+- **Install with Scoop (easiest).** The binary is available from the [robbydf/scoop-extras](https://github.com/robbydf/scoop-extras) bucket, which puts `hookbell` on your `PATH` and updates with `scoop update`:
+  ```powershell
+  scoop bucket add robbydf_scoop-extras https://github.com/robbydf/scoop-extras
+  scoop install robbydf_scoop-extras/claude-hookbell
+  ```
+  With Scoop you can skip the manual copy and `PATH` steps below.
 - **Where to put it.** Copy `hookbell.exe` to `%LOCALAPPDATA%\Programs\hookbell` and unblock it:
   ```powershell
   $dir = "$env:LOCALAPPDATA\Programs\hookbell"
