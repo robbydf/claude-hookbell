@@ -106,7 +106,12 @@ func alertTool(log *logx.Logger, a event.Alert) string {
 // handledByRespond and the background-hold return).
 func recordAlertSignals(log *logx.Logger, st *state.Store, a event.Alert) {
 	err := st.Update(func(s *state.State) error {
-		s.LastAlert[a.SessionID] = state.AlertRecord{Time: a.Time, Kind: string(a.Kind)}
+		switch a.Kind {
+		case event.KindPermission, event.KindQuestion, event.KindPlan:
+			// Only prompts supersede held alerts (filter.Stale), so a later
+			// idle or finished alert must not overwrite the newest prompt.
+			s.LastAlert[a.SessionID] = state.AlertRecord{Time: a.Time, Kind: string(a.Kind)}
+		}
 		if a.Kind == event.KindFinished {
 			s.LastFinished[a.SessionID] = a.Time
 		}

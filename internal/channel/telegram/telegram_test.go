@@ -583,3 +583,25 @@ func TestRenderAccountLine(t *testing.T) {
 		t.Error("account line shown when empty")
 	}
 }
+
+func TestSendHeldLineNeverCostsAStrictMessageItsFit(t *testing.T) {
+	n, _ := sendCapture(t)
+	a := event.Alert{Kind: event.KindPermission, Project: "p", Message: "m", Tool: "Bash", HeldFor: 3 * time.Minute}
+	base := a
+	base.HeldFor = 0
+	_, text, err := n.SendWith(context.Background(), base, channel.LevelFull, SendOptions{Review: &Review{Content: strings.Repeat("x", 3000)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := textLimit - Len(text)
+	// Exactly at the limit without the Held line: still sent whole, no Held line.
+	_, text, err = n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{Review: &Review{Content: strings.Repeat("x", 3000+room)}})
+	if err != nil || strings.Contains(text, "Held:") {
+		t.Fatalf("err=%v held=%v: a full message must still be sent, without the line", err, strings.Contains(text, "Held:"))
+	}
+	// With room to spare the line is there.
+	_, text, err = n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{Review: &Review{Content: strings.Repeat("x", 3000)}})
+	if err != nil || !strings.Contains(text, "Held: 3m") {
+		t.Errorf("err=%v text lacks the held line: %q", err, text)
+	}
+}

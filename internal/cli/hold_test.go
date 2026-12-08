@@ -567,3 +567,63 @@ func TestRespondHoldBoundAndExpiry(t *testing.T) {
 		t.Errorf("expires = %s", got.Sub(start))
 	}
 }
+
+func TestRespondParallelHoldsKeepTheirOwnPlaceholders(t *testing.T) {
+	e := newHoldEnvX(t, 2, repliesOn)
+	tg := newReplyTG(t)
+	fastReplies(t)
+	tg.autoTap = func(d []string) string { return d[0] }
+	nested := false
+	e.onTick = func(n int) {
+		if n == 1 && !nested {
+			nested = true
+			// A second call of the same tool in the same session, while the
+			// first is held: it must not take the first one's placeholder.
+			respondRun(t, permReq("Bash", `{"command":"ls"}`))
+		}
+	}
+	respondRun(t, permReq("Bash", bashReq))
+	if tg.sentCount() != 2 {
+		t.Errorf("both held requests must be sent, got %d", tg.sentCount())
+	}
+}
+
+func TestHoldTakeoverEndToEnd(t *testing.T) {
+	e := newHoldEnv(t, 3)
+	older := e.alert(event.KindPermission, "Bash")
+	older.Alert.Message = "OLDER"
+	nested := false
+	e.onTick = func(n int) {
+		if n == 1 && !nested {
+			nested = true
+			newer := e.alert(event.KindPermission, "Bash")
+			newer.Alert.Time = older.Alert.Time.Add(time.Second)
+			newer.Alert.Message = "NEWER"
+			e.deliver(newer, true) // takes over, holds, then sends
+		}
+	}
+	e.deliver(older, true)
+	if len(e.f.slack) != 1 || !strings.Contains(e.f.slack[0], "NEWER") || strings.Contains(e.f.slack[0], "OLDER") {
+		t.Fatalf("exactly the newest alert must be sent: %v", e.f.slack)
+	}
+	st := e.read()
+	if len(st.Holding) != 0 || len(st.Sends) != 1 {
+		t.Errorf("state: holding=%+v sends=%d", st.Holding, len(st.Sends))
+	}
+	// The dedupe slot was taken when the alert was sent (release time), not at hook time.
+	if d := st.Dedupe["s1|permission"]; d.Before(e.clock.Add(-time.Minute)) {
+		t.Errorf("dedupe time %v looks like the hook time", d)
+	}
+}
+
+func TestLastAlertKeepsNewestPrompt(t *testing.T) {
+	setup(t, "")
+	t.Setenv("HOOKBELL_ONLY_WHEN_AWAY", "true")
+	t.Setenv("HOOKBELL_AWAY_IDLE_THRESHOLD", "1ms")
+	hook(t, "permission", permIn)
+	hook(t, "idle", `{"session_id":"sess-SECRETID-1","cwd":"/tmp/proj","hook_event_name":"Notification","notification_type":"idle_prompt","message":"waiting"}`)
+	st, _ := state.OpenDefault().Read()
+	if got := st.LastAlert["sess-SECRETID-1"].Kind; got != "permission" {
+		t.Errorf("LastAlert kind = %q: an idle alert must not overwrite the newest prompt", got)
+	}
+}

@@ -112,6 +112,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 			p, ok := s.Pending[holdID]
 			if !ok || p.Resolved != "" {
 				answered = true
+				delete(s.Pending, holdID)
 				return nil
 			}
 			s.Pending[holdID] = state.PendingRequest{ID: holdID, Created: now, Expires: now, Resolved: state.ResolvedExpired}
@@ -661,13 +662,9 @@ func holdRespond(ctx context.Context, cfg config.Config, log *logx.Logger, st *s
 	start := holdClock()
 	var id string
 	if err := st.Update(func(s *state.State) error {
-		// An earlier hold of this session and tool that was killed leaves its
-		// placeholder behind: it would take the tool-done of this request.
-		for k, p := range s.Pending {
-			if p.SessionID == in.SessionID && p.Tool == in.ToolName && p.ChatID == "" && p.Slack == nil && p.Resolved == "" && p.Answer == nil {
-				delete(s.Pending, k)
-			}
-		}
+		// Another live hold of the same session and tool (parallel calls) must
+		// keep its placeholder; one left by a killed hook expires on its own
+		// (tool-done ignores expired requests) and Prune removes it.
 		id = reply.ReserveID(s, start)
 		s.Pending[id] = state.PendingRequest{
 			ID: id, SessionID: in.SessionID, Kind: string(kind), Tool: in.ToolName, InputHash: hash,
