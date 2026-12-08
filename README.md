@@ -410,7 +410,7 @@ golangci-lint run
 goreleaser release --snapshot --clean   # local snapshot build
 ```
 
-CI runs vet, tests with the race detector, lint and cross-compilation for all six targets. Idle detection and keychain access avoid cgo; releases are built with `CGO_ENABLED=0`. Homebrew and Scoop publishing are stubbed and disabled until binaries are signed.
+CI runs vet, tests with the race detector, lint and cross-compilation for all six targets. Idle detection and keychain access avoid cgo; releases are built with `CGO_ENABLED=0`. Automatic Homebrew and Scoop publishing from GoReleaser is stubbed and disabled until binaries are signed; the Scoop bucket above is maintained separately and tracks new releases.
 
 Troubleshooting: run `hookbell doctor` first. It checks the config, secrets, connectivity to each channel, idle detection, installed hooks (duplicates, `disableAllHooks`, managed settings), and prints the log and state locations. If replies never arrive, `doctor` also asks Telegram whether a webhook is set on the bot: a webhook makes `getUpdates` fail with a 409 conflict, so remove it with the Bot API `deleteWebhook` method. Then read the log, with `HOOKBELL_DEBUG=1` if needed.
 
