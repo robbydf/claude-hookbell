@@ -30,7 +30,12 @@ jobs:
           cache: false
 
       # Pinned exact versions; the Go checksum database verifies the modules.
+      # cosign and syft need a newer Go than go.mod pins, so let `go install`
+      # fetch the toolchain they declare (verified by the Go checksum
+      # database). The hookbell build itself still uses go.mod's version.
       - name: Install cosign and syft
+        env:
+          GOTOOLCHAIN: auto
         run: |
           go install github.com/sigstore/cosign/v3/cmd/cosign@v3.1.6
           go install github.com/anchore/syft/cmd/syft@v1.57.2
