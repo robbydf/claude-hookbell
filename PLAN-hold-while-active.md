@@ -180,7 +180,7 @@ new network calls, no secrets in new state.
 - `internal/state/state.go`: `LastFinished`, `LastAlert`, `ToolDone`, `Holding`, init,
   prune, caps.
 - `internal/cli/hook.go` (+ tests): `deliver(..., hold)`, `waitUntilAway`, signal
-  writes, Holding marker and spawn skip, global cap.
+  writes, Holding lifecycle (child-owned), global cap (disables hold only).
 - `internal/cli/respond.go` (+ tests): in-process hold with runtime cap, `runToolDone`
   appends `ToolDone` (via `OpenDefault` when replies are off) when a held record exists; respond writes the hold placeholder.
 - `config.example.toml`, `docs/configuration.md`, `docs/limitations.md`,
