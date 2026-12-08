@@ -96,6 +96,11 @@ only_when_away = true
 # If idle time cannot be determined, the alert is sent anyway.
 away_idle_threshold = "2m"
 
+# If an alert is suppressed only because you were active, hold it and send it once you
+# have been idle for away_idle_threshold, unless you answered meanwhile. Alerts still
+# held after this long are dropped. 0 disables holding. Maximum 55m.
+hold_while_active_timeout = "10m"
+
 [channels.slack]
 # Set to true once a token or webhook URL is stored (keychain or env var).
 enabled = false

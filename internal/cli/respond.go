@@ -17,6 +17,8 @@ import (
 	"github.com/robbydf/claude-hookbell/internal/config"
 	"github.com/robbydf/claude-hookbell/internal/event"
 	"github.com/robbydf/claude-hookbell/internal/filter"
+	"github.com/robbydf/claude-hookbell/internal/idle"
+	"github.com/robbydf/claude-hookbell/internal/install"
 	"github.com/robbydf/claude-hookbell/internal/logx"
 	"github.com/robbydf/claude-hookbell/internal/reply"
 	"github.com/robbydf/claude-hookbell/internal/state"
@@ -83,15 +85,46 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		log.Debug("suppressed", "kind", string(kind), "reason", "disabled")
 		return nil
 	}
-	now := time.Now()
+	hookStart := time.Now()
+	now := hookStart
 
 	// Not away: the terminal dialog is in front of the user. Min duration and
-	// dedupe do not apply to a request that blocks Claude.
+	// dedupe do not apply to a request that blocks Claude. With holding on,
+	// wait here (the terminal dialog stays live) until the user goes away.
 	det := idleDetector()
 	d := filter.Away(ctx, cfg, det)
+	var holdID string
+	var heldFor time.Duration
+	if !d.Send && d.Reason == filter.ReasonUserActive && filter.HoldEnabled(cfg) && in.SessionID != "" {
+		d, holdID, heldFor = holdRespond(ctx, cfg, log, st, det, in, kind, hookStart)
+		if d.Send {
+			now = time.Now()
+		}
+	}
 	if !d.Send {
 		log.Debug("suppressed", "kind", string(kind), "reason", d.Reason)
 		return nil
+	}
+	if holdID != "" {
+		// Release the placeholder: from here it behaves like ReserveID's.
+		var answered bool
+		if err := st.Update(func(s *state.State) error {
+			p, ok := s.Pending[holdID]
+			if !ok || p.Resolved != "" {
+				answered = true
+				delete(s.Pending, holdID)
+				return nil
+			}
+			s.Pending[holdID] = state.PendingRequest{ID: holdID, Created: now, Expires: now, Resolved: state.ResolvedExpired}
+			return nil
+		}); err != nil {
+			log.Error("release hold", "err", err)
+			return nil
+		}
+		if answered {
+			log.Debug("suppressed", "kind", string(kind), "reason", "answered")
+			return nil
+		}
 	}
 	var rd filter.Decision
 	if err := st.Update(func(s *state.State) error {
@@ -105,11 +138,17 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	}
 	if !rd.Send {
 		log.Debug("suppressed", "kind", string(kind), "reason", rd.Reason)
+		if holdID != "" {
+			_ = st.Update(func(s *state.State) error { delete(s.Pending, holdID); return nil })
+		}
 		return nil
 	}
 
 	sctx, scancel := context.WithTimeout(ctx, deliverDeadline)
 	a := event.Build(kind, in, now)
+	if heldFor > cfg.Noise.AwayIdleThreshold.D() {
+		a.HeldFor = heldFor
+	}
 	enrichAlert(sctx, st, cfg, &a, in.TranscriptPath)
 	switch kind {
 	case event.KindPermission:
@@ -182,9 +221,11 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		}
 	}()
 
-	var id string
+	id := holdID
 	if err := st.Update(func(s *state.State) error {
-		id = reply.ReserveID(s, now)
+		if id == "" {
+			id = reply.ReserveID(s, now)
+		}
 		return nil
 	}); err != nil {
 		scancel()
@@ -233,7 +274,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 
 	req := state.PendingRequest{
 		ID: id, SessionID: in.SessionID, Kind: string(kind), Tool: in.ToolName,
-		InputHash: reply.InputHash(in.ToolInput), Created: now, Expires: now.Add(cfg.Replies.Timeout.D()),
+		InputHash: reply.InputHash(in.ToolInput), Created: now, Expires: respondExpires(cfg, hookStart, now),
 	}
 	var channels []reply.Channel
 	if tgSent.waiting() {
@@ -493,13 +534,21 @@ func resolveSession(cfg config.Config, log *logx.Logger, sessionID string, now t
 // as answered in the terminal; its respond process then cleans up. It prints
 // nothing.
 func runToolDone(cfg config.Config, log *logx.Logger, stdin io.Reader) {
-	if !cfg.RepliesActive() {
+	replies := cfg.RepliesActive()
+	hold := filter.HoldEnabled(cfg)
+	if !replies && !hold {
 		drainInput(stdin)
 		return
 	}
 	in, err := readInput(stdin)
 	if err != nil {
 		log.Error("parse hook input", "kind", kindToolDone, "err", err)
+		return
+	}
+	if hold {
+		recordToolDone(cfg, log, in)
+	}
+	if !replies {
 		return
 	}
 	var id string
@@ -518,5 +567,145 @@ func runToolDone(cfg config.Config, log *logx.Logger, stdin io.Reader) {
 	}
 	if found {
 		log.Debug("answered in terminal", "id", id, "tool", in.ToolName)
+	}
+}
+
+// recordToolDone tells held alerts that a tool call of the session finished,
+// which means a prompt about it was answered. AskUserQuestion and ExitPlanMode
+// are always recorded (rare, and an answer can land before the holder starts);
+// other tools only while some alert of the session is held, so ordinary tool
+// calls do not rewrite the state file.
+func recordToolDone(cfg config.Config, log *logx.Logger, in event.HookInput) {
+	if in.SessionID == "" || in.ToolName == "" {
+		return
+	}
+	st := state.OpenDefault()
+	always := in.ToolName == reply.ToolAskUserQuestion || in.ToolName == reply.ToolExitPlanMode
+	if !always {
+		snap, err := st.Read()
+		if err != nil || !snap.HeldSession(in.SessionID, cfg.Noise.HoldWhileActiveTimeout.D(), time.Now()) {
+			return
+		}
+	}
+	err := st.Update(func(s *state.State) error {
+		s.AddToolDone(in.SessionID, in.ToolName, time.Now())
+		return nil
+	})
+	if err != nil && !errors.Is(err, state.ErrNoCacheDir) {
+		log.Error("record tool done", "err", err)
+	}
+}
+
+// respondHookTimeout is how long Claude Code lets the PermissionRequest hook
+// run (see install.RespondTimeout).
+const respondHookTimeout = time.Duration(install.RespondTimeout) * time.Second
+
+// respondMargin is kept free at the end of the hook timeout, so the request is
+// closed (its message edited) before Claude Code kills the hook.
+const respondMargin = 60 * time.Second
+
+// respondExpires is when a request sent at now stops waiting: replies.timeout
+// from now, but never past the hook's own timeout (minus a margin).
+func respondExpires(cfg config.Config, hookStart, now time.Time) time.Time {
+	exp := now.Add(cfg.Replies.Timeout.D())
+	if limit := hookStart.Add(respondHookTimeout - respondMargin); exp.After(limit) {
+		exp = limit
+	}
+	return exp
+}
+
+// respondHoldBound is how long respond may hold a request: the configured
+// hold timeout, but short enough to leave a useful reply window
+// (min(replies.timeout, 5m)) before the hook's own timeout.
+func respondHoldBound(cfg config.Config) time.Duration {
+	window := cfg.Replies.Timeout.D()
+	if window > 5*time.Minute {
+		window = 5 * time.Minute
+	}
+	bound := cfg.Noise.HoldWhileActiveTimeout.D()
+	if max := respondHookTimeout - respondMargin - window; bound > max {
+		bound = max
+	}
+	return bound
+}
+
+// holdWaitCtx waits d, or less when ctx ends first; false means ctx ended.
+func holdWaitCtx(ctx context.Context, d time.Duration) bool {
+	if holdSleep != nil {
+		holdSleep(d)
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// holdRespond holds a permission, question or plan request while the user is
+// active. The terminal dialog stays live meanwhile; a terminal answer ends the
+// wait through ctx (SIGTERM and friends), and, for platforms without those
+// signals, through a placeholder Pending request that the tool-done,
+// finished and turn-start hooks resolve like a real one. It returns the
+// decision (Send when the user went away), the placeholder's ID (to reuse as
+// the request ID when sending) and how long it held.
+func holdRespond(ctx context.Context, cfg config.Config, log *logx.Logger, st *state.Store, det idle.Detector, in event.HookInput, kind event.Kind, hookStart time.Time) (filter.Decision, string, time.Duration) {
+	bound := respondHoldBound(cfg)
+	if bound <= 0 {
+		log.Info("not holding: replies.timeout leaves no room before the hook timeout")
+		return filter.Decision{Reason: filter.ReasonUserActive}, "", 0
+	}
+	hash := reply.InputHash(in.ToolInput)
+	start := holdClock()
+	var id string
+	if err := st.Update(func(s *state.State) error {
+		// Another live hold of the same session and tool (parallel calls) must
+		// keep its placeholder; one left by a killed hook expires on its own
+		// (tool-done ignores expired requests) and Prune removes it.
+		id = reply.ReserveID(s, start)
+		s.Pending[id] = state.PendingRequest{
+			ID: id, SessionID: in.SessionID, Kind: string(kind), Tool: in.ToolName, InputHash: hash,
+			Created: start, Expires: start.Add(bound + respondMargin),
+		}
+		return nil
+	}); err != nil {
+		log.Debug("not holding", "err", err)
+		return filter.Decision{Reason: filter.ReasonUserActive}, "", 0
+	}
+	drop := func() { _ = st.Update(func(s *state.State) error { delete(s.Pending, id); return nil }) }
+	log.Debug("held", "kind", string(kind), "bound", bound.String())
+
+	deadline := start.Add(bound)
+	for {
+		if !holdWaitCtx(ctx, holdPoll) {
+			drop()
+			return filter.Decision{Reason: "terminal"}, "", 0
+		}
+		now := holdClock()
+		if !now.Before(deadline) {
+			log.Info("hold-timeout: alert dropped, you were active the whole time", "kind", string(kind), "timeout", bound.String())
+			drop()
+			return filter.Decision{Reason: "hold-timeout"}, "", 0
+		}
+		snap, err := st.Read()
+		if err != nil {
+			log.Error("read state while holding", "err", err)
+			drop()
+			return filter.Decision{Reason: "hold-state"}, "", 0
+		}
+		if p, ok := snap.Pending[id]; !ok || p.Resolved != "" {
+			// The terminal answered (tool-done), or the session moved on.
+			drop()
+			return filter.Decision{Reason: "answered"}, "", 0
+		}
+		pctx, cancel := context.WithTimeout(ctx, holdProbeTimeout)
+		d := filter.Away(pctx, cfg, det)
+		cancel()
+		if d.Send {
+			return d, id, now.Sub(start)
+		}
 	}
 }

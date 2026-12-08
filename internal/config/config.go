@@ -135,6 +135,10 @@ type Replies struct {
 const (
 	MinRepliesTimeout = 30 * time.Second
 	MaxRepliesTimeout = 55 * time.Minute
+	// DefaultHoldWhileActive and MaxHoldWhileActive bound
+	// noise.hold_while_active_timeout.
+	DefaultHoldWhileActive = 10 * time.Minute
+	MaxHoldWhileActive     = 55 * time.Minute
 )
 
 // Bounds and default of general.retries.
@@ -198,6 +202,10 @@ type Noise struct {
 	// HoldFinishedWhileBackground skips "finished" when the turn ended with
 	// background subagents or shells still running.
 	HoldFinishedWhileBackground bool `toml:"hold_finished_while_background"`
+	// HoldWhileActiveTimeout is how long an alert that was suppressed only
+	// because the user was active is held, waiting for the user to go away.
+	// 0 disables holding.
+	HoldWhileActiveTimeout Duration `toml:"hold_while_active_timeout"`
 }
 
 // Channels groups per-channel settings.
@@ -374,6 +382,7 @@ func Defaults() Config {
 			AwayIdleThreshold: Duration(2 * time.Minute),
 
 			HoldFinishedWhileBackground: true,
+			HoldWhileActiveTimeout:      Duration(DefaultHoldWhileActive),
 		},
 		Channels: Channels{
 			Slack: Slack{Mode: "bot"},
@@ -655,6 +664,9 @@ func (c Config) validate(skipCA bool) error {
 	if c.Noise.MinTaskDuration < 0 || c.Noise.DedupeWindow < 0 || c.Noise.AwayIdleThreshold < 0 {
 		return errors.New("noise durations must not be negative")
 	}
+	if t := c.Noise.HoldWhileActiveTimeout.D(); t < 0 || t > MaxHoldWhileActive {
+		return fmt.Errorf("noise.hold_while_active_timeout %s: want between 0 and 55m", t)
+	}
 	if c.Noise.RateLimit.Count < 0 || c.Noise.RateLimit.Window <= 0 {
 		return errors.New("noise.rate_limit must be N/duration with a positive window")
 	}
@@ -775,6 +787,7 @@ func applyEnv(c *Config, env func(string) string) (ignored []string, _ error) {
 	dur("HOOKBELL_MIN_TASK_DURATION", &c.Noise.MinTaskDuration)
 	dur("HOOKBELL_DEDUPE_WINDOW", &c.Noise.DedupeWindow)
 	dur("HOOKBELL_AWAY_IDLE_THRESHOLD", &c.Noise.AwayIdleThreshold)
+	dur("HOOKBELL_HOLD_WHILE_ACTIVE_TIMEOUT", &c.Noise.HoldWhileActiveTimeout)
 	boolean("HOOKBELL_ONLY_WHEN_AWAY", &c.Noise.OnlyWhenAway)
 	boolean("HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND", &c.Noise.HoldFinishedWhileBackground)
 	if v := env("HOOKBELL_RATE_LIMIT"); v != "" {

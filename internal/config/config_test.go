@@ -822,3 +822,27 @@ func TestConfigPathInsideProjectRefused(t *testing.T) {
 		t.Errorf("outside refused: %q %q", p, w)
 	}
 }
+
+func TestHoldWhileActiveTimeout(t *testing.T) {
+	cfg, err := LoadFrom(filepath.Join(t.TempDir(), "nope.toml"), envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Noise.HoldWhileActiveTimeout.D(); got != DefaultHoldWhileActive {
+		t.Errorf("default = %s, want %s", got, DefaultHoldWhileActive)
+	}
+	p := trustTOML(t, "[noise]\nhold_while_active_timeout = \"3m\"\n")
+	cfg, err = LoadFrom(p, envMap(nil))
+	if err != nil || cfg.Noise.HoldWhileActiveTimeout.D() != 3*time.Minute {
+		t.Fatalf("toml: %v %v", cfg.Noise.HoldWhileActiveTimeout, err)
+	}
+	cfg, err = LoadFrom(p, envMap(map[string]string{"HOOKBELL_HOLD_WHILE_ACTIVE_TIMEOUT": "0"}))
+	if err != nil || cfg.Noise.HoldWhileActiveTimeout.D() != 0 {
+		t.Fatalf("env 0 disables: %v %v", cfg.Noise.HoldWhileActiveTimeout, err)
+	}
+	for _, v := range []string{"-1m", "56m", "soon"} {
+		if _, err := LoadFrom(p, envMap(map[string]string{"HOOKBELL_HOLD_WHILE_ACTIVE_TIMEOUT": v})); err == nil {
+			t.Errorf("%q: want error", v)
+		}
+	}
+}

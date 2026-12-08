@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/robbydf/claude-hookbell/internal/event"
@@ -75,6 +76,7 @@ type Rendered struct {
 	Project     string
 	Branch      string
 	SessionName string
+	Held        string // how long the alert was held while you were active, empty if not worth showing
 	Account     string // summary and full, only when show_account is on
 	Message     string // summary and full
 	Tool        string // summary and full
@@ -94,6 +96,9 @@ func Fields(a event.Alert, lvl Level) Rendered {
 		Project:     OneLine(a.Project, 0),
 		Branch:      OneLine(a.Branch, 0),
 		SessionName: OneLine(a.SessionName, 0),
+	}
+	if a.HeldFor > 0 {
+		r.Held = HeldText(a.HeldFor)
 	}
 	if lvl == LevelSummary || lvl == LevelFull {
 		r.Account = OneLine(a.Account, 100)
@@ -282,4 +287,13 @@ func PaddedLines(s string) (reason string, bad bool) {
 		}
 	}
 	return "", false
+}
+
+// HeldText formats how long an alert was held, rounded to whole seconds under a
+// minute and to whole minutes above it.
+func HeldText(d time.Duration) string {
+	if d < time.Minute {
+		return d.Round(time.Second).String()
+	}
+	return fmt.Sprintf("%dm", int(d.Round(time.Minute)/time.Minute))
 }

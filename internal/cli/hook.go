@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"github.com/robbydf/claude-hookbell/internal/event"
 	"github.com/robbydf/claude-hookbell/internal/filter"
 	"github.com/robbydf/claude-hookbell/internal/fsutil"
+	"github.com/robbydf/claude-hookbell/internal/idle"
 	"github.com/robbydf/claude-hookbell/internal/logx"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
@@ -29,6 +33,15 @@ const (
 	// gitTimeout bounds the project/branch lookup. It runs only in the
 	// detached child, so it can be generous (slow disks, WSL, AV scanners).
 	gitTimeout = 1500 * time.Millisecond
+
+	// holdPoll is how often a held alert re-checks idle time and staleness.
+	holdPoll = 5 * time.Second
+	// holdProbeTimeout bounds one idle probe, so a hung probe cannot eat the
+	// whole hold.
+	holdProbeTimeout = 10 * time.Second
+	// maxLiveHolds caps concurrent holders (state.Holding records). Beyond it
+	// an alert gets one away check, as without holding.
+	maxLiveHolds = 20
 )
 
 // retrySleep and retryJitter are test seams for the delivery retry timing; nil
@@ -38,10 +51,75 @@ var (
 	retryJitter func() time.Duration
 )
 
+// holdSleep and holdNow are test seams for holding an alert while the user is
+// active; nil means a real timer and the real clock.
+var (
+	holdSleep func(d time.Duration)
+	holdNow   func() time.Time
+)
+
+func holdClock() time.Time {
+	if holdNow != nil {
+		return holdNow()
+	}
+	return time.Now()
+}
+
+func holdWait(d time.Duration) {
+	if holdSleep != nil {
+		holdSleep(d)
+		return
+	}
+	time.Sleep(d)
+}
+
 // spool is the on-disk hand-off from the hook parent to the detached child.
 type spool struct {
 	Alert          event.Alert `json:"alert"`
 	TranscriptPath string      `json:"transcript_path,omitempty"`
+	// Tool is the tool the alert is about, used to match a finished tool call
+	// to a held alert. Empty when unknown.
+	Tool string `json:"tool,omitempty"`
+}
+
+// permissionMessage matches the Notification text of a permission prompt.
+var permissionMessage = regexp.MustCompile(`^Claude needs your permission to use (.+)$`)
+
+// alertTool returns the tool a held alert is about: the tool of a PreToolUse
+// question or plan, or the tool named in a permission_prompt Notification.
+func alertTool(log *logx.Logger, a event.Alert) string {
+	if a.Tool != "" {
+		return a.Tool
+	}
+	if a.Kind != event.KindPermission {
+		return ""
+	}
+	if m := permissionMessage.FindStringSubmatch(strings.TrimSpace(a.Message)); m != nil {
+		return strings.TrimSpace(m[1])
+	}
+	log.Debug("permission message did not match, any finished tool will cancel a hold")
+	return ""
+}
+
+// recordAlertSignals notes a handled alert for the staleness checks of held
+// alerts of the same session. Call it only for alerts this hook owns (after
+// handledByRespond and the background-hold return).
+func recordAlertSignals(log *logx.Logger, st *state.Store, a event.Alert) {
+	err := st.Update(func(s *state.State) error {
+		switch a.Kind {
+		case event.KindPermission, event.KindQuestion, event.KindPlan:
+			// Only prompts supersede held alerts (filter.Stale), so a later
+			// idle or finished alert must not overwrite the newest prompt.
+			s.LastAlert[a.SessionID] = state.AlertRecord{Time: a.Time, Kind: string(a.Kind)}
+		}
+		if a.Kind == event.KindFinished {
+			s.LastFinished[a.SessionID] = a.Time
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, state.ErrNoCacheDir) {
+		log.Error("record alert signals", "err", err)
+	}
 }
 
 // runHook is the hot path. It always returns 0 and never writes to stderr.
@@ -159,6 +237,9 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 		return
 	}
 	a := event.Build(event.Kind(kind), in, now)
+	if filter.HoldEnabled(cfg) && a.SessionID != "" {
+		recordAlertSignals(log, st, a)
+	}
 	snap, err := st.Read()
 	if errors.Is(err, state.ErrNoCacheDir) {
 		// No private state directory: alerts still go out, without dedupe,
@@ -174,16 +255,18 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 		log.Debug("suppressed", "kind", kind, "reason", d.Reason)
 		return
 	}
-	sp := spool{Alert: a, TranscriptPath: in.TranscriptPath}
+	sp := spool{Alert: a, TranscriptPath: in.TranscriptPath, Tool: alertTool(log, a)}
+	// The synchronous paths below run inside this hook process, which Claude
+	// Code kills after its timeout, so they never hold an alert.
 	if os.Getenv("HOOKBELL_NO_DETACH") == "1" {
-		deliver(cfg, log, sp)
+		deliver(cfg, log, sp, false)
 		return
 	}
 	if err := spawnDeliver(sp); err != nil {
 		if errors.Is(err, errSpoolUnavailable) {
 			// No trusted spool: deliver in this process rather than lose it.
 			log.Error("spool unavailable, delivering synchronously", "err", err)
-			deliver(cfg, log, sp)
+			deliver(cfg, log, sp, false)
 			return
 		}
 		log.Error("spawn delivery", "err", err)
@@ -411,7 +494,7 @@ func deliverFromFile(cfg config.Config, log *logx.Logger, path string) {
 		log.Error("decode spool file", "err", err)
 		return
 	}
-	deliver(cfg, log, sp)
+	deliver(cfg, log, sp, true)
 }
 
 // readSpoolFile reads a spool file without following a symlink, requiring a
@@ -425,12 +508,10 @@ func readSpoolFile(path string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, 8<<20))
 }
 
-// deliver completes an alert: enrich, away check, record, send, persist refs.
-func deliver(cfg config.Config, log *logx.Logger, sp spool) {
-	ctx, cancel := context.WithTimeout(context.Background(), deliverDeadline)
-	defer cancel()
+// deliver completes an alert: away check (holding the alert while the user is
+// active, when hold is set), enrich, record, send, persist refs.
+func deliver(cfg config.Config, log *logx.Logger, sp spool, hold bool) {
 	a := sp.Alert
-	now := time.Now()
 	st := state.OpenDefault()
 	names := enabledChannels(cfg)
 	if len(names) == 0 {
@@ -439,14 +520,32 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool) {
 	}
 
 	det := idleDetector()
-	d := filter.Away(ctx, cfg, det)
+	d := probeAway(cfg, det)
+	var heldFor time.Duration
+	if !d.Send && d.Reason == filter.ReasonUserActive && hold && filter.HoldEnabled(cfg) && a.SessionID != "" {
+		var release func()
+		d, heldFor, release = holdAlert(cfg, log, st, det, sp)
+		defer release()
+	}
 	if !d.Send {
 		log.Debug("suppressed", "kind", string(a.Kind), "reason", d.Reason)
 		return
 	}
+	if heldFor > 0 {
+		log.Debug("released", "kind", string(a.Kind), "held", heldFor.String())
+		if heldFor > cfg.Noise.AwayIdleThreshold.D() {
+			a.HeldFor = heldFor
+		}
+	}
 	if strings.HasPrefix(d.Reason, filter.ReasonIdleUnknown) {
 		log.Debug("idle unknown, failing open", "method", det.Method(), "reason", d.Reason)
 	}
+
+	// The delivery deadline starts after any hold, and the dedupe and rate
+	// limit checks use the release time, not the hook time.
+	ctx, cancel := context.WithTimeout(context.Background(), deliverDeadline)
+	defer cancel()
+	now := time.Now()
 
 	enrichAlert(ctx, st, cfg, &a, sp.TranscriptPath)
 
@@ -522,4 +621,105 @@ func enrichAlert(ctx context.Context, st *state.Store, cfg config.Config, a *eve
 	if a.SessionName == "" && transcriptPath != "" {
 		a.SessionName = event.TranscriptTitle(transcriptPath, a.SessionID)
 	}
+}
+
+// probeAway runs one away check with its own timeout.
+func probeAway(cfg config.Config, det idle.Detector) filter.Decision {
+	ctx, cancel := context.WithTimeout(context.Background(), holdProbeTimeout)
+	defer cancel()
+	return filter.Away(ctx, cfg, det)
+}
+
+// holdAlert holds an alert that was suppressed only because the user is
+// active. It polls until the user is away (returns a sending Decision and how
+// long the alert was held), or the alert goes stale, is taken over by a newer
+// alert of the session and kind, or the hold times out (returns a suppressing
+// Decision). The returned release func removes the Holding record; call it
+// after the alert was recorded, so a held "idle" still sees a held or sent
+// Done.
+func holdAlert(cfg config.Config, log *logx.Logger, st *state.Store, det idle.Detector, sp spool) (filter.Decision, time.Duration, func()) {
+	a := sp.Alert
+	timeout := cfg.Noise.HoldWhileActiveTimeout.D()
+	key := state.HoldKey(a.SessionID, string(a.Kind))
+	token := holdToken()
+	start := holdClock()
+	noop := func() {}
+	release := func() {
+		err := st.Update(func(s *state.State) error {
+			if cur, ok := s.Holding[key]; ok && cur.Owner == token {
+				delete(s.Holding, key)
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, state.ErrNoCacheDir) {
+			log.Error("release hold", "err", err)
+		}
+	}
+
+	var skip string
+	err := st.Update(func(s *state.State) error {
+		if r := filter.Stale(*s, a, sp.Tool, timeout, start); r != "" {
+			skip = r
+			return nil
+		}
+		live := s.LiveHolds(timeout, start)
+		if cur, ok := s.Holding[key]; ok && cur.Live(timeout, start) {
+			if cur.T.After(a.Time) {
+				skip = "superseded"
+				return nil
+			}
+			live-- // replaced below, so it does not count
+		}
+		if live >= maxLiveHolds {
+			skip = "hold-cap"
+			return nil
+		}
+		s.Holding[key] = state.HoldRecord{Start: start, T: a.Time, Owner: token, Held: true}
+		return nil
+	})
+	if err != nil {
+		// No usable state: behave as without holding.
+		log.Debug("not holding", "kind", string(a.Kind), "err", err)
+		return filter.Decision{Reason: filter.ReasonUserActive}, 0, noop
+	}
+	if skip != "" {
+		if skip == "hold-cap" {
+			log.Info("not holding: too many held alerts", "kind", string(a.Kind))
+		}
+		return filter.Decision{Reason: skip}, 0, noop
+	}
+	log.Debug("held", "kind", string(a.Kind), "timeout", timeout.String())
+
+	deadline := start.Add(timeout)
+	for {
+		holdWait(holdPoll)
+		now := holdClock()
+		if !now.Before(deadline) {
+			log.Info("hold-timeout: alert dropped, you were active the whole time", "kind", string(a.Kind), "timeout", timeout.String())
+			return filter.Decision{Reason: "hold-timeout"}, 0, release
+		}
+		snap, err := st.Read()
+		if err != nil {
+			log.Error("read state while holding", "err", err)
+			return filter.Decision{Reason: "hold-state"}, 0, release
+		}
+		if cur, ok := snap.Holding[key]; !ok || cur.Owner != token {
+			return filter.Decision{Reason: "superseded"}, 0, release
+		}
+		if r := filter.Stale(snap, a, sp.Tool, timeout, now); r != "" {
+			return filter.Decision{Reason: r}, 0, release
+		}
+		if d := probeAway(cfg, det); d.Send {
+			return d, now.Sub(start), release
+		}
+	}
+}
+
+// holdToken returns a random token identifying one holder.
+func holdToken() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
 }

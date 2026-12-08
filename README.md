@@ -89,7 +89,7 @@ hookbell uninstall [--dry-run] [--settings PATH]
 
 - [Slack setup](docs/slack.md): create the Slack app (webhook or bot mode) and get its credentials.
 - [Telegram setup](docs/telegram.md): create the Telegram bot and find your chat ID.
-- [Configuration](docs/configuration.md): config file location, every setting, content levels, account display, "only when away" filtering and secrets.
+- [Configuration](docs/configuration.md): config file location, every setting, content levels, account display, "only when away" filtering (and holding alerts until you are away), and secrets.
 - [Replies](docs/replies.md): answer permission prompts, questions and plans from your phone (Telegram, or Slack in bot mode).
 - [Hooks and internals](docs/hooks.md): which Claude Code hooks are wired and how hookbell works.
 - [Platforms](docs/platforms.md): Windows install and behaviour, and restricted environments.

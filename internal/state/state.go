@@ -26,6 +26,46 @@ const maxMessages = 200
 // keys cannot grow the state file without bound; the oldest entries go first.
 const maxEntries = 1000
 
+// maxToolDone is how many ToolDone records are kept per session.
+const maxToolDone = 16
+
+// maxHoldAge is the longest a Holding record can be live (the largest
+// noise.hold_while_active_timeout plus slack); Prune drops older ones.
+const maxHoldAge = 56 * time.Minute
+
+// holdGrace is added to the hold timeout when deciding whether a Holding
+// record is still live.
+const holdGrace = 30 * time.Second
+
+// AlertRecord is the newest handled alert of a session.
+type AlertRecord struct {
+	Time time.Time `json:"time"`
+	Kind string    `json:"kind"`
+}
+
+// ToolDoneRecord notes that a tool call of a session finished (PostToolUse or
+// PostToolUseFailure). It is how a held alert learns the user answered.
+type ToolDoneRecord struct {
+	Time time.Time `json:"time"`
+	Tool string    `json:"tool"`
+}
+
+// HoldRecord marks an alert child that is holding an alert for a session and
+// kind. T is the alert's hook time: the newest alert wins a takeover.
+type HoldRecord struct {
+	Start time.Time `json:"start"`
+	T     time.Time `json:"t"`
+	Owner string    `json:"owner"`
+	Held  bool      `json:"held"`
+}
+
+// Live reports whether the record can still belong to a running holder for a
+// hold timeout of timeout: a crashed holder's record stops counting after
+// that.
+func (h HoldRecord) Live(timeout time.Duration, now time.Time) bool {
+	return h.Held && now.Before(h.Start.Add(timeout+holdGrace))
+}
+
 // SessionTitle is a cached custom session title.
 type SessionTitle struct {
 	Title string    `json:"title"`
@@ -157,6 +197,12 @@ type State struct {
 	Sends         []time.Time             `json:"sends"`
 	Messages      []MessageRecord         `json:"messages"`
 
+	// Holding alerts while the user is active (noise.hold_while_active_timeout).
+	LastFinished map[string]time.Time        `json:"last_finished"` // per session: a finished hook was handled
+	LastAlert    map[string]AlertRecord      `json:"last_alert"`    // per session: newest handled alert
+	ToolDone     map[string][]ToolDoneRecord `json:"tool_done"`     // per session: recent finished tool calls
+	Holding      map[string]HoldRecord       `json:"holding"`       // "session|kind" -> holder
+
 	// Two-way replies.
 	Pending        map[string]PendingRequest `json:"pending"`
 	TelegramOffset int64                     `json:"telegram_offset"` // next getUpdates offset
@@ -191,6 +237,54 @@ func (s *State) init() {
 	if s.Pending == nil {
 		s.Pending = map[string]PendingRequest{}
 	}
+	if s.LastFinished == nil {
+		s.LastFinished = map[string]time.Time{}
+	}
+	if s.LastAlert == nil {
+		s.LastAlert = map[string]AlertRecord{}
+	}
+	if s.ToolDone == nil {
+		s.ToolDone = map[string][]ToolDoneRecord{}
+	}
+	if s.Holding == nil {
+		s.Holding = map[string]HoldRecord{}
+	}
+}
+
+// AddToolDone appends a finished tool call for the session, keeping the
+// newest maxToolDone.
+func (s *State) AddToolDone(sessionID, tool string, now time.Time) {
+	s.init()
+	l := append(s.ToolDone[sessionID], ToolDoneRecord{Time: now, Tool: tool})
+	if len(l) > maxToolDone {
+		l = l[len(l)-maxToolDone:]
+	}
+	s.ToolDone[sessionID] = l
+}
+
+// HoldKey is the Holding map key for a session and alert kind.
+func HoldKey(sessionID, kind string) string { return sessionID + "|" + kind }
+
+// HeldSession reports whether any live Holding record exists for the session.
+func (s State) HeldSession(sessionID string, timeout time.Duration, now time.Time) bool {
+	prefix := sessionID + "|"
+	for k, h := range s.Holding {
+		if len(k) > len(prefix) && k[:len(prefix)] == prefix && h.Live(timeout, now) {
+			return true
+		}
+	}
+	return false
+}
+
+// LiveHolds counts the live Holding records.
+func (s State) LiveHolds(timeout time.Duration, now time.Time) int {
+	n := 0
+	for _, h := range s.Holding {
+		if h.Live(timeout, now) {
+			n++
+		}
+	}
+	return n
 }
 
 // Prune drops entries older than maxAge (use MaxAge for the default) and
@@ -225,12 +319,44 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 			s.Pending[k] = p
 		}
 	}
+	for k, t := range s.LastFinished {
+		if t.Before(cutoff) {
+			delete(s.LastFinished, k)
+		}
+	}
+	for k, a := range s.LastAlert {
+		if a.Time.Before(cutoff) {
+			delete(s.LastAlert, k)
+		}
+	}
+	for k, l := range s.ToolDone {
+		var keep []ToolDoneRecord
+		for _, r := range l {
+			if !r.Time.Before(cutoff) {
+				keep = append(keep, r)
+			}
+		}
+		if len(keep) == 0 {
+			delete(s.ToolDone, k)
+		} else {
+			s.ToolDone[k] = keep
+		}
+	}
+	for k, h := range s.Holding {
+		if now.Sub(h.Start) > maxHoldAge {
+			delete(s.Holding, k)
+		}
+	}
 	s.Sends = filterTimes(s.Sends, cutoff)
 	if len(s.Sends) > maxEntries {
 		s.Sends = s.Sends[len(s.Sends)-maxEntries:]
 	}
 	capMap(s.TurnStarts, maxEntries, func(t time.Time) time.Time { return t })
 	capMap(s.Dedupe, maxEntries, func(t time.Time) time.Time { return t })
+	capMap(s.LastFinished, maxEntries, func(t time.Time) time.Time { return t })
+	capMap(s.LastAlert, maxEntries, func(a AlertRecord) time.Time { return a.Time })
+	capMap(s.ToolDone, maxEntries, func(l []ToolDoneRecord) time.Time { return l[len(l)-1].Time })
+	capMap(s.Holding, maxEntries, func(h HoldRecord) time.Time { return h.Start })
 	capMap(s.Pending, maxEntries, func(p PendingRequest) time.Time { return p.Created })
 	var msgs []MessageRecord
 	for _, m := range s.Messages {

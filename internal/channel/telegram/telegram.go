@@ -181,8 +181,12 @@ func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Leve
 	if o.Review != nil {
 		r.Preview = ""
 	}
+	// The held age is a courtesy: where text must fit as is (strict), it is
+	// added only if it still fits, so it can never cost a request its buttons.
+	held := r.Held
 	var text string
 	if strict {
+		r.Held = ""
 		text = render(r)
 	} else {
 		text = Render(r)
@@ -204,6 +208,11 @@ func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Leve
 	}
 	if o.Footer != "" {
 		text += "\n\n" + esc(o.Footer)
+	}
+	if strict && held != "" {
+		if line := "\nHeld: " + esc(held) + " (you were active)"; Len(text+line) <= textLimit {
+			text += line
+		}
 	}
 	if strict && Len(text) > textLimit {
 		return channel.MessageRef{}, "", ErrTooLong
@@ -437,6 +446,9 @@ func render(r channel.Rendered) string {
 	}
 	if r.SessionName != "" {
 		b.WriteString("\nSession: " + esc(r.SessionName))
+	}
+	if r.Held != "" {
+		b.WriteString("\nHeld: " + esc(r.Held) + " (you were active)")
 	}
 	if r.Account != "" {
 		b.WriteString("\nAccount: " + esc(r.Account))
