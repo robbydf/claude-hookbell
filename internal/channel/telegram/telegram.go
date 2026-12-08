@@ -438,6 +438,9 @@ func render(r channel.Rendered) string {
 	if r.SessionName != "" {
 		b.WriteString("\nSession: " + esc(r.SessionName))
 	}
+	if r.Held != "" {
+		b.WriteString("\nHeld: " + esc(r.Held) + " (you were active)")
+	}
 	if r.Account != "" {
 		b.WriteString("\nAccount: " + esc(r.Account))
 	}

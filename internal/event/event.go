@@ -40,6 +40,9 @@ type Alert struct {
 	Preview     string    `json:"preview,omitempty"` // question/plan/tool input preview (full only)
 	Time        time.Time `json:"time"`
 	Cwd         string    `json:"cwd,omitempty"` // INTERNAL ONLY; never rendered
+	// HeldFor is how long the alert was held while the user was active. Set
+	// only when the hold was long enough to explain a late alert.
+	HeldFor time.Duration `json:"held_for,omitempty"`
 }
 
 // HookInput is the subset of Claude Code's hook stdin JSON that hookbell uses.

@@ -99,6 +99,70 @@ func RecordSend(st *state.State, now time.Time) { st.Sends = append(st.Sends, no
 // determined and the alert is sent anyway (fail open).
 const ReasonIdleUnknown = "ok (idle unknown"
 
+// ReasonUserActive is the Decision reason when Away suppresses an alert
+// because the user is at the machine.
+const ReasonUserActive = "user-active"
+
+// HoldEnabled reports whether alerts suppressed only because the user is
+// active are held (see Stale and the cli package).
+func HoldEnabled(cfg config.Config) bool {
+	return cfg.Noise.OnlyWhenAway && cfg.Noise.HoldWhileActiveTimeout > 0
+}
+
+// Stale reports why a held alert should be dropped instead of delivered, or ""
+// when it is still worth sending. a.Time is the hook time. tool is the tool the
+// alert is about (empty when unknown: then any finished tool call after the
+// alert counts as an answer). The signals are written by the hook parent and by
+// the tool-done hook; all comparisons are strict, so an alert's own write
+// (which carries the alert's own time) never counts.
+func Stale(st state.State, a event.Alert, tool string, timeout time.Duration, now time.Time) string {
+	sid := a.SessionID
+	if sid == "" {
+		return ""
+	}
+	t := a.Time
+	if ts, ok := st.TurnStarts[sid]; ok && ts.After(t) {
+		return "new-turn"
+	}
+	if a.Kind != event.KindFinished {
+		if lf, ok := st.LastFinished[sid]; ok && lf.After(t) {
+			return "turn-finished"
+		}
+	}
+	if la, ok := st.LastAlert[sid]; ok && la.Time.After(t) && la.Kind != string(a.Kind) {
+		switch event.Kind(la.Kind) {
+		case event.KindPermission, event.KindQuestion, event.KindPlan:
+			return "superseded"
+		}
+	}
+	switch a.Kind {
+	case event.KindPermission, event.KindQuestion, event.KindPlan:
+		for _, r := range st.ToolDone[sid] {
+			if r.Time.After(t) && (tool == "" || r.Tool == tool) {
+				return "answered"
+			}
+		}
+	case event.KindIdle:
+		// The Done of the same turn was (or will be) delivered: do not add a
+		// Waiting on top of it. Only a Done that was really sent counts
+		// (Dedupe), not one that was suppressed.
+		fk := string(event.KindFinished)
+		if h, ok := st.Holding[state.HoldKey(sid, fk)]; ok && h.Live(timeout, now) {
+			return "done-held"
+		}
+		if sent, ok := st.Dedupe[state.HoldKey(sid, fk)]; ok {
+			if ts, ok := st.TurnStarts[sid]; ok {
+				if sent.After(ts) {
+					return "done-sent"
+				}
+			} else if t.Sub(sent) < timeout && !sent.After(t) {
+				return "done-sent"
+			}
+		}
+	}
+	return ""
+}
+
 // Away applies the only_when_away setting using the idle detector.
 func Away(ctx context.Context, cfg config.Config, d idle.Detector) Decision {
 	if !cfg.Noise.OnlyWhenAway {
@@ -109,7 +173,7 @@ func Away(ctx context.Context, cfg config.Config, d idle.Detector) Decision {
 		return send(ReasonIdleUnknown + ": " + err.Error() + ")")
 	}
 	if got < cfg.Noise.AwayIdleThreshold.D() {
-		return suppress("user-active")
+		return suppress(ReasonUserActive)
 	}
 	return send("ok")
 }
