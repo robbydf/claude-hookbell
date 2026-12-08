@@ -64,11 +64,43 @@ type HookInput struct {
 	// Stop.
 	StopHookActive       bool   `json:"stop_hook_active"`
 	LastAssistantMessage string `json:"last_assistant_message"`
+	// BackgroundTasks lists work still in flight when the turn ended; empty or
+	// absent when nothing is pending.
+	BackgroundTasks []BackgroundTask `json:"background_tasks"`
 
 	// UserPromptSubmit / SessionStart. Prompt is parsed but must never be
 	// stored or rendered.
 	SessionTitle string `json:"session_title"`
 	Prompt       string `json:"prompt"`
+}
+
+// BackgroundTask is one in-flight task from a Stop hook's background_tasks.
+// Only the fields hookbell needs are parsed.
+type BackgroundTask struct {
+	ID     string `json:"id"`
+	Type   string `json:"type"`   // shell | subagent | monitor | teammate
+	Status string `json:"status"` // empty counts as pending
+}
+
+// PendingBackground counts the background shells and subagents that are still
+// running. These wake the main agent when they finish, so a Stop while any are
+// pending is not the end of the work. Other task types (monitor, teammate,
+// unknown) are not counted, and neither are tasks in a terminal status.
+func (in HookInput) PendingBackground() int {
+	n := 0
+	for _, t := range in.BackgroundTasks {
+		switch strings.ToLower(t.Type) {
+		case "shell", "subagent":
+		default:
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(t.Status)) {
+		case "completed", "failed", "killed", "stopped", "cancelled", "canceled", "error":
+			continue
+		}
+		n++
+	}
+	return n
 }
 
 // maxInput caps how much hook stdin is read.

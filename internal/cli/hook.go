@@ -145,6 +145,15 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 		return
 	}
 
+	if kind == "finished" && cfg.Noise.HoldFinishedWhileBackground {
+		// Background subagents/shells will wake the agent when they finish;
+		// the Stop after that carries the real Done. Touch no state here so
+		// that one is neither deduped nor treated as a short turn.
+		if n := in.PendingBackground(); n > 0 {
+			log.Debug("suppressed", "kind", kind, "reason", "background-pending", "pending", n)
+			return
+		}
+	}
 	if len(enabledChannels(cfg)) == 0 {
 		log.Debug("no channels enabled")
 		return

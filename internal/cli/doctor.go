@@ -384,14 +384,14 @@ func doctorSlackReplies(r *report, cfg config.Config) bool {
 		return false
 	}
 	if sl.Mode == "webhook" {
-		r.warn("replies: Slack is in webhook mode, which is send-only: Slack gets one-way alerts (phone replies need bot mode, an app-level token and Socket Mode, see the README)")
+		r.warn("replies: Slack is in webhook mode, which is send-only: Slack gets one-way alerts (phone replies need bot mode, an app-level token and Socket Mode, see https://github.com/robbydf/claude-hookbell/blob/main/docs/replies.md#slack-replies)")
 		return false
 	}
 	store := secretStore()
 	appTok, appSrc, appErr := store.Get(secrets.KeySlackAppToken)
 	intent := len(sl.AllowedUserIDs) > 0 || appErr == nil
 	if !intent {
-		r.ok("replies: Slack is not set up for replies (no app-level token and no channels.slack.allowed_user_ids): Slack gets one-way alerts; see the README, \"Slack replies\"")
+		r.ok("replies: Slack is not set up for replies (no app-level token and no channels.slack.allowed_user_ids): Slack gets one-way alerts; see https://github.com/robbydf/claude-hookbell/blob/main/docs/replies.md#slack-replies")
 		return false
 	}
 	active := true
@@ -450,7 +450,7 @@ func doctorSlackReplies(r *report, cfg config.Config) bool {
 	if lvl := cfg.LevelFor("slack"); channel.Level(lvl) != channel.LevelFull {
 		r.warn("replies: the slack content level is %s: phone approval is disabled and permissions and plans get only Deny / Keep planning buttons (set content_level = \"full\" for Slack to approve from your phone)", lvl)
 	}
-	r.ok("replies: note: the Slack app must have Interactivity and Socket Mode enabled (and be reinstalled after changing its manifest); hookbell cannot verify that, see the README")
+	r.ok("replies: note: the Slack app must have Interactivity and Socket Mode enabled (and be reinstalled after changing its manifest); hookbell cannot verify that, see https://github.com/robbydf/claude-hookbell/blob/main/docs/replies.md#slack-replies")
 	return active
 }
 

@@ -25,6 +25,7 @@
 //	HOOKBELL_RATE_LIMIT             N/duration, e.g. 10/5m
 //	HOOKBELL_ONLY_WHEN_AWAY         true/false
 //	HOOKBELL_AWAY_IDLE_THRESHOLD    duration
+//	HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND  true/false
 //	HOOKBELL_EVENTS_<KIND>          true/false; KIND is PERMISSION, QUESTION,
 //	                                PLAN, IDLE or FINISHED
 //	HOOKBELL_SLACK_ENABLED          true/false
@@ -194,6 +195,9 @@ type Noise struct {
 	RateLimit         RateLimit `toml:"rate_limit"`
 	OnlyWhenAway      bool      `toml:"only_when_away"`
 	AwayIdleThreshold Duration  `toml:"away_idle_threshold"`
+	// HoldFinishedWhileBackground skips "finished" when the turn ended with
+	// background subagents or shells still running.
+	HoldFinishedWhileBackground bool `toml:"hold_finished_while_background"`
 }
 
 // Channels groups per-channel settings.
@@ -368,6 +372,8 @@ func Defaults() Config {
 			RateLimit:         RateLimit{Count: 10, Window: 5 * time.Minute},
 			OnlyWhenAway:      true,
 			AwayIdleThreshold: Duration(2 * time.Minute),
+
+			HoldFinishedWhileBackground: true,
 		},
 		Channels: Channels{
 			Slack: Slack{Mode: "bot"},
@@ -770,6 +776,7 @@ func applyEnv(c *Config, env func(string) string) (ignored []string, _ error) {
 	dur("HOOKBELL_DEDUPE_WINDOW", &c.Noise.DedupeWindow)
 	dur("HOOKBELL_AWAY_IDLE_THRESHOLD", &c.Noise.AwayIdleThreshold)
 	boolean("HOOKBELL_ONLY_WHEN_AWAY", &c.Noise.OnlyWhenAway)
+	boolean("HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND", &c.Noise.HoldFinishedWhileBackground)
 	if v := env("HOOKBELL_RATE_LIMIT"); v != "" {
 		if err := c.Noise.RateLimit.UnmarshalText([]byte(v)); err != nil {
 			errs = append(errs, fmt.Errorf("HOOKBELL_RATE_LIMIT: %w", err))

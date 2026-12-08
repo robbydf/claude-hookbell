@@ -83,6 +83,9 @@ func TestFileOverridesDefaults(t *testing.T) {
 		cfg.Noise.RateLimit != (RateLimit{3, time.Minute}) || cfg.Noise.OnlyWhenAway {
 		t.Errorf("noise %+v", cfg.Noise)
 	}
+	if !cfg.Noise.HoldFinishedWhileBackground {
+		t.Error("hold_finished_while_background should default to true")
+	}
 	if cfg.LevelFor("telegram") != "minimal" || cfg.LevelFor("slack") != "full" {
 		t.Error("LevelFor wrong")
 	}
@@ -116,6 +119,28 @@ func TestEnvOverridesFile(t *testing.T) {
 	}
 	if cfg.LevelFor("slack") != "minimal" {
 		t.Error("slack should inherit general")
+	}
+}
+
+func TestHoldFinishedWhileBackgroundOverrides(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(p, []byte("[noise]\nhold_finished_while_background = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trust(t, p)
+	cfg, err := LoadFrom(p, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Noise.HoldFinishedWhileBackground {
+		t.Error("toml false ignored")
+	}
+	cfg, err = LoadFrom(p, envMap(map[string]string{"HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND": "true"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Noise.HoldFinishedWhileBackground {
+		t.Error("env override ignored")
 	}
 }
 

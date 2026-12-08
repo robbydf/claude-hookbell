@@ -332,7 +332,7 @@ func (w *wizard) slackReplies(cfg *config.Config, hc *http.Client, save func(key
 		return err
 	}
 	pf(w.out, "Replies use Socket Mode, which needs an app-level token. In your app at https://api.slack.com/apps:\n"+
-		"  1. Settings > Socket Mode: enable it, and under Interactivity & Shortcuts turn Interactivity on (the manifest in the README does both).\n"+
+		"  1. Settings > Socket Mode: enable it, and under Interactivity & Shortcuts turn Interactivity on (the manifest in https://github.com/robbydf/claude-hookbell/blob/main/docs/replies.md#slack-replies does both).\n"+
 		"  2. Basic Information > App-Level Tokens > Generate Token, with the scope connections:write.\n"+
 		"Input is echoed.\n")
 	var tok string
