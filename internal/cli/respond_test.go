@@ -358,7 +358,7 @@ func TestRespondSilentCases(t *testing.T) {
 		{name: "replies disabled", extra: ""},
 		{name: "telegram disabled", extra: repliesOn, env: map[string]string{"HOOKBELL_TELEGRAM_ENABLED": "false"}},
 		{name: "event disabled", extra: repliesOn, env: map[string]string{"HOOKBELL_EVENTS_PERMISSION": "false"}},
-		{name: "user active", extra: repliesOn, env: map[string]string{"HOOKBELL_ONLY_WHEN_AWAY": "true"}, idle: time.Second},
+		{name: "user active", extra: repliesOn, env: map[string]string{"HOOKBELL_ONLY_WHEN_AWAY": "true", "HOOKBELL_HOLD_WHILE_ACTIVE_TIMEOUT": "0"}, idle: time.Second},
 		{name: "group chat without allowed users", extra: repliesOn, env: map[string]string{"HOOKBELL_TELEGRAM_CHAT_ID": "-100123"}},
 	}
 	for _, tc := range tests {
@@ -722,6 +722,7 @@ func TestRespondRecordsSeenEvenWhenExitingEarly(t *testing.T) {
 	// Not away: respond exits before sending anything, but must still prove it runs.
 	setup(t, repliesOn)
 	t.Setenv("HOOKBELL_ONLY_WHEN_AWAY", "true")
+	t.Setenv("HOOKBELL_HOLD_WHILE_ACTIVE_TIMEOUT", "0")
 	old := idleDetector
 	idleDetector = func() idle.Detector { return idle.Fixed(0, nil) }
 	t.Cleanup(func() { idleDetector = old })
