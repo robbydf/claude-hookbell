@@ -45,6 +45,19 @@ changelog:
       - "^docs:"
       - "^test:"
 
+sboms:
+  - artifacts: archive
+
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - --bundle=${signature}
+      - ${artifact}
+      - --yes
+
 release:
   github:
     owner: robbydf

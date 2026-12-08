@@ -8,7 +8,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write # publish the release
+  id-token: write # keyless cosign signing via GitHub OIDC
 
 jobs:
   goreleaser:
@@ -16,18 +17,29 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
+          # No build cache in the release job: a cache written by another
+          # workflow run must not be able to influence release binaries.
+          cache: false
 
-      - uses: goreleaser/goreleaser-action@v7
+      # Pinned exact versions; the Go checksum database verifies the modules.
+      - name: Install cosign and syft
+        run: |
+          go install github.com/sigstore/cosign/v3/cmd/cosign@v3.1.6
+          go install github.com/anchore/syft/cmd/syft@v1.57.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
         with:
           distribution: goreleaser
-          version: "~> v2"
+          version: v2.20.5
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
