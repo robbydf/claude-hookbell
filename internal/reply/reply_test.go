@@ -331,3 +331,31 @@ func TestReviewableExtras(t *testing.T) {
 		t.Errorf("hidden nested key: %+v", rv)
 	}
 }
+
+func TestReviewablePlanFilePathShownAsNote(t *testing.T) {
+	rv, _ := Reviewable("ExitPlanMode", json.RawMessage(`{"plan":"P","planFilePath":"/home/u/.claude/plans/x.md"}`))
+	if want := []string{"Plan file: /home/u/.claude/plans/x.md"}; !slices.Equal(rv.Notes, want) {
+		t.Errorf("notes: %v", rv.Notes)
+	}
+}
+
+func TestReviewMisleading(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rv   Review
+		bad  bool
+	}{
+		{"clean", Review{Content: "make test", Description: "Run tests", Notes: []string{"Timeout: 5s"}}, false},
+		{"content", Review{Content: "a\u200bb"}, true},
+		{"description", Review{Content: "ls", Description: "x y"}, true},
+		{"note", Review{Content: "ls", Notes: []string{"Bash: gіt"}}, true},
+		{"padded content", Review{Content: "a" + strings.Repeat(" ", 16) + "b"}, true},
+		{"long description is only capped", Review{Content: "ls", Description: strings.Repeat("a", 500)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.rv.Misleading(); (got != "") != tc.bad {
+				t.Errorf("Misleading = %q, want bad=%v", got, tc.bad)
+			}
+		})
+	}
+}

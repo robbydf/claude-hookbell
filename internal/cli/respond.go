@@ -390,6 +390,10 @@ func telegramMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl cha
 		if !ok {
 			return fallback, fallback
 		}
+		if why := rv.Misleading(); why != "" {
+			p := safe(why)
+			return p, p
+		}
 		return replyPlan{a, telegram.SendOptions{
 			Keyboard: [][]telegram.Button{{
 				{Text: allow, Data: data(reply.ChoiceAllow)},

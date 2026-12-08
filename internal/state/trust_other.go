@@ -47,10 +47,37 @@ func (l *checkedLock) TryLock() (bool, error) {
 // checks are unix-only: there is no uid or mode to verify here, and the
 // per-user profile directory's ACLs apply instead.
 func (s *Store) CheckTrusted() error {
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+	if s.dir == "" {
+		return ErrNoCacheDir
+	}
+	return CheckTrustedDir(s.dir)
+}
+
+// CheckTrustedDir applies the state directory trust check to any directory
+// (the spool directory uses it): created when missing, must be a real
+// directory, not a symlink or junction.
+func CheckTrustedDir(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return checkRealDir(s.dir)
+	return checkRealDir(dir)
+}
+
+// OpenPrivateFile opens an existing regular file for reading, refusing a
+// symlink or junction (checked with Lstat first; a small race remains).
+func OpenPrivateFile(path string) (*os.File, error) {
+	if err := checkNotLink(path); err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	return f, nil
 }
 
 // checkNotLink fails when path exists and is a symlink or other reparse point

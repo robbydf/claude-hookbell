@@ -58,7 +58,7 @@ func TestBotSend(t *testing.T) {
 func TestRenderFull(t *testing.T) {
 	text, _ := Render(channel.Fields(alert(), channel.LevelFull))
 	want := "*🔐 Permission*\nProject: p&amp;q\nBranch: main\nSession: ref&lt;1&gt;\n" +
-		"needs &lt;script&gt;&amp;\"*_~ `x` ˋˋˋ\nTool: Bash\n```\na ˋˋˋ b &lt;c&gt;\n```"
+		"needs &lt;script&gt;&amp;\"∗＿∼ ˋxˋ ˋˋˋ\nTool: Bash\n```\na ˋˋˋ b &lt;c&gt;\n```"
 	if !strings.HasPrefix(text, want[:strings.Index(want, "```")]) {
 		t.Error(text)
 	}
@@ -369,5 +369,21 @@ func TestRenderAccountLine(t *testing.T) {
 	text, _ = Render(channel.Fields(alert(), channel.LevelFull))
 	if strings.Contains(text, "Account") {
 		t.Errorf("account line shown with no account: %q", text)
+	}
+}
+
+func TestEscDefusesMrkdwn(t *testing.T) {
+	for in, want := range map[string]string{
+		"*bold* _it_ ~st~ `code`": "∗bold∗ ＿it＿ ∼st∼ ˋcodeˋ",
+		"feature_branch_2":        "feature_branch_2",
+		"<!channel> & x":          "&lt;!channel&gt; &amp; x",
+	} {
+		if got := esc(in); got != want {
+			t.Errorf("esc(%q) = %q, want %q", in, got, want)
+		}
+	}
+	text, _ := Render(channel.Fields(event.Alert{Kind: event.KindPermission, Project: "*p*", SessionName: "a\nTool: Read"}, channel.LevelFull))
+	if strings.Contains(text, "*p*") || strings.Contains(text, "\nTool: Read") {
+		t.Errorf("header not neutralised:\n%s", text)
 	}
 }

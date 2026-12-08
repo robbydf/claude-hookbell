@@ -34,7 +34,7 @@ func TestDoctorSlackReplies(t *testing.T) {
 		notWant  []string
 	}{
 		{name: "fully configured", env: with("HOOKBELL_SLACK_CONTENT_LEVEL", "full"),
-			want: []string{"replies: enabled", "Slack member IDs allowed to answer: U1", "slack app-level token: present (env) xapp…",
+			want: []string{"replies: enabled", "Slack member IDs allowed to answer: U1", "slack app-level token: present (from env HOOKBELL_SLACK_APP_TOKEN, not the keychain) xapp…",
 				"apps.connections.open succeeded", "Interactivity and Socket Mode", "PermissionRequest hook installed (not async)"},
 			notWant: []string{"✗", "! replies", slacktest.AppToken, "TICKETSECRET"}},
 		{name: "summary level warns", env: with("HOOKBELL_SLACK_CONTENT_LEVEL", "summary"),

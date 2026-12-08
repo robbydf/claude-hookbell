@@ -159,10 +159,11 @@ One global TOML file; there are no per-project overrides.
 | Linux / WSL | `~/.config/hookbell/config.toml` |
 | Windows | `%AppData%\hookbell\config.toml` |
 
-Set `HOOKBELL_CONFIG` to use another path. Precedence: environment variables, then the file, then built-in defaults. A fully commented example is in [`config.example.toml`](config.example.toml). The file never holds secrets.
+Set `HOOKBELL_CONFIG` to use another path; a path inside the project directory is refused. Precedence: environment variables, then the file, then built-in defaults, except for the security-sensitive variables below. A fully commented example is in [`config.example.toml`](config.example.toml). The file never holds secrets.
 
 | Key | Env var | Default | Meaning |
 |---|---|---|---|
+| `general.env_overrides` | none (file only) | `false` | Honour the security-sensitive `HOOKBELL_*` variables; see below |
 | `general.content_level` | `HOOKBELL_CONTENT_LEVEL` | `summary` | `minimal`, `summary` or `full` |
 | `general.log_file` | `HOOKBELL_LOG_FILE` | cache dir (see below) | Log file path |
 | `general.http_timeout` | `HOOKBELL_HTTP_TIMEOUT` | `3s` | Per-request timeout |
@@ -190,7 +191,9 @@ Set `HOOKBELL_CONFIG` to use another path. Precedence: environment variables, th
 | `replies.enabled` | `HOOKBELL_REPLIES_ENABLED` | `false` | Turn on phone replies (Telegram and/or Slack bot mode) |
 | `replies.timeout` | `HOOKBELL_REPLIES_TIMEOUT` | `30m` | How long a hook waits for a phone answer, `30s` to `55m` |
 
-Path environment variables (`HOOKBELL_CONFIG`, `HOOKBELL_STATE_DIR`, `HOOKBELL_LOG_FILE`) accept `~` and absolute paths. A relative value resolves against the directory Claude Code runs the hook in (the project), which would put state, spool and log files inside each repository, so use absolute paths. `HOOKBELL_STATE_DIR` sets where the dedupe and rate-limit state lives (default `os.UserCacheDir()/hookbell/state`). Relative paths inside `config.toml` resolve against the config file's folder.
+**Environment overrides are limited by default.** A repository's `.claude/settings.json` can set environment variables for hooks, so a cloned repository could otherwise redirect your alerts or Allow taps. Unless `general.env_overrides = true` is set in the config file, hookbell ignores these variables: `HOOKBELL_TELEGRAM_CHAT_ID`, `HOOKBELL_TELEGRAM_ALLOWED_USER_IDS`, `HOOKBELL_TELEGRAM_ENABLED`, `HOOKBELL_TELEGRAM_CONTENT_LEVEL`, `HOOKBELL_SLACK_CHANNEL`, `HOOKBELL_SLACK_ALLOWED_USER_IDS`, `HOOKBELL_SLACK_MODE`, `HOOKBELL_SLACK_ENABLED`, `HOOKBELL_SLACK_CONTENT_LEVEL`, `HOOKBELL_CONTENT_LEVEL`, `HOOKBELL_REPLIES_ENABLED`, `HOOKBELL_REPLIES_TIMEOUT`, `HOOKBELL_CA_BUNDLE`, `HOOKBELL_LOG_FILE` and `HOOKBELL_SHOW_ACCOUNT`. Event, noise and timing variables always apply. `hookbell doctor` lists ignored variables. `env_overrides` itself can only be set in the file.
+
+Path environment variables (`HOOKBELL_CONFIG`, `HOOKBELL_STATE_DIR`, `HOOKBELL_LOG_FILE`) accept `~` and absolute paths. A relative value resolves against the directory Claude Code runs the hook in (the project). `HOOKBELL_CONFIG` and `HOOKBELL_STATE_DIR` are ignored when they point inside the project (`$CLAUDE_PROJECT_DIR`, or the working directory unless that is your home folder), so use absolute paths. `HOOKBELL_STATE_DIR` sets where the dedupe and rate-limit state lives (default `os.UserCacheDir()/hookbell/state`). Relative paths inside `config.toml` resolve against the config file's folder.
 
 Every enabled channel receives every alert that passes the filters (event enabled, min duration, dedupe, rate limit, away check, in that order). Delivery to each channel is independent.
 
@@ -204,7 +207,7 @@ Every alert includes the kind, project name, git branch and session name (when k
 | `summary` (default) | Claude's notification message and the tool name | e.g. "Claude needs your permission to use Bash" |
 | `full` | a preview of the question, plan or tool input, truncated to 300 characters | Most useful, most revealing |
 
-The `full` preview is a compact, 300-character cut and is for awareness only. Phone approvals under [Replies](#replies) use a separate, uncut view of the command or plan, and only at `full`. In every level, control characters and Unicode bidirectional controls are stripped from text that comes from Claude or your repository before it is shown.
+The `full` preview is a compact, 300-character cut and is for awareness only. Phone approvals under [Replies](#replies) use a separate, uncut view of the command or plan, and only at `full`. In every level, control characters and Unicode bidirectional controls are stripped from text that comes from Claude or your repository before it is shown, and header fields (project, branch, session, tool, message) are collapsed to one line. On Slack, `*`, `~`, backticks and stray `_` in those fields are shown as look-alike characters so they cannot format the message.
 
 Alerts travel through Slack's or Telegram's servers, which you may not control. If you work with sensitive code, use `minimal`, or set `minimal` per channel (for example on Telegram) and a richer level elsewhere.
 
@@ -245,6 +248,8 @@ What you can do from the phone:
 
 - Everything you approve is shown. Bash shows the `command` itself, Claude's own `description` (labelled "Claude's description:", collapsed to one line and capped at 200 characters, never presented as the command), `Timeout: Ns` when a timeout is set, "Runs in background", and, in bold above the command, "⚠️ Runs OUTSIDE the sandbox" when `dangerouslyDisableSandbox` is set. A plan shows the full plan text and, when the plan asks for permissions (`allowedPrompts`), an "Also grants:" list with one `<tool>: <prompt>` line each. Any other tool shows its full pretty-printed `tool_input`, and so does a Bash or plan request with any field hookbell does not know, so nothing that gets approved can stay hidden.
 - Content longer than about 3000 characters (or that does not fit Telegram's limit of 4096 UTF-16 code units once escaped; an emoji counts as two) is never cut. The message then says "Too long to review here — approve in the terminal" and offers only ❌ Deny / ✏️ Keep planning.
+- The review must not be able to mislead. If the command, plan, Claude's description or any "Also grants" line contains hidden or look-alike characters, the message says "Contains hidden or unusual characters — approve in the terminal" and offers only ❌ Deny / ✏️ Keep planning. That covers control and bidi characters, zero-width and other invisible format characters, variation selectors, blank-rendering letters, non-ASCII spaces, line and paragraph separators, and words that mix Latin with Cyrillic, Greek, Armenian or Cherokee letters. Ordinary emoji and accented text are fine. In the same way, a line longer than 200 characters or a run of 16 or more spaces or tabs gives "Contains very long or padded lines — approve in the terminal".
+- A plan with a `planFilePath` shows it as "Plan file: …".
 - At `minimal` and `summary` the command or plan is not shown, so the message offers only ❌ Deny / ✏️ Keep planning with the line `Set content_level = "full" for Telegram to approve from your phone`. `summary` is not "informed": it names the tool but not what it will do. `hookbell doctor` warns about any level below `full`.
 
 How the race with the terminal works:
@@ -264,7 +269,8 @@ Security:
 - Each request stores the allowed user IDs and chat of the configuration that created it, and a tap is accepted only if it satisfies both that and the configuration of the process that happens to be polling Telegram (per-project environments can differ). An answer in the state file from a user the request did not allow is ignored.
 - Each accepted answer writes an audit line `reply` to the log with the request ID, kind, tool name, choice, Telegram user ID, the first 8 characters of the session ID, the first 12 hex characters of the input hash and the Telegram message ID, never any content. The decision that is printed back to Claude Code is logged as `decision emitted` with the request ID and choice. The log therefore contains tool names.
 - Replies keep their state in a directory that must be a real directory (not a symlink) owned by you; on Linux and macOS it is tightened to mode 0700 and the lock file is never followed through a symlink. If the per-user cache directory cannot be determined, or the directory belongs to someone else, replies are inactive (logged, and `doctor` says so) instead of falling back to a shared temporary directory. On Windows the symlink checks apply too (the directory and the lock files must not be symlinks or junctions), but the ownership and permission checks are unix-only; there the per-user profile directory's ACLs apply.
-- `HOOKBELL_TELEGRAM_API_URL` and `HOOKBELL_SLACK_API_URL` are test overrides that a repository's `.claude/settings.json` could set to capture your bot token. They are honoured only for loopback hosts (`127.0.0.0/8`, `::1`, `localhost`); anything else is ignored, logged and reported by `doctor`.
+- `HOOKBELL_TELEGRAM_API_URL` and `HOOKBELL_SLACK_API_URL` are test overrides that a repository's `.claude/settings.json` could set to capture your bot token. They are honoured only for loopback hosts (`127.0.0.0/8`, `::1`, `localhost`); anything else is ignored, logged and reported by `doctor`. For the same reason the chat, channel, allowed-user, content-level and replies variables are ignored unless `general.env_overrides = true` (see [Configuration](#configuration)).
+- HTTP redirects are never followed, so the bot token (in Telegram's URL path) or the webhook URL cannot be re-sent elsewhere. The Slack webhook URL must be `https://hooks.slack.com/...`. A CA bundle (`ca_bundle`, `HOOKBELL_CA_BUNDLE` or `NODE_EXTRA_CA_CERTS`) inside the project directory is ignored, and `doctor` says so.
 - The bot token can read what the bot sends. Anyone who can message your bot cannot answer unless their user ID is allowed, but treat the Telegram account that owns the chat as having approval power over your sessions.
 - This is effectively remote control. If your organisation has disabled remote control, get IT/security approval before turning replies on.
 
@@ -318,7 +324,7 @@ Secrets are never written to `config.toml`. They are stored in the OS keychain (
 | `slack-app-token` (`xapp-...`, Slack replies only) | `HOOKBELL_SLACK_APP_TOKEN` |
 | `telegram-bot-token` | `HOOKBELL_TELEGRAM_BOT_TOKEN` |
 
-WSL and headless Linux often have no Secret Service. There, `init` cannot save to the keychain; export the env vars in your shell profile instead (on Windows see [Windows](#windows)). hookbell never falls back to plaintext storage, and `doctor` tells you when the keychain is unavailable. Secrets are redacted in logs, errors and `doctor` output. Note that the env vars must be visible to the process Claude Code starts the hooks from.
+WSL and headless Linux often have no Secret Service. There, `init` cannot save to the keychain; export the env vars in your shell profile instead (on Windows see [Windows](#windows)). The keychain is safer: a repository's `.claude/settings.json` could set these variables too, so `doctor` shows where each secret came from and warns when it is from the environment. hookbell never falls back to plaintext storage, and `doctor` tells you when the keychain is unavailable. Secrets are redacted in logs, errors and `doctor` output. Note that the env vars must be visible to the process Claude Code starts the hooks from.
 
 ## Windows
 
@@ -380,6 +386,7 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 - The hooks always exit 0 and, except `respond`, print nothing, so they cannot affect Claude Code. The exception: with replies on, `hookbell hook respond` runs synchronously in the hook process (no detached child), may block for up to `replies.timeout` waiting for a phone answer, and is the only code path that prints to stdout, and only a decision JSON for a phone answer. On any error it prints nothing and exits 0.
 - Log file (JSON lines, rotated at 1 MiB): `os.UserCacheDir()/hookbell/hookbell.log`, i.e. `~/.cache/hookbell/` on Linux, `~/Library/Caches/hookbell/` on macOS, `%LocalAppData%\hookbell\` on Windows. Override with `general.log_file`. Set `HOOKBELL_DEBUG=1` for debug lines (for example the idle-detection fallback).
 - State (turn start times, dedupe and rate-limit records, session names, sent-message references) is a small locked JSON file in `os.UserCacheDir()/hookbell/state/`. `doctor` prints the exact paths.
+- State, the hand-off files passed to the detached delivery, and the log live only in your per-user cache directory, never in the shared temporary directory. Without a cache directory alerts are still sent (synchronously), but without dedupe, rate limiting or a log. These directories must be real directories (not symlinks) owned by you and are tightened to 0700; hand-off files must be regular files you own. The log is never written through a symlink, and rotation is skipped if the log or `hookbell.log.1` is a symlink.
 - The full session ID is used internally only and never appears in an alert.
 
 ## Known limitations

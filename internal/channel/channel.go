@@ -91,14 +91,14 @@ type Rendered struct {
 func Fields(a event.Alert, lvl Level) Rendered {
 	r := Rendered{
 		Title:       Prefix(a.Kind),
-		Project:     Sanitize(a.Project),
-		Branch:      Sanitize(a.Branch),
-		SessionName: Sanitize(a.SessionName),
+		Project:     OneLine(a.Project, 0),
+		Branch:      OneLine(a.Branch, 0),
+		SessionName: OneLine(a.SessionName, 0),
 	}
 	if lvl == LevelSummary || lvl == LevelFull {
 		r.Account = OneLine(a.Account, 100)
-		r.Message = Truncate(Sanitize(a.Message), MessageLimit)
-		r.Tool = Sanitize(a.Tool)
+		r.Message = Truncate(OneLine(a.Message, 0), MessageLimit)
+		r.Tool = OneLine(a.Tool, 0)
 	}
 	if lvl == LevelFull {
 		r.Preview = Truncate(Sanitize(a.Preview), PreviewLimit)
@@ -185,4 +185,101 @@ func OneLine(s string, max int) string {
 		s = Truncate(s, max)
 	}
 	return s
+}
+
+// Reasons Suspicious and PaddedLines give; they double as the line shown on
+// the phone in place of the Allow/Approve buttons.
+const (
+	ReasonHidden = "Contains hidden or unusual characters — approve in the terminal"
+	ReasonPadded = "Contains very long or padded lines — approve in the terminal"
+)
+
+// MaxReviewLine is the longest line (in runes) a reviewed command or plan may
+// have before it is considered padded.
+const MaxReviewLine = 200
+
+// MaxSpaceRun is the length of a run of spaces or tabs counted as padding.
+const MaxSpaceRun = 16
+
+// Suspicious reports text that could look different on a phone than it is
+// to the terminal: characters Sanitize drops, other format characters
+// (zero-width, soft hyphen, tag characters), variation selectors, letters
+// that render blank, line and paragraph separators, any space other than
+// U+0020, and words that mix Latin with Cyrillic, Greek, Armenian or
+// Cherokee letters (homoglyph spoofing). Accented Latin is fine. The emoji
+// presentation selector (U+FE0F/FE0E) after a symbol and the zero-width
+// joiner between two symbols are allowed, so ordinary emoji pass.
+func Suspicious(s string) (reason string, bad bool) {
+	rs := []rune(s)
+	for i, r := range rs {
+		switch {
+		case drop(r):
+			return ReasonHidden, true
+		case r == 0x2028 || r == 0x2029:
+			return ReasonHidden, true
+		case r == 0x115F || r == 0x1160 || r == 0x3164 || r == 0xFFA0 || r == 0x2800:
+			return ReasonHidden, true
+		case r == 0xFE0E || r == 0xFE0F:
+			if i == 0 || !unicode.Is(unicode.So, rs[i-1]) {
+				return ReasonHidden, true
+			}
+		case r == 0x200D:
+			if i == 0 || i+1 >= len(rs) || (!unicode.Is(unicode.So, rs[i-1]) && rs[i-1] != 0xFE0F) || !unicode.Is(unicode.So, rs[i+1]) {
+				return ReasonHidden, true
+			}
+		case r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF:
+			return ReasonHidden, true
+		case unicode.Is(unicode.Cf, r):
+			return ReasonHidden, true
+		case unicode.Is(unicode.Zs, r) && r != ' ':
+			return ReasonHidden, true
+		}
+	}
+	latin, other := false, false
+	flush := func() bool { return latin && other }
+	for _, r := range rs {
+		if !unicode.IsLetter(r) {
+			if flush() {
+				return ReasonHidden, true
+			}
+			latin, other = false, false
+			continue
+		}
+		switch {
+		case unicode.Is(unicode.Latin, r):
+			latin = true
+		case unicode.Is(unicode.Cyrillic, r), unicode.Is(unicode.Greek, r),
+			unicode.Is(unicode.Armenian, r), unicode.Is(unicode.Cherokee, r):
+			other = true
+		}
+	}
+	if flush() {
+		return ReasonHidden, true
+	}
+	return "", false
+}
+
+// PaddedLines reports a line longer than MaxReviewLine runes or a run of
+// MaxSpaceRun or more spaces and tabs, which can push text off the screen.
+func PaddedLines(s string) (reason string, bad bool) {
+	line, run := 0, 0
+	for _, r := range s {
+		if r == '\n' {
+			line, run = 0, 0
+			continue
+		}
+		line++
+		if line > MaxReviewLine {
+			return ReasonPadded, true
+		}
+		if r == ' ' || r == '\t' {
+			run++
+			if run >= MaxSpaceRun {
+				return ReasonPadded, true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return "", false
 }

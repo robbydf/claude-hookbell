@@ -152,6 +152,106 @@ func TestResolveCABundle(t *testing.T) {
 	}
 }
 
+func TestResolveCABundleRefusesProjectPaths(t *testing.T) {
+	_, ca := newServerAndCA(t)
+	data, err := os.ReadFile(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := t.TempDir()
+	t.Setenv("CLAUDE_PROJECT_DIR", project)
+	inProject := filepath.Join(project, "ca.pem")
+	if err := os.WriteFile(inProject, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+	// Configured bundle inside the project: refused, nothing used.
+	if p, s, ex := ResolveCABundle(inProject, env(nil)); p != "" || s != "" || ex {
+		t.Errorf("configured in project: %q %q %v", p, s, ex)
+	}
+	if got := CABundleRefused(inProject, env(nil)); got != inProject {
+		t.Errorf("CABundleRefused configured = %q", got)
+	}
+	// Inherited NODE_EXTRA_CA_CERTS inside the project: refused too.
+	if p, _, _ := ResolveCABundle("", env(map[string]string{"NODE_EXTRA_CA_CERTS": inProject})); p != "" {
+		t.Errorf("node in project: %q", p)
+	}
+	if got := CABundleRefused("", env(map[string]string{"NODE_EXTRA_CA_CERTS": inProject})); got != inProject {
+		t.Errorf("CABundleRefused node = %q", got)
+	}
+
+	// A bundle outside the project is still used.
+	outside := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(outside, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, s, ex := ResolveCABundle(outside, env(nil)); p != outside || s != "config/HOOKBELL_CA_BUNDLE" || !ex {
+		t.Errorf("outside: %q %q %v", p, s, ex)
+	}
+	if got := CABundleRefused(outside, env(nil)); got != "" {
+		t.Errorf("CABundleRefused outside = %q", got)
+	}
+}
+
+func TestNoRedirectFollowed(t *testing.T) {
+	var hits int
+	second := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		hits++
+	}))
+	t.Cleanup(second.Close)
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, second.URL+r.URL.Path, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(first.Close)
+
+	c, err := NewClient("", 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Get(first.URL + "/bot123:SECRET/sendMessage")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTemporaryRedirect {
+		t.Errorf("status %d, want 307 returned as is", resp.StatusCode)
+	}
+	if hits != 0 {
+		t.Errorf("redirect target received %d requests", hits)
+	}
+}
+
+func TestValidateWebhookURL(t *testing.T) {
+	for _, u := range []string{
+		"https://hooks.slack.com/services/T/B/x",
+		"https://HOOKS.slack.com/services/T/B/x",
+		"https://hooks.slack.com:443/services/T/B/x",
+		"http://127.0.0.1:1234/x",
+		"https://localhost:8443/x",
+	} {
+		if err := ValidateWebhookURL(u); err != nil {
+			t.Errorf("ValidateWebhookURL(%q) = %v, want nil", u, err)
+		}
+	}
+	for _, u := range []string{
+		"http://hooks.slack.com/services/T/B/x",
+		"https://hooks.slack.com.evil.com/services/T/B/x",
+		"https://evil.com/services/T/B/x",
+		"https://u@hooks.slack.com/services/T/B/x",
+		"https://hooks.slack.com:8443/services/T/B/x",
+		"https://hooks.slack.com@evil.com/x",
+		"ftp://hooks.slack.com/x",
+		"",
+	} {
+		if err := ValidateWebhookURL(u); err == nil {
+			t.Errorf("ValidateWebhookURL(%q) = nil, want error", u)
+		} else if strings.Contains(err.Error(), "services") {
+			t.Errorf("error echoes the URL: %v", err)
+		}
+	}
+}
+
 func TestDescribe(t *testing.T) {
 	_, ca := newServerAndCA(t)
 	n, subj, err := Describe(ca)

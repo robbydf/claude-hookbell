@@ -141,6 +141,7 @@ func setup(t *testing.T, extra string) *fakes {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")
 	cfg := `[general]
+env_overrides = true
 content_level = "full"
 log_file = "` + filepath.ToSlash(filepath.Join(dir, "hb.log")) + `"
 [noise]
@@ -538,7 +539,7 @@ func TestBuiltBinaryHotPathFast(t *testing.T) {
 		t.Fatalf("build: %v\n%s", err, b)
 	}
 	cfg := filepath.Join(dir, "config.toml")
-	_ = os.WriteFile(cfg, []byte("[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"), 0o600)
+	_ = os.WriteFile(cfg, []byte("[general]\nenv_overrides = true\n[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"), 0o600)
 	// Windows Defender scans a freshly built unsigned exe on first launch,
 	// inflating the first run on CI, so assert on the fastest of three runs.
 	best := time.Duration(1<<63 - 1)
@@ -594,7 +595,11 @@ func TestBuiltBinaryRelativeStateDirDelivers(t *testing.T) {
 	if err := os.Mkdir(work, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(work, "config.toml"), []byte("[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"), 0o600); err != nil {
+	cwd := filepath.Join(work, "cwd") // state is "../state": inside cwd it would be ignored
+	if err := os.Mkdir(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "config.toml"), []byte("[general]\nenv_overrides = true\n[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// The detached child may still be writing state when the test ends;
@@ -626,9 +631,9 @@ func TestBuiltBinaryRelativeStateDirDelivers(t *testing.T) {
 	}))
 	defer srv.Close()
 	cmd := exec.Command(bin, "hook", "permission")
-	cmd.Dir = work
+	cmd.Dir = cwd
 	cmd.Env = append(os.Environ(),
-		"HOOKBELL_CONFIG=config.toml", "HOOKBELL_STATE_DIR=state",
+		"HOOKBELL_CONFIG=../config.toml", "HOOKBELL_STATE_DIR=../state",
 		"HOOKBELL_LOG_FILE="+filepath.Join(dir, "hb.log"), "HOOKBELL_NO_DETACH=",
 		"HOOKBELL_SLACK_API_URL="+srv.URL, "HOOKBELL_SLACK_BOT_TOKEN=xoxb-test-token-123456")
 	cmd.Stdin = strings.NewReader(permIn)
@@ -989,10 +994,19 @@ func TestDeliverCmdUsesSpoolDir(t *testing.T) {
 }
 
 func TestDeliverCmdAbsolutisesRelativePathEnv(t *testing.T) {
-	cwd := t.TempDir()
+	cwd := filepath.Join(t.TempDir(), "cwd")
+	if err := os.Mkdir(cwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	t.Chdir(cwd)
+	rel := func(k string) string {
+		if k == "HOOKBELL_STATE_DIR" {
+			return filepath.Join("..", "rel-"+k) // inside the project it would be ignored
+		}
+		return "rel-" + k
+	}
 	for _, k := range []string{"HOOKBELL_CONFIG", "HOOKBELL_STATE_DIR", "HOOKBELL_CA_BUNDLE", "HOOKBELL_LOG_FILE", "NODE_EXTRA_CA_CERTS"} {
-		t.Setenv(k, "rel-"+k)
+		t.Setenv(k, rel(k))
 	}
 	cmd := deliverCmd("hookbell", "x.json", t.TempDir())
 	got := map[string]string{}
@@ -1001,7 +1015,7 @@ func TestDeliverCmdAbsolutisesRelativePathEnv(t *testing.T) {
 		got[k] = v
 	}
 	for _, k := range []string{"HOOKBELL_CONFIG", "HOOKBELL_STATE_DIR", "HOOKBELL_CA_BUNDLE", "HOOKBELL_LOG_FILE", "NODE_EXTRA_CA_CERTS"} {
-		want, _ := filepath.Abs("rel-" + k)
+		want, _ := filepath.Abs(rel(k))
 		if got[k] != want || !filepath.IsAbs(got[k]) {
 			t.Errorf("%s = %q, want %q", k, got[k], want)
 		}
@@ -1081,7 +1095,7 @@ func TestBuiltBinaryRelativeCABundleInConfigDelivers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cfgDir, "ca.pem"), caPEM, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	body := "[general]\nca_bundle = 'ca.pem'\n[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"
+	body := "[general]\nenv_overrides = true\nca_bundle = 'ca.pem'\n[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1172,7 +1186,7 @@ func TestBuiltBinaryTildeCABundleEnvDelivers(t *testing.T) {
 	if err := os.Mkdir(cfgDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	body := "[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"
+	body := "[general]\nenv_overrides = true\n[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"
 	if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1230,7 +1244,7 @@ func TestBuiltBinaryPathEnvFormsDeliver(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"ok":true,"ts":"1.1","channel":"C1","user_id":"U1"}`))
 	}))
-	const body = "[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"
+	const body = "[general]\nenv_overrides = true\n[noise]\nonly_when_away = false\nrate_limit = \"1000/1m\"\n[channels.slack]\nenabled = true\nmode = \"bot\"\nchannel = \"C1\"\n"
 
 	for _, v := range []string{"HOOKBELL_STATE_DIR", "HOOKBELL_CONFIG", "HOOKBELL_LOG_FILE"} {
 		for _, form := range []string{"tilde", "rel", "abs"} {
@@ -1259,6 +1273,9 @@ func TestBuiltBinaryPathEnvFormsDeliver(t *testing.T) {
 					val, want = "~/x", filepath.Join(home, "x")
 				case "rel":
 					val, want = "x", filepath.Join(cwd, "x")
+					if v == "HOOKBELL_STATE_DIR" || v == "HOOKBELL_CONFIG" { // inside the project it would be ignored
+						val, want = filepath.Join("..", "abs", "x"), filepath.Join(abs, "x")
+					}
 				default:
 					val, want = filepath.Join(abs, "x"), filepath.Join(abs, "x")
 				}

@@ -58,7 +58,7 @@ func TestBlocksReview(t *testing.T) {
 	}
 	head := sectionText(bl[0])
 	for _, want := range []string{"*🔐 Permission*", "Project: p&amp;q", "*⚠️ Runs OUTSIDE the sandbox*",
-		"Claude's description: lists &lt;files&gt; and *more*", "Tool: Bash"} {
+		"Claude's description: lists &lt;files&gt; and ∗more∗", "Tool: Bash"} {
 		if !strings.Contains(head, want) {
 			t.Errorf("header lacks %q:\n%s", want, head)
 		}
