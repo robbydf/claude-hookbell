@@ -179,7 +179,7 @@ new network calls, no secrets in new state.
 - `internal/filter/filter.go` (+ tests): pure `Stale(st, session, kind, hookTime)`.
 - `internal/state/state.go`: `LastFinished`, `LastAlert`, `ToolDone`, `Holding`, init,
   prune, caps.
-- `internal/cli/hook.go` (+ tests): `deliver(..., hold)`, `waitUntilAway`, LastEvent
+- `internal/cli/hook.go` (+ tests): `deliver(..., hold)`, `waitUntilAway`, signal
   writes, Holding marker and spawn skip, global cap.
 - `internal/cli/respond.go` (+ tests): in-process hold with runtime cap, `runToolDone`
   appends `ToolDone` (via `OpenDefault` when replies are off) when a held record exists; respond writes the hold placeholder.
@@ -226,7 +226,7 @@ new network calls, no secrets in new state.
   `tool-done`/`MarkTerminal` or `finished`/`turn-start` resolving the placeholder;
   honours `replies.timeout`; rate limit applied at release; placeholder with no
   message is ignored by dispatcher/edit/expiry code and does not linger after exit.
-- Prune: `LastEvent` and `Holding` pruned and capped.
+- Prune: `LastFinished`, `LastAlert`, `ToolDone` and `Holding` pruned and capped.
 - `go vet`, `go test ./...`, Windows build compiles.
 
 ## Manual verification (before release)
