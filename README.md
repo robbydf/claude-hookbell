@@ -28,6 +28,7 @@ Every alert kind has a fixed prefix so you can scan a lock screen:
 
 Pick one:
 
+- On Windows, install with [Scoop](#windows): `scoop bucket add robbydf_scoop-extras https://github.com/robbydf/scoop-extras` then `scoop install robbydf_scoop-extras/claude-hookbell`.
 - Download the archive for your platform from [GitHub Releases](https://github.com/robbydf/claude-hookbell/releases) (darwin, windows, linux; amd64 and arm64; `.tar.gz`, `.zip` on Windows), verify it against `checksums.txt`, and extract `hookbell`.
 - With Go 1.26 or newer:
   ```sh
@@ -323,6 +324,12 @@ WSL and headless Linux often have no Secret Service. There, `init` cannot save t
 
 Windows is a first-class platform; everything below is PowerShell.
 
+- **Install with Scoop (easiest).** The binary is available from the [robbydf/scoop-extras](https://github.com/robbydf/scoop-extras) bucket, which puts `hookbell` on your `PATH` and updates with `scoop update`:
+  ```powershell
+  scoop bucket add robbydf_scoop-extras https://github.com/robbydf/scoop-extras
+  scoop install robbydf_scoop-extras/claude-hookbell
+  ```
+  With Scoop you can skip the manual copy and `PATH` steps below.
 - **Where to put it.** Copy `hookbell.exe` to `%LOCALAPPDATA%\Programs\hookbell` and unblock it:
   ```powershell
   $dir = "$env:LOCALAPPDATA\Programs\hookbell"
@@ -403,7 +410,7 @@ golangci-lint run
 goreleaser release --snapshot --clean   # local snapshot build
 ```
 
-CI runs vet, tests with the race detector, lint and cross-compilation for all six targets. Idle detection and keychain access avoid cgo; releases are built with `CGO_ENABLED=0`. Homebrew and Scoop publishing are stubbed and disabled until binaries are signed.
+CI runs vet, tests with the race detector, lint and cross-compilation for all six targets. Idle detection and keychain access avoid cgo; releases are built with `CGO_ENABLED=0`. Automatic Homebrew and Scoop publishing from GoReleaser is stubbed and disabled until binaries are signed; the Scoop bucket above is maintained separately and tracks new releases.
 
 Troubleshooting: run `hookbell doctor` first. It checks the config, secrets, connectivity to each channel, idle detection, installed hooks (duplicates, `disableAllHooks`, managed settings), and prints the log and state locations. If replies never arrive, `doctor` also asks Telegram whether a webhook is set on the bot: a webhook makes `getUpdates` fail with a 409 conflict, so remove it with the Bot API `deleteWebhook` method. Then read the log, with `HOOKBELL_DEBUG=1` if needed.
 
