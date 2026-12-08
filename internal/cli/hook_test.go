@@ -282,6 +282,52 @@ func TestTurnStartThenShortFinished(t *testing.T) {
 	}
 }
 
+func TestFinishedHeldWhileBackgroundPending(t *testing.T) {
+	f := setup(t, "")
+	stop := func(tasks string) string {
+		return `{"session_id":"sb","hook_event_name":"Stop","last_assistant_message":"done","background_tasks":` + tasks + `}`
+	}
+	hook(t, "turn-start", `{"session_id":"sb","hook_event_name":"UserPromptSubmit","prompt":"x"}`)
+	startedAt := func() time.Time {
+		st, _ := state.OpenDefault().Read()
+		return st.TurnStarts["sb"]
+	}
+	before := startedAt()
+
+	hook(t, "finished", stop(`[{"id":"a1","type":"subagent","status":"running","description":"step 2"}]`))
+	if len(f.slack)+len(f.tg) != 0 {
+		t.Fatal("finished sent while a subagent is running")
+	}
+	log, _ := os.ReadFile(filepath.Join(filepath.Dir(os.Getenv("HOOKBELL_CONFIG")), "hb.log"))
+	if !strings.Contains(string(log), "background-pending") {
+		t.Errorf("log: %s", log)
+	}
+	st, _ := state.OpenDefault().Read()
+	if len(st.Dedupe) != 0 || len(st.Sends) != 0 || !startedAt().Equal(before) {
+		t.Errorf("held stop touched state: %+v", st)
+	}
+
+	// A monitor alone does not hold; use a session without a recorded start so
+	// the short-turn filter does not apply.
+	hook(t, "finished", `{"session_id":"sm","hook_event_name":"Stop","last_assistant_message":"done","background_tasks":[{"id":"m","type":"monitor","status":"running"}]}`)
+	if len(f.slack) != 1 {
+		t.Fatalf("monitor-only: slack=%d", len(f.slack))
+	}
+	// Empty list sends too (different session, so not deduped).
+	hook(t, "finished", `{"session_id":"se","hook_event_name":"Stop","last_assistant_message":"done","background_tasks":[]}`)
+	if len(f.slack) != 2 {
+		t.Fatalf("empty list: slack=%d", len(f.slack))
+	}
+}
+
+func TestFinishedNotHeldWhenSettingOff(t *testing.T) {
+	f := setup(t, "hold_finished_while_background = false")
+	hook(t, "finished", `{"session_id":"s9","hook_event_name":"Stop","last_assistant_message":"done","background_tasks":[{"type":"subagent","status":"running"}]}`)
+	if len(f.slack) != 1 {
+		t.Fatalf("slack=%d", len(f.slack))
+	}
+}
+
 func TestDedupeAndDisabled(t *testing.T) {
 	f := setup(t, "")
 	hook(t, "permission", permIn)

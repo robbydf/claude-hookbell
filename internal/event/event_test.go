@@ -180,3 +180,38 @@ func TestBuildPermissionRequestCarriesToolAndPreview(t *testing.T) {
 		t.Errorf("%+v", q)
 	}
 }
+
+func TestPendingBackground(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+		want int
+	}{
+		{"absent", `{}`, 0},
+		{"empty", `{"background_tasks":[]}`, 0},
+		{"running subagent", `{"background_tasks":[{"id":"a","type":"subagent","status":"running"}]}`, 1},
+		{"running shell", `{"background_tasks":[{"id":"a","type":"shell","status":"running"}]}`, 1},
+		{"empty status is pending", `{"background_tasks":[{"id":"a","type":"subagent"}]}`, 1},
+		{"type case-insensitive", `{"background_tasks":[{"type":"Subagent","status":"Running"}]}`, 1},
+		{"monitor ignored", `{"background_tasks":[{"type":"monitor","status":"running"}]}`, 0},
+		{"teammate ignored", `{"background_tasks":[{"type":"teammate","status":"running"}]}`, 0},
+		{"unknown type ignored", `{"background_tasks":[{"type":"future","status":"running"}]}`, 0},
+		{"completed", `{"background_tasks":[{"type":"subagent","status":"completed"}]}`, 0},
+		{"failed", `{"background_tasks":[{"type":"shell","status":"failed"}]}`, 0},
+		{"killed", `{"background_tasks":[{"type":"shell","status":"killed"}]}`, 0},
+		{"stopped", `{"background_tasks":[{"type":"shell","status":"stopped"}]}`, 0},
+		{"cancelled", `{"background_tasks":[{"type":"shell","status":"Cancelled"}]}`, 0},
+		{"canceled", `{"background_tasks":[{"type":"shell","status":"canceled"}]}`, 0},
+		{"error", `{"background_tasks":[{"type":"subagent","status":"ERROR"}]}`, 0},
+		{"mixed", `{"background_tasks":[{"type":"subagent","status":"completed"},{"type":"shell","status":"running"},{"type":"subagent","status":"running"},{"type":"monitor","status":"running"}]}`, 2},
+	}
+	for _, tc := range tests {
+		in, err := ParseInput(strings.NewReader(tc.json))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := in.PendingBackground(); got != tc.want {
+			t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
