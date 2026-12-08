@@ -1,6 +1,6 @@
 {
   "name": "hookbell",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Phone alerts via Slack and/or Telegram when Claude Code needs you. Requires the hookbell binary on PATH.",
   "author": {
     "name": "Robenie Fernandez"
