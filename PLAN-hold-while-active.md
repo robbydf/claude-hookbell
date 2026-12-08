@@ -186,6 +186,19 @@ checked by `CheckTrustedDir`). All new state is read/written through `state.Stor
 (trusted dir, lock, caps). Respond reads signals from `replyStore`. No new files, no
 new network calls, no secrets in new state.
 
+## Implementation workflow
+
+1. Implement in this order, committing each step on `ccr-8df3016f-cfur8e`:
+   config (D1) -> state fields and prune -> `filter`/staleness helpers -> legacy hold in
+   `deliver` (D2, D3) -> respond hold (D4) -> docs. Run `go vet ./...` and
+   `go test ./...` after each step.
+2. When implementation (or a meaningful chunk of it) is done, run `/review-code-loop`
+   on the branch diff before opening the pull request. The loop reviews with an
+   independent model, fixes findings, and repeats until clean. Do not open the PR
+   until it finishes; report its rounds and any unresolved findings.
+3. After the loop: delete `PLAN-hold-while-active.md`, run the manual verification
+   steps below, then open a draft PR.
+
 ## Files touched
 
 - `internal/config/config.go` (+ tests): field, default, validation, env, TOML.
