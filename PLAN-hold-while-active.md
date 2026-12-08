@@ -80,7 +80,7 @@ poll gap cannot lose a cancel). All under the state lock; added to `State.init`,
 - `LastAlert map[string]AlertRecord` (`{Time, Kind}`): newest handled alert of S.
 - `ToolDone map[string][]ToolDoneRecord` keyed by session, bounded to the last 16
   (`{Time, Tool}`).
-- `Holding map[string]HoldRecord` keyed `session|kind`: `{Start, Owner, Held bool}`.
+- `Holding map[string]HoldRecord` keyed `session|kind`: `{Start, T, Owner, Held bool}`.
 
 **Writers, in `hookParent` code order:** `turn-start` branch writes `TurnStarts` (as
 today). `LastFinished`/`LastAlert` are written only AFTER `handledByRespond` returns
@@ -88,7 +88,9 @@ false and AFTER the `hold_finished_while_background` early return (so respond-ow
 prompts, whose follow-up `permission_prompt` Notification is suppressed, never cancel
 their own hold, and background-held Dones touch nothing). `session-start` writes
 none. The timestamp is taken once and used both for the write and as `a.Time` (`T`).
-`runToolDone` appends to `ToolDone` only when `only_when_away` and
+`runToolDone` always appends `AskUserQuestion` and `ExitPlanMode` entries to `ToolDone`
+(rare tools, so an answer before the child's first probe is still seen), and appends
+other tools only when `only_when_away` and
 `hold_while_active_timeout > 0` AND a record with `Held == true` exists for the
 session (it uses `state.OpenDefault()` when replies are off).
 
@@ -108,23 +110,32 @@ info log `hold-cap`.
 - `TurnStarts[S] > T` (user sent a prompt; cancels everything held for S).
 - `LastFinished[S] > T` (cancels held `permission`/`question`/`plan`/`idle`; a held
   `finished` is its own event and is handled by takeover).
-- `LastAlert[S].Time > T` with kind `permission`/`question`/`plan` (a newer prompt
-  supersedes older held alerts of S; same kind+session is handled by takeover).
+- `LastAlert[S].Time > T` with kind `permission`/`question`/`plan` and a kind different
+  from the held alert's (a newer prompt of another kind supersedes older held alerts of
+  S; same kind is decided by takeover above).
 - `ToolDone[S]` has an entry after `T` with `Tool` equal to the held alert's tool, for
   `permission`/`question`/`plan` only (`idle`/`finished` ignore tool-done). Because a
   `Notification` `permission_prompt` alert has no `a.Tool` (`event.Build` sets it only
   for `PreToolUse`/`PermissionRequest`), the hook parent derives the tool from the
   message with a strict pattern `^Claude needs your permission to use (.+)$` and stores
   it in the spool (`spool.Tool`). `question`/`plan` from `PreToolUse` already carry
-  `AskUserQuestion`/`ExitPlanMode`. If the pattern does not match, cancel on any
+  `AskUserQuestion`/`ExitPlanMode`. The expected `permission_prompt` message is pinned
+  in a test fixture, and a non-match is logged at debug so wording changes show up. If
+  the pattern does not match, cancel on any
   tool-done after `T` (documented: widens false cancels).
-- Idle vs finished (one turn, both held): a held `idle` is dropped if a live
-  `Holding[S|finished]` exists, or `LastFinished[S]` is after `TurnStarts[S]`; if
-  `TurnStarts[S]` is missing, fall back to "`LastFinished[S]` within the hold window
-  before T". A held `finished` is not cancelled by the same turn's `idle`.
+- Idle vs finished (one turn): a held `idle` is dropped only if the Done was or will be
+  delivered this turn: a live `Holding[S|finished]` exists, or `Dedupe[S|finished]`
+  (written only when a Done was actually sent) is after `TurnStarts[S]`; if
+  `TurnStarts[S]` is missing, fall back to "`Dedupe[S|finished]` within the hold window
+  before T". `LastFinished` is NOT used for this (it is written even when the Done is
+  disabled or suppressed as a short turn, which would drop every idle alert). A held `finished` is not cancelled by the same turn's `idle`.
 
-Takeover keeps the newest alert text: at most one holder per session and kind; an older
-holder exits when it no longer owns the record.
+**Takeover is decided by hook time, not write order:** `HoldRecord` stores the alert's
+hook time `T`. A child claims `Holding[S|K]` only if its `T` is >= the stored `T`;
+otherwise it exits as `superseded` without sending. A holder exits as soon as it sees a
+record with a newer `T` or a different owner. A newer same-kind alert never cancels via
+`LastAlert` (that rule applies only to a *different* kind); ownership alone decides, so
+exactly the newest alert of (S,K) is sent. At most one holder per session and kind.
 
 Known limitations (documented in `docs/limitations.md`):
 - Legacy path, replies off: user approves a permission prompt in the terminal and the
@@ -144,9 +155,11 @@ but on Windows only `os.Interrupt` is caught, so the signal alone is not relied 
   InputHash, Created filled in; no ChatID/Slack message). Then today's `MarkTerminal`
   (from `tool-done`, matched by exact session/tool/input hash) and `ResolveSession`
   (`finished`/`turn-start`) resolve it unchanged, and each tick the hold checks
-  `Pending[id].Resolved`. The dispatcher, edit and expiry code must ignore a request
-  with no ChatID or Slack message; this is verified by test and by code reading (it
-  already holds briefly today for the `ReserveID` placeholder).
+  `Pending[id].Resolved`. The code that reads `Pending`
+  (`reply.Dispatcher.Handle`, `reply.SlackDispatcher.Handle`, `reply.Waiter.check`,
+  `Prune`, and the cleanup edits in `respond.go`) must skip or tolerate a request with no
+  ChatID/MessageID and `Resolved == ""` without calling Telegram or Slack; verified by
+  tests per function (it already holds briefly today for the `ReserveID` placeholder).
 - Loop 5s ticks (own 10s idle probe timeout) until away, hold bound, `ctx` cancelled, or
   the placeholder resolved. Respond holds write no `Holding` record and do not count
   toward the cap (one per request, bounded by the hook timeout). Respond writes no
@@ -213,14 +226,19 @@ new network calls, no secrets in new state.
   record (older than timeout+30s) is ignored by cap/takeover/idle rule and pruned.
 - Cap: with 20 live records a new alert is still sent when the user is away (one
   `Away` check, no hold), never skipped.
-- Tool-done gate: no state write when no `Held` record exists for the session.
+- Tool-done gate: no state write for ordinary tools when no `Held` record exists for the
+  session; `AskUserQuestion`/`ExitPlanMode` always recorded; `ToolDone` capped at 16
+  entries per session.
+- Takeover order: the newer alert's child claims `Holding` first, the older claims
+  second: the older exits `superseded`, the newer sends.
+- Idle vs finished: `finished` disabled, or suppressed as a short turn, then a held `idle`
+  is sent; Done sent, then a held `idle` is dropped; both held: one alert, the Done.
 - Parallel tools: unrelated `tool-done` does not cancel a held permission; matching tool does.
 - Replies on: respond holds, then the `permission_prompt` Notification hook fires; the
   alert is still sent with buttons after the user goes idle.
 - Respond runtime cap: `Expires` never exceeds hook start + 3600s - 60s; hold gives up
   when too little time remains.
 - Age suffix lives outside `Message`; a long question still fits/falls back as before.
-- `tool-done` without a live `Holding` record writes no state.
 - Respond: user-active holds in-process, releases to a buttons alert with `Expires`
   from release time; cancelled by `ctx`, and (without any signal, Windows-style) by
   `tool-done`/`MarkTerminal` or `finished`/`turn-start` resolving the placeholder;
