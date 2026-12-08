@@ -224,7 +224,7 @@ func Suspicious(s string) (reason string, bad bool) {
 				return ReasonHidden, true
 			}
 		case r == 0x200D:
-			if i == 0 || i+1 >= len(rs) || !(unicode.Is(unicode.So, rs[i-1]) || rs[i-1] == 0xFE0F) || !unicode.Is(unicode.So, rs[i+1]) {
+			if i == 0 || i+1 >= len(rs) || (!unicode.Is(unicode.So, rs[i-1]) && rs[i-1] != 0xFE0F) || !unicode.Is(unicode.So, rs[i+1]) {
 				return ReasonHidden, true
 			}
 		case r >= 0xFE00 && r <= 0xFE0F, r >= 0xE0100 && r <= 0xE01EF:

@@ -315,7 +315,7 @@ func defuse(s string) string {
 		case '`':
 			rs[i] = 'ˋ'
 		case '_':
-			if !(alnum(i-1) && alnum(i+1)) {
+			if !alnum(i-1) || !alnum(i+1) {
 				rs[i] = '＿'
 			}
 		}

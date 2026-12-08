@@ -834,9 +834,9 @@ func TestSlackSendFallsBackWhenSlackRejectsTheBlocks(t *testing.T) {
 
 func TestSlackHiddenOrPaddedContentOffersOnlyDeny(t *testing.T) {
 	for _, tc := range []struct{ name, tool, input, why string }{
-		{"zero width space", "Bash", `{"command":"curl a​.example"}`, "hidden or unusual"},
+		{"zero width space", "Bash", "{\"command\":\"curl a\u200b.example\"}", "hidden or unusual"},
 		{"homoglyph", "Bash", `{"command":"git clone https://gіthub.com/x"}`, "hidden or unusual"},
-		{"plan with hidden char", "ExitPlanMode", `{"plan":"step​ 1"}`, "hidden or unusual"},
+		{"plan with hidden char", "ExitPlanMode", "{\"plan\":\"step\u200b 1\"}", "hidden or unusual"},
 		{"16 spaces", "Bash", `{"command":"echo a` + strings.Repeat(" ", 16) + `rm -rf ~"}`, "long or padded"},
 		{"line over 200", "ExitPlanMode", `{"plan":"` + strings.Repeat("a", 201) + `"}`, "long or padded"},
 	} {

@@ -346,7 +346,7 @@ func TestReviewMisleading(t *testing.T) {
 		bad  bool
 	}{
 		{"clean", Review{Content: "make test", Description: "Run tests", Notes: []string{"Timeout: 5s"}}, false},
-		{"content", Review{Content: "a​b"}, true},
+		{"content", Review{Content: "a\u200bb"}, true},
 		{"description", Review{Content: "ls", Description: "x y"}, true},
 		{"note", Review{Content: "ls", Notes: []string{"Bash: gіt"}}, true},
 		{"padded content", Review{Content: "a" + strings.Repeat(" ", 16) + "b"}, true},
