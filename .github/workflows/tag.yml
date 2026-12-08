@@ -1,0 +1,77 @@
+name: Tag release
+
+# Run by hand from the Actions tab: creates an annotated vX.Y.Z tag and starts
+# the Release workflow for it. A tag pushed with GITHUB_TOKEN does not trigger
+# other workflows' push events, so the release is started explicitly via
+# workflow_dispatch (which GITHUB_TOKEN is allowed to trigger).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to tag, e.g. v0.4.0"
+        required: true
+        type: string
+      ref:
+        description: "Branch or commit to tag"
+        required: false
+        default: main
+        type: string
+
+permissions:
+  contents: write # push the tag
+  actions: write # start the Release workflow
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    name: create tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must look like v1.2.3, got '$VERSION'"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Check tag and plugin version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null || \
+             git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null; then
+            echo "::error::tag $VERSION already exists"
+            exit 1
+          fi
+          plugin=$(jq -r .version .claude-plugin/plugin.json)
+          if [ "v$plugin" != "$VERSION" ]; then
+            echo "::error::.claude-plugin/plugin.json has version $plugin, expected ${VERSION#v}"
+            exit 1
+          fi
+
+      - name: Create and push tag
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$VERSION" -m "$VERSION"
+          git push origin "refs/tags/$VERSION"
+          echo "Tagged $(git rev-parse --short "$VERSION^{commit}") as $VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Start Release workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$VERSION"
