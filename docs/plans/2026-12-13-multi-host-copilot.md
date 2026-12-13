@@ -101,6 +101,7 @@ Who does each task, under orchestrate-with-subagents routing. Opus orchestrates 
 | D13 | Show which app sent an alert | Add an "App: Copilot" field line for non-Claude hosts only; Claude alerts byte-identical | User choice |
 | D14 | When to push | Commit locally per task; push only when the work is done or CI verification is needed | User: conserve GitHub Actions minutes |
 | D15 | Minimal test churn (follows A1) | Keep `readInput(r)` as the Claude wrapper and add `readHostInput(r, h)`; keep `enrichAlert`/`respond` signatures; only `hookParent`, `runToolDone`, `handledByRespond` gain `h`, and none is called from tests | Existing test files stay unedited |
+| D16 | Version bump (added during implementation) | Bump `.claude-plugin/plugin.json`, root `plugin.json` and the `TestPluginManifest` pin from 0.5.0 to 0.6.0 (commit 8a2ef1d) | User asked mid-implementation: latest release is v0.5.0 and the version was not bumped. A deliberate exception to A1/D15 for these three lines only |
 
 ## Design alternatives
 
