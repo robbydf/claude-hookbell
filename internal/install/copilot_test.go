@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -40,6 +41,8 @@ func TestRenderCopilotDefault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A Windows checkout may convert the file to CRLF line endings.
+	want = bytes.ReplaceAll(want, []byte("\r\n"), []byte("\n"))
 	if got := renderCopilot(t, DefaultBinary); !bytes.Equal(got, want) {
 		t.Fatalf("plugin hooks.json differs from RenderCopilot(%q)\n got: %s\nwant: %s", DefaultBinary, got, want)
 	}
@@ -180,11 +183,13 @@ func TestInstallCopilotFresh(t *testing.T) {
 	if !bytes.Equal(got, renderCopilot(t, DefaultBinary)) {
 		t.Error("content differs from render")
 	}
-	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
-		t.Errorf("file mode = %v", st.Mode().Perm())
-	}
-	if st, _ := os.Stat(filepath.Dir(path)); st.Mode().Perm() != 0o700 {
-		t.Errorf("dir mode = %v", st.Mode().Perm())
+	if runtime.GOOS != "windows" { // Windows has no Unix permission bits
+		if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+			t.Errorf("file mode = %v", st.Mode().Perm())
+		}
+		if st, _ := os.Stat(filepath.Dir(path)); st.Mode().Perm() != 0o700 {
+			t.Errorf("dir mode = %v", st.Mode().Perm())
+		}
 	}
 }
 
@@ -421,7 +426,7 @@ func TestInstallCopilotOverStale(t *testing.T) {
 	if b, _ := os.ReadFile(path); !bytes.Equal(b, renderCopilot(t, DefaultBinary)) {
 		t.Error("not overwritten")
 	}
-	if st, _ := os.Stat(path); st.Mode().Perm() != 0o640 {
+	if st, _ := os.Stat(path); runtime.GOOS != "windows" && st.Mode().Perm() != 0o640 {
 		t.Errorf("mode = %v", st.Mode().Perm())
 	}
 	ents, _ := os.ReadDir(dir)
