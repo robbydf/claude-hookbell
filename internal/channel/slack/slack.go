@@ -346,6 +346,9 @@ func render(r channel.Rendered) (text, fallback string) {
 	var b strings.Builder
 	b.WriteString("*" + esc(r.Title) + "*\n")
 	b.WriteString("Project: " + esc(r.Project))
+	if r.App != "" {
+		b.WriteString("\nApp: " + esc(r.App))
+	}
 	if r.Branch != "" {
 		b.WriteString("\nBranch: " + esc(r.Branch))
 	}
