@@ -47,6 +47,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	doctorChannels(r, cfg)
 	doctorIdle(r, cfg)
 	doctorHooks(r)
+	doctorCopilot(r)
 	doctorReplies(r, cfg)
 	doctorOverrides(r)
 	logPath := cfg.General.LogFile
@@ -287,6 +288,42 @@ func doctorHooks(r *report) {
 		if only {
 			r.fail("managed settings %s set allowManagedHooksOnly: hooks from settings.json and plugins will not fire unless the plugin is force-enabled by managed settings", mp)
 		}
+	}
+}
+
+// doctorCopilot checks the Copilot hook file. It stays silent unless the
+// Copilot home directory exists.
+func doctorCopilot(r *report) {
+	home, err := install.CopilotHome()
+	if err != nil {
+		return
+	}
+	if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
+		return
+	}
+	path, err := install.CopilotPath()
+	if err != nil {
+		return
+	}
+	st, err := install.InspectCopilot(path)
+	if err != nil {
+		r.warn("copilot: cannot read %s: %s", path, cleanText(err))
+		return
+	}
+	plugin := install.CopilotPluginInstalled()
+	switch {
+	case st == install.CopilotCurrent && plugin:
+		r.warn("copilot: both the hook file and the hookbell plugin are active: alerts would be sent twice (remove one)")
+	case st == install.CopilotCurrent:
+		r.ok("copilot: hooks installed (%s)", path)
+	case st == install.CopilotStale:
+		r.warn("copilot: %s is out of date (run `hookbell install --host copilot`)", path)
+	case st == install.CopilotForeign:
+		r.warn("copilot: %s is not a hookbell hook file", path)
+	case plugin:
+		r.ok("copilot: hooks provided by the hookbell plugin")
+	default:
+		r.warn("copilot: no hookbell hooks found (run `hookbell install --host copilot` or install the plugin)")
 	}
 }
 
