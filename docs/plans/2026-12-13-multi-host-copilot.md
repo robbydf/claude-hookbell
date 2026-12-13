@@ -6,11 +6,11 @@ plan-work-status: reviewing
 
 > **For agentic workers:** implement this plan with the `orchestrate-with-subagents` skill, wave by wave, in the order **Delegation at a glance** gives: the tasks in a wave run in parallel, and each wave starts after the previous one is verified. Each task's **Delegate** line says which model implements it and which reviews it. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Let hookbell alert (and take permission replies) for GitHub Copilot sessions as well as Claude Code, through a per-host input-adapter seam that OpenCode can later plug into.
+**Goal:** Let hookbell send one-way phone alerts for GitHub Copilot sessions as well as Claude Code, through a per-host input-adapter seam that OpenCode can later plug into.
 
-**Architecture:** `internal/event` gains a `Host` type and an `Adapter` interface (claude adapter = today's parser, new copilot adapter); the hook CLI takes `--host copilot` and threads the host to parsing, respond suppression, the reply decision encoder and the alert renderers. Copilot install/plugin/doctor live in new per-host functions beside the untouched Claude code.
+**Architecture:** `internal/event` gains a `Host` type and an `Adapter` interface (claude adapter = today's parser, new copilot adapter); the hook CLI takes `--host copilot` and threads the host to parsing, the respond-suppression check and the alert renderers. Copilot gets no phone replies. Copilot install/plugin/doctor live in new per-host functions beside the untouched Claude code.
 
-**Tech stack:** Go 1.26 standard library only; existing packages `internal/{event,cli,install,reply,state,channel}`; GitHub Actions + GoReleaser.
+**Tech stack:** Go 1.26 standard library only; existing packages `internal/{event,cli,install,channel}`; GitHub Actions + GoReleaser.
 
 **Request:** "/plan-work Do your suggested tasks 1 and 2" — (1) split internal/event into an app-neutral Alert plus one input adapter per app (claude, copilot, opencode-ready); (2) add GitHub Copilot app support: new hooks.json/plugin, field mapping, a different idle signal, a new install target, doctor checks.
 
@@ -19,11 +19,12 @@ plan-work-status: reviewing
 **Goals:**
 
 - G1: `internal/event` split into the app-neutral `Alert` plus per-host input adapters (claude, copilot), with no behaviour change for Claude (proved by: Task 1 tests + unchanged existing suite)
-- G2: `hookbell hook --host copilot <kind>` produces correct alerts from Copilot PascalCase payloads (proved by: Task 2 fixture tests, Task 3 CLI tests)
-- G3: Copilot permission prompts can be allowed/denied from the phone (proved by: Task 4 tests on the Copilot decision shape)
-- G4: `hookbell install/uninstall --host copilot` and a Copilot plugin in this repo (proved by: Task 5 tests, Task 6 hooks.json consistency test)
-- G5: `hookbell doctor` covers Copilot (proved by: Task 7 tests)
-- G6: Docs: README + `docs/copilot.md` (proved by: Task 8 review)
+- G2: `hookbell hook --host copilot <kind>` produces correct one-way alerts from Copilot payloads (proved by: Task 1 fixture tests, Task 5 CLI tests)
+- G4: `hookbell install/uninstall --host copilot` and a Copilot plugin in this repo (proved by: Task 2 tests incl. plugin hooks.json golden test, Task 4 CLI tests)
+- G5: `hookbell doctor` covers Copilot (proved by: Task 4 tests)
+- G6: Docs: README + `docs/copilot.md` (proved by: Task 6 review)
+
+(G3, phone replies for Copilot permissions, was dropped when D4 was revised; see N7.)
 
 **Non-goals:**
 
@@ -33,13 +34,14 @@ plan-work-status: reviewing
 - N4: Copilot cloud agent support (why: non-interactive, no user to alert)
 - N5: Publishing the Copilot plugin to a marketplace (why: later)
 - N6: Session names for Copilot (why: Copilot exposes no session title)
+- N7: Any phone replies for Copilot, including permissions (why: D4 revised; Copilot's permissionRequest fires before its own rules/auto-allow, so it would intercept nearly every tool call)
 
 **Anti-goals:**
 
-- A1: Claude behaviour or hook output changes in any way; existing tests and `hooks/hooks.json` unchanged (checked by: full `go test -race ./...` with no edits to existing assertions; `git diff hooks/hooks.json` empty)
-- A2: A Copilot hook blocks, denies, or exits non-zero (Copilot treats exit 2 / crashes on preToolUse as deny), except `respond` printing a phone decision (checked by: Task 3/4 tests asserting exit 0 and empty stdout on errors)
-- A3: Copilot traffic suppresses Claude alerts or vice versa via shared state (checked by: Task 4 test on per-host respond-seen keying)
-- A4: No new runtime dependencies, no cgo (checked by: `git diff go.mod go.sum` empty; CGO_ENABLED=0 cross-build in CI)
+- A1: Claude behaviour or hook output changes in any way; existing tests and `hooks/hooks.json` unchanged (checked by: `go test -race ./...` with no edits to existing test files; `git diff main -- hooks/hooks.json .claude-plugin/` empty)
+- A2: A Copilot hook blocks, denies, prints to stdout, or exits non-zero (checked by: Task 5 `TestCopilotHookErrorsExitZero`)
+- A3: Copilot traffic suppresses Claude alerts or vice versa via shared state (checked by: Task 5 `TestCopilotNotSuppressedByClaudeRespond`)
+- A4: No new runtime dependencies, no cgo (checked by: `git diff main -- go.mod go.sum` empty; CGO_ENABLED=0 cross-builds)
 
 ## Delegation at a glance
 
@@ -48,18 +50,16 @@ Who does each task, under orchestrate-with-subagents routing. Opus orchestrates 
 | Task | Work | Implementer | Reviewer | Depends on | Wave |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `event.Host`, `Adapter`, claude + copilot adapters, Host on HookInput/Alert | `sonnet` | `sonnet` | none | 1 |
-| 2 | `State.RespondSeenByHost` + helpers | `haiku` | `sonnet` | none | 1 |
-| 3 | `install/copilot.go`, Copilot plugin files, tag.yml version check | `sonnet` | `sonnet` | none | 1 |
-| 4 | "App:" line in rendered alerts | `haiku` | `sonnet` | 1 | 2 |
-| 5 | `reply.DecisionFor` (Copilot decision shape) | `sonnet` | `sonnet` | 1 | 2 |
-| 6 | `install`/`uninstall --host copilot` + `doctorCopilot` | `sonnet` | `sonnet` | 1, 3 | 2 |
-| 7 | `hookbell hook --host` wiring in hook.go/respond.go | `sonnet` | `opus` (subagent) | 1, 2, 4, 5 | 3 |
-| 8 | Docs: README, `docs/copilot.md`, `docs/hooks.md` | `sonnet` | `sonnet` | 1-7 | 4 |
+| 2 | `install/copilot.go`, Copilot plugin files, tag.yml version check | `sonnet` | `sonnet` | none | 1 |
+| 3 | "App:" line in rendered alerts | `haiku` | `sonnet` | 1 | 2 |
+| 4 | `install`/`uninstall --host copilot` + `doctorCopilot` | `sonnet` | `sonnet` | 1, 2 | 2 |
+| 5 | `hookbell hook --host` wiring in hook.go/respond.go | `sonnet` | `opus` (subagent) | 1, 3 | 3 |
+| 6 | Docs: README, `docs/copilot.md`, `docs/hooks.md` | `sonnet` | `sonnet` | 1-5 | 4 |
 | Final | Whole-branch review (review-code-loop) | n/a | `sonnet` | all | last |
 
-**Totals (implementers):** 2 `haiku` · 6 `sonnet` · 0 `opus`. Tasks in the same wave run in parallel, and two tasks in a wave never touch the same file. Reviews always run in a separate subagent, never by the implementer reviewing its own work.
+**Totals (implementers):** 1 `haiku` · 5 `sonnet` · 0 `opus`. Tasks in the same wave run in parallel, and two tasks in a wave never touch the same file. Reviews always run in a separate subagent, never by the implementer reviewing its own work.
 
-**Routing calls worth a second look:** Task 7 reviewer is `opus` because it gates permission-granting output and the cross-host suppression anti-goals (A2, A3). Task 5 implementer is `sonnet` rather than `haiku` because it emits allow/deny decisions.
+**Routing calls worth a second look:** Task 5 reviewer is `opus` because it guards the cross-host suppression and never-block anti-goals (A2, A3) in the hook entry point.
 
 ## Context
 
@@ -89,16 +89,18 @@ Who does each task, under orchestrate-with-subagents routing. Opus orchestrates 
 | D1 | How does the binary know the host? | `--host copilot` flag on `hookbell hook`; absent = claude | Explicit, testable; existing Claude installs unchanged |
 | D2 | Copilot payload format | PascalCase event names / snake_case fields ("VS Code compatible") | Closest to current parser; Claude matcher semantics and tool names |
 | D3 | Idle alert on Copilot | None; ✅ Done covers it | Copilot has no main-agent idle_prompt; no timers |
-| D4 | Phone replies on Copilot | Permission allow/deny only; questions/plans stay one-way | Copilot permissionRequest output has no updatedInput |
+| D4 | Phone replies on Copilot | **Revised after review:** none. Copilot alerts are one-way only (🔐 Permission alerts come from the `Notification permission_prompt` hook, which fires only when Copilot really prompts) | Copilot runs `permissionRequest` before its rules/session approvals/auto-allow, so a reply hook would intercept nearly every tool call and stall the agent while away; sandbox-bypass requests ignore a hook allow |
 | D5 | Copilot install target | `~/.copilot/hooks/hookbell.json` (honours `COPILOT_HOME`), owned wholly by hookbell: install writes it, uninstall deletes it | No merge into user settings; user-level hooks dir is documented |
 | D6 | Copilot plugin packaging | In this repo: root `plugin.json` (Agent Plugins 1.0 schema) + `com.github.copilot/hooks/hooks.json` | `copilot plugin install robbydf/claude-hookbell` works; Claude Code ignores these files |
 | D7 | Doctor for Copilot | Check hook file present and current; warn on duplicate (hook file + plugin both active). No disableAllHooks check | User choice |
 | D8 | OpenCode readiness | Adapter seam only: host type + per-host adapter, claude and copilot implementations; no OpenCode code | Keep scope tight |
 | D9 | Copilot plugin detection for doctor (fact) | Best effort: look for an installed plugin named `hookbell` under `~/.copilot/installed-plugins/` (`config.json` holds metadata but is internal state) | Docs: cli-config-dir-reference |
-| D10 | Copilot hook set (follows D3/D4, facts) | Notification permission_prompt→permission, Notification elicitation_dialog→question, PreToolUse AskUserQuestion→question, Stop→finished, UserPromptSubmit→turn-start, SessionStart→session-start, PermissionRequest *→respond (timeoutSec 3600), PostToolUse/PostToolUseFailure *→tool-done. No idle, no plan (Copilot documents no plan-mode tool). Non-respond timeoutSec 10 | Derived from docs |
+| D10 | Copilot hook set (follows D3/D4, facts) | Notification permission_prompt→permission, Notification elicitation_dialog→question, PreToolUse AskUserQuestion→question, Stop→finished, UserPromptSubmit→turn-start, SessionStart→session-start, PostToolUse/PostToolUseFailure *→tool-done (needed so a held question alert is dropped when answered in the terminal). No idle, no plan, no PermissionRequest. All timeoutSec 10 | Derived from docs + D4 |
 | D11 | Commit per task? | Yes: one commit per verified task on `claude/inspiring-bell-pxaxl2`, push + draft PR at the end | User choice |
-| D12 | Respond-seen suppression across hosts (follows A3) | Keep `State.RespondSeen` for claude unchanged; add `State.RespondSeenByHost map[string]time.Time` for other hosts. Under copilot, the legacy `permission` alert is silenced only by a recent copilot respond; the copilot `question` alert is never silenced (copilot respond does not handle questions) | Avoid cross-host suppression |
+| D12 | Respond-seen suppression across hosts (follows A3, D4) | `handledByRespond` returns false for every non-Claude host, so Copilot one-way alerts are never silenced by Claude's `RespondSeen`; no state change | Copilot has no respond hook |
 | D13 | Show which app sent an alert | Add an "App: Copilot" field line for non-Claude hosts only; Claude alerts byte-identical | User choice |
+| D14 | When to push | Commit locally per task; push only when the work is done or CI verification is needed | User: conserve GitHub Actions minutes |
+| D15 | Minimal test churn (follows A1) | Keep `readInput(r)` as the Claude wrapper and add `readHostInput(r, h)`; keep `enrichAlert`/`respond` signatures; only `hookParent`, `runToolDone`, `handledByRespond` gain `h`, and none is called from tests | Existing test files stay unedited |
 
 ## Design alternatives
 
@@ -109,18 +111,16 @@ Who does each task, under orchestrate-with-subagents routing. Opus orchestrates 
 | A: Minimal switches | minimal surface | Alias fields on HookInput + `Host` value; switches in parse, respond, Decision, state, install | ~8 files, tiny diffs | Switch sprawl per host; HookInput grows Alt fields; no real seam for OpenCode | Rejected: fails G1 in spirit; its proportion folded into Hybrid |
 | B: Host interface | ports & adapters | New `internal/host{,/claude,/copilot,/hosts}`; 6-method `Host` + 4-method `Installer` | Callers never name a host; OpenCode = one package | 3 packages, cycle avoidance, pass-through Claude adapter, moving `doctorHooks` risks A1 | Rejected as a whole; parse-adapter seam folded into Hybrid |
 | C: Data profiles | data-driven | One `Profile` per host (aliases, entries, caps, enums) read by a generic path | Host = table row | Aliases can't express transforms (needs `Normalize` escape hatch); god-struct risk | Rejected |
-| **Hybrid** | real seam only where it varies | `event.Host` + `event.Adapter` (claude, copilot); `reply.DecisionFor`; `install/copilot.go`; new `doctorCopilot`; `State.RespondSeenByHost` | Real seam (2 adapters, OpenCode third); Claude paths untouched; no new packages | Install/doctor stay per-host functions, not abstracted | **Chosen** |
+| **Hybrid** | real seam only where it varies | `event.Host` + `event.Adapter` (claude, copilot); `install/copilot.go`; new `doctorCopilot` | Real seam (2 adapters, OpenCode third); Claude paths untouched; no new packages | Install/doctor stay per-host functions, not abstracted | **Chosen** |
 
 **Chosen design:** Parsing is the seam that varies, so it gets a real interface; everything else gets per-host functions beside the untouched Claude code.
-- `internal/event/host.go`: `type Host string`; `HostClaude Host = "claude"`, `HostCopilot Host = "copilot"`; `ParseHost(s string) (Host, error)` ("" or "claude" → HostClaude, "copilot" → HostCopilot, anything else → error); `(h Host) Label() string` ("" for claude, "Copilot" for copilot); `(h Host) SupportsKind(k Kind) bool` (copilot: false for KindIdle and KindPlan; else true); `(h Host) CanAnswer(k Kind) bool` (claude: permission, question, plan; copilot: permission only). `type Adapter interface { Host() Host; Parse(r io.Reader) (HookInput, error) }`; `AdapterFor(h Host) Adapter`.
+- `internal/event/host.go`: `type Host string`; `HostClaude Host = "claude"`, `HostCopilot Host = "copilot"`; `ParseHost(s string) (Host, error)` ("" or "claude" → HostClaude, "copilot" → HostCopilot, anything else → error); `(h Host) Label() string` ("" for claude, "Copilot" for copilot); `(h Host) SupportsKind(k Kind) bool` (copilot: false for KindIdle and KindPlan; else true). `type Adapter interface { Host() Host; Parse(r io.Reader) (HookInput, error) }`; `AdapterFor(h Host) Adapter`.
 - `internal/event/claude.go`: `claudeAdapter.Parse` calls today's `ParseInput`, which stays unchanged as the Claude entry point.
 - `internal/event/copilot.go`: `copilotAdapter.Parse` decodes (same 1 MiB cap) into an intermediate struct accepting both spellings (`session_id`/`sessionId`, `tool_name`/`toolName`, `tool_input`/`toolInput`/`toolArgs`, `transcript_path`/`transcriptPath`, `hook_event_name`, `notification_type`, `message`, `title`, `cwd`, `prompt`); snake_case wins when both are present; a `tool_input` that is a JSON string holding an object is unwrapped to the object; Claude-only fields stay zero; sets `Host = HostCopilot`.
 - `HookInput` gains `Host Host` (`json:"-"`); `Alert` gains `Host Host` (`json:"host,omitempty"`); `Build` copies `in.Host`. The claude adapter leaves Host "" so Claude alerts serialise byte-identically.
 - `internal/channel`: `Rendered` gains `App string`, set by `Fields` from `a.Host.Label()`; each channel prints an `App: <label>` line only when non-empty.
-- `internal/reply`: `DecisionFor(h event.Host, kind, input, choice) ([]byte, error)`; copilot → `{"behavior":"allow"|"deny","message"?}`, error for non-permission kinds; claude → existing `Decision`, unchanged.
-- `internal/state`: `RespondSeenByHost map[string]time.Time` (`json:"respond_seen_by_host,omitempty"`), `MarkRespondSeen(h string, now)` and `RespondActiveFor(h string, now) bool`; the claude key maps to the existing `RespondSeen`/`RespondActive`.
-- `internal/install/copilot.go`: `CopilotEntries() []Entry`, `CopilotPath() (string, error)`, `RenderCopilot(binary string) ([]byte, error)`, `InstallCopilot(path, binary string, dryRun bool, w io.Writer) error`, `UninstallCopilot(path string, dryRun bool, w io.Writer) error`, `InspectCopilot(path, binary string) (CopilotStatus, error)`, `CopilotPluginInstalled() bool`. Claude merge code untouched.
-- `internal/cli`: `--host` parsed once in `runHook`, `runInstall`, `runUninstall`; `doctorCopilot` added beside the unchanged `doctorHooks`.
+- `internal/install/copilot.go`: `CopilotEntries() []Entry`, `CopilotHome() (string, error)`, `CopilotPath() (string, error)`, `RenderCopilot(binary string) ([]byte, error)`, `InstallCopilot(path, binary string, dryRun bool, w io.Writer) error`, `UninstallCopilot(path string, dryRun bool, w io.Writer) error`, `InspectCopilot(path string) (CopilotStatus, error)`, `CopilotPluginInstalled() bool`. Claude merge code untouched.
+- `internal/cli`: `--host` parsed once in `runHook`, `runInstall`, `runUninstall`; under copilot, `respond` is a no-op (drain, exit 0) and `handledByRespond` is false; `doctorCopilot` added beside the unchanged `doctorHooks`.
 
 ## Prototype
 
@@ -129,39 +129,36 @@ Skipped: the only open question (the real PermissionRequest/Notification input t
 ## Global constraints
 
 - Go version floor stays as in `go.mod` (1.26); standard library only; `go.mod`/`go.sum` unchanged; builds with `CGO_ENABLED=0`.
-- Every `hookbell hook` invocation exits 0 and prints nothing to stdout, except `respond` printing exactly one decision JSON line for a phone answer.
-- Claude paths byte-identical: `hooks/hooks.json`, `install.Entries`, `install.Merge/Unmerge/Inspect`, `event.ParseInput`, `reply.Decision`, `doctorHooks`, and every existing test assertion stay unchanged. Existing tests may only change where a function signature gains a host parameter (mechanical call-site update, same assertions).
-- Host flag spelling: `--host <claude|copilot>`; absent = claude. Unknown host in `hookbell hook` → log error, drain stdin, exit 0. Unknown host in `install`/`uninstall` → stderr message, exit 2.
-- Copilot hook commands: shell form `hookbell hook --host copilot <kind>`; exec form `{"exec":"<abs path>","args":["hook","--host","copilot","<kind>"]}`. `timeoutSec` 3600 for respond, 10 for all others. No `async` field.
-- Label text: `Copilot`. Field line text: `App: Copilot`, placed directly after the `Project:` line.
-- Run `gofmt`, `go vet ./...`, `go test -race ./...` and `golangci-lint run` before every commit.
-- Commit per task (D11) on `claude/inspiring-bell-pxaxl2`, message `<type>: <summary>` ending with the session's Co-Authored-By/Claude-Session trailers.
+- Every `hookbell hook` invocation exits 0. Under `--host copilot` nothing is ever printed to stdout. Claude behaviour (including `respond` decisions) is unchanged.
+- Claude paths byte-identical: `hooks/hooks.json`, `.claude-plugin/`, `install.Entries`, `install.Merge/Unmerge/Inspect`, `event.ParseInput`, `reply.*`, `state.*`, `doctorHooks`, `respond`'s Claude flow. **No existing `_test.go` file is edited** (D15); all new tests go in new files.
+- Host flag: `--host <claude|copilot>`; absent = claude. In `hookbell hook`: accepted anywhere in args; last occurrence wins; a trailing `--host` with no value counts as an unknown host; unknown host → log error, `drainInput(stdin)`, exit 0. In `install`/`uninstall`: unknown host → stderr message, exit 2.
+- Copilot hook commands: shell form `hookbell hook --host copilot <kind>`; exec form `{"exec":"<abs path>","args":["hook","--host","copilot","<kind>"]}`. `timeoutSec` 10 everywhere. No `async` field.
+- Label text: `Copilot`. Field line: `App: Copilot`, placed directly after the `Project:` line.
+- Run `gofmt -l .` (empty), `go vet ./...`, `go test -race ./...` and `golangci-lint run` before every commit.
+- Commit per task (D11) on `claude/inspiring-bell-pxaxl2`; do not push per task (D14); message `<type>: <summary>` ending with the session's Co-Authored-By/Claude-Session trailers.
 
 ## File structure
 
 | File | Create / Modify | Responsibility |
 | --- | --- | --- |
-| `internal/event/host.go` | Create | `Host` type, `ParseHost`, `Label`, `SupportsKind`, `CanAnswer`, `Adapter`, `AdapterFor` |
+| `internal/event/host.go` | Create | `Host` type, `ParseHost`, `Label`, `SupportsKind`, `Adapter`, `AdapterFor` |
 | `internal/event/claude.go` | Create | `claudeAdapter` (delegates to `ParseInput`) |
 | `internal/event/copilot.go` | Create | `copilotAdapter`: Copilot payload → `HookInput` |
 | `internal/event/event.go` | Modify | `Host` field on `HookInput` and `Alert`; `Build` copies it |
 | `internal/event/host_test.go` | Create | Host/adapter tests |
-| `internal/event/testdata/copilot_*.json` | Create | Copilot fixtures (6 files, listed in Task 1) |
-| `internal/state/state.go` | Modify | `RespondSeenByHost`, `MarkRespondSeen`, `RespondActiveFor` |
-| `internal/state/state_test.go` | Modify | Tests for the above |
+| `internal/event/testdata/copilot_*.json` | Create | Copilot fixtures (listed in Task 1) |
 | `internal/install/copilot.go` | Create | Copilot entries, path, render, install, uninstall, inspect, plugin detection |
-| `internal/install/copilot_test.go` | Create | Tests incl. plugin hooks.json consistency |
+| `internal/install/copilot_test.go` | Create | Tests incl. plugin hooks.json golden and manifest checks |
 | `plugin.json` | Create | Copilot Agent Plugins 1.0 manifest |
 | `com.github.copilot/hooks/hooks.json` | Create | Copilot plugin hooks (= `RenderCopilot("hookbell")`) |
 | `.github/workflows/tag.yml` | Modify | Also check root `plugin.json` version |
 | `internal/channel/channel.go` | Modify | `Rendered.App`; `Fields` sets it |
 | `internal/channel/slack/slack.go`, `internal/channel/telegram/telegram.go` | Modify | Print `App:` line |
-| `internal/channel/channel_test.go`, `internal/channel/slack/slack_test.go`, `internal/channel/telegram/telegram_test.go` | Modify | App line tests |
-| `internal/reply/reply.go`, `internal/reply/reply_test.go` | Modify | `DecisionFor` + tests |
+| `internal/channel/app_test.go`, `internal/channel/slack/app_test.go`, `internal/channel/telegram/app_test.go` | Create | App line tests |
 | `internal/cli/installcmd.go`, `internal/cli/doctor.go` | Modify | `--host` for install/uninstall; `doctorCopilot` |
 | `internal/cli/copilot_install_test.go` | Create | CLI install/uninstall/doctor tests for Copilot |
 | `internal/cli/hook.go`, `internal/cli/respond.go` | Modify | `--host` parsing and threading |
-| `internal/cli/copilot_hook_test.go` | Create | CLI hook/respond tests for Copilot |
+| `internal/cli/copilot_hook_test.go` | Create | CLI hook tests for Copilot |
 | `README.md`, `docs/copilot.md`, `docs/hooks.md` | Modify / Create / Modify | User docs |
 
 ## Tasks
@@ -172,205 +169,175 @@ Skipped: the only open question (the real PermissionRequest/Notification input t
 
 **Files:**
 - Create: `internal/event/host.go`, `internal/event/claude.go`, `internal/event/copilot.go`, `internal/event/host_test.go`
-- Create fixtures: `internal/event/testdata/copilot_notification_permission.json`, `copilot_notification_elicitation.json`, `copilot_pretooluse_askuser.json`, `copilot_stop.json`, `copilot_permissionrequest_snake.json`, `copilot_permissionrequest_camel.json`
-- Modify: `internal/event/event.go` (`HookInput` :50, `Alert` :31, `Build` :126)
+- Create fixtures in `internal/event/testdata/`: `copilot_notification_permission.json` (camelCase `sessionId`, numeric `timestamp`), `copilot_notification_elicitation.json`, `copilot_pretooluse_askuser.json` (snake_case, ISO-string `timestamp`), `copilot_stop.json`, `copilot_posttooluse.json` (`tool_result` object), `copilot_camel_toolargs.json` (`toolName "bash"`, `toolArgs` as a JSON *string* `"{\"command\":\"ls\"}"`, numeric `timestamp`, `toolResult` object)
+- Modify: `internal/event/event.go` (`Alert` :31, `HookInput` :50, `Build` :126)
 
 **Interfaces:**
 - Consumes: existing `ParseInput(io.Reader) (HookInput, error)`, `Build`, `Kind*` consts.
-- Produces: `type Host string`; `const HostClaude Host = "claude"; const HostCopilot Host = "copilot"`; `func ParseHost(s string) (Host, error)`; `func (h Host) Label() string`; `func (h Host) SupportsKind(k Kind) bool`; `func (h Host) CanAnswer(k Kind) bool`; `type Adapter interface { Host() Host; Parse(r io.Reader) (HookInput, error) }`; `func AdapterFor(h Host) Adapter`; `HookInput.Host Host` (`json:"-"`); `Alert.Host Host` (`json:"host,omitempty"`).
+- Produces: `type Host string`; `const HostClaude Host = "claude"`; `const HostCopilot Host = "copilot"`; `func ParseHost(s string) (Host, error)`; `func (h Host) Label() string`; `func (h Host) SupportsKind(k Kind) bool`; `type Adapter interface { Host() Host; Parse(r io.Reader) (HookInput, error) }`; `func AdapterFor(h Host) Adapter`; `HookInput.Host Host` (`json:"-"`); `Alert.Host Host` (`json:"host,omitempty"`).
 
-**Done when:** `go test -race ./internal/event/...` passes and the pre-existing `TestBuild`/`TestUserPromptSubmit` assertions are unchanged.
+**Done when:** `go test -race ./internal/event/...` passes; `event_test.go` unedited.
 
 - [ ] **Step 1: Write failing tests** in `host_test.go`:
-  - `TestParseHost`: `""`→HostClaude, `"claude"`→HostClaude, `"copilot"`→HostCopilot, `"Copilot"`→error, `"opencode"`→error.
-  - `TestHostLabel`: claude→`""`, copilot→`"Copilot"`.
-  - `TestHostCapabilities`: claude SupportsKind true for all six kinds; copilot SupportsKind false for KindIdle and KindPlan, true otherwise; claude CanAnswer true for permission/question/plan, false for idle/finished; copilot CanAnswer true only for KindPermission.
-  - `TestClaudeAdapterMatchesParseInput`: for every existing `testdata/*.json` without the `copilot_` prefix, `AdapterFor(HostClaude).Parse` equals `ParseInput` (reflect.DeepEqual) and `.Host == ""`.
-  - `TestCopilotAdapter` (table over the six fixtures), asserting: `Host == HostCopilot`; notification_permission → `HookEventName "Notification"`, `NotificationType "permission_prompt"`, `SessionID "c0ffee-1"` (fixture uses camelCase `sessionId`), `Message` set; notification_elicitation → `NotificationType "elicitation_dialog"`; pretooluse_askuser → `ToolName "AskUserQuestion"`, `ToolInput` holds `questions`; stop → `HookEventName "Stop"`, `TranscriptPath` set, `LastAssistantMessage ""`, `BackgroundTasks` nil; permissionrequest_snake (`tool_name "Bash"`, `tool_input` object) and permissionrequest_camel (`toolName "bash"`, `toolArgs` as a JSON *string* `"{\"command\":\"ls\"}"`) → `ToolName` as given, `ToolInput` compacts to `{"command":"ls"}`.
-  - `TestCopilotAdapterSnakeWins`: payload with both `session_id:"a"` and `sessionId:"b"` → `"a"`.
-  - `TestCopilotAdapterLimits`: >1 MiB input → error; invalid JSON → error.
-  - `TestBuildCopiesHost`: `Build(KindFinished, HookInput{Host: HostCopilot}, now).Host == HostCopilot`; and `json.Marshal(Build(KindFinished, HookInput{}, now))` contains no `"host"` key.
-- [ ] **Step 2: Run** `go test ./internal/event/...` → FAIL (undefined: Host, ParseHost, AdapterFor).
-- [ ] **Step 3: Implement** the Interfaces above. Copilot parse: decode with the same 1 MiB cap into an intermediate struct holding both spellings for each field (`session_id`/`sessionId`, `hook_event_name`, `cwd`, `transcript_path`/`transcriptPath`, `message`, `title`, `notification_type`, `tool_name`/`toolName`, `tool_input`/`toolInput`/`toolArgs` as `json.RawMessage`, `tool_use_id`/`toolUseId`, `prompt`); snake_case wins; if the chosen tool input is a JSON string whose content is a valid JSON object, replace it with that object. `ParseInput` itself is not modified.
+  - `TestParseHost`: `""`→HostClaude, `"claude"`→HostClaude, `"copilot"`→HostCopilot; `"Copilot"`, `"opencode"` → error.
+  - `TestHostLabel`: HostClaude→`""`, HostCopilot→`"Copilot"`.
+  - `TestHostSupportsKind`: HostClaude true for KindPermission, KindIdle, KindQuestion, KindPlan, KindFinished, KindTurnStart; HostCopilot false for KindIdle and KindPlan, true for the other four.
+  - `TestClaudeAdapterMatchesParseInput`: for every `testdata/*.json` not prefixed `copilot_`, `AdapterFor(HostClaude).Parse` equals `ParseInput` (reflect.DeepEqual) and `.Host == ""`.
+  - `TestCopilotAdapter` (table over the six fixtures): all → `Host == HostCopilot`, no error; notification_permission → `HookEventName "Notification"`, `NotificationType "permission_prompt"`, `SessionID` taken from `sessionId`, `Message` non-empty; notification_elicitation → `NotificationType "elicitation_dialog"`; pretooluse_askuser → `ToolName "AskUserQuestion"`, `ToolInput` contains `questions`; stop → `HookEventName "Stop"`, `TranscriptPath` non-empty, `LastAssistantMessage ""`, `BackgroundTasks` nil, `SessionTitle ""`; posttooluse → `ToolName` set; camel_toolargs → `ToolName "bash"`, compacted `ToolInput == {"command":"ls"}`.
+  - `TestCopilotAdapterSnakeWins`: `{"session_id":"a","sessionId":"b"}` → `SessionID "a"`.
+  - `TestCopilotAdapterLimits`: input over 1 MiB → error; `not json` → error.
+  - `TestBuildCopiesHost`: `Build(KindFinished, HookInput{Host: HostCopilot}, now).Host == HostCopilot`; `json.Marshal(Build(KindFinished, HookInput{}, now))` has no `"host"` key.
+- [ ] **Step 2: Run** `go test ./internal/event/...` → FAIL (undefined: ParseHost, AdapterFor).
+- [ ] **Step 3: Implement.** Copilot parse: same 1 MiB cap; decode into an intermediate struct holding both spellings (`session_id`/`sessionId`, `hook_event_name`, `cwd`, `transcript_path`/`transcriptPath`, `message`, `title`, `notification_type`, `tool_name`/`toolName`, `tool_input`/`toolInput`/`toolArgs` as `json.RawMessage`, `tool_use_id`/`toolUseId`, `prompt`); do **not** declare `timestamp`, `tool_result`/`toolResult`, `error` or any other field (their types differ between formats); snake_case wins; when the chosen tool input is a JSON string whose content is a valid JSON object, use that object. `ParseInput` itself is not modified.
 - [ ] **Step 4: Run** `go test -race ./internal/event/...` → PASS.
 - [ ] **Step 5: Commit** `feat(event): add host type and per-host input adapters`.
 
-### Task 2: Per-host respond-seen state
+### Task 2: Copilot install functions and plugin files
 
-**Delegate:** implement `haiku` (`general-purpose`) · review `sonnet` · wave 1. Why this model: small mechanical addition with exact signatures.
-
-**Files:** Modify `internal/state/state.go` (State :193-216), `internal/state/state_test.go`.
-
-**Interfaces:**
-- Produces: field `RespondSeenByHost map[string]time.Time` with tag `json:"respond_seen_by_host,omitempty"`; `func (s *State) MarkRespondSeen(host string, now time.Time)`; `func (s State) RespondActiveFor(host string, now time.Time) bool`. Host `""` or `"claude"` reads/writes the existing `RespondSeen`; any other host uses the map (created on first write). Not pruned.
-
-**Done when:** `go test -race ./internal/state/...` passes.
-
-- [ ] **Step 1: Write failing test** `TestRespondSeenPerHost`: after `MarkRespondSeen("copilot", now)`: `RespondActiveFor("copilot", now)` true, `RespondActiveFor("claude", now)` false, `RespondActive(now)` false, `RespondSeen.IsZero()` true. After `MarkRespondSeen("claude", now)`: `RespondSeen == now`, `RespondActiveFor("", now)` true. `RespondActiveFor("copilot", now.Add(RespondFresh))` false. A `State{}` round-tripped through `json.Marshal` contains no `respond_seen_by_host` key; `Prune` leaves the map untouched.
-- [ ] **Step 2: Run** `go test ./internal/state/...` → FAIL (undefined MarkRespondSeen).
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `go test -race ./internal/state/...` → PASS.
-- [ ] **Step 5: Commit** `feat(state): track respond-hook freshness per host`.
-
-### Task 3: Copilot install functions and plugin files
-
-**Delegate:** implement `sonnet` (`general-purpose`) · review `sonnet` · wave 1. Why this model: file ownership rules and exec-form rendering need care.
+**Delegate:** implement `sonnet` (`general-purpose`) · review `sonnet` · wave 1. Why this model: file-ownership rules and exec-form rendering need care.
 
 **Files:**
 - Create: `internal/install/copilot.go`, `internal/install/copilot_test.go`, `plugin.json`, `com.github.copilot/hooks/hooks.json`
-- Modify: `.github/workflows/tag.yml` (version check near :57)
+- Modify: `.github/workflows/tag.yml` (beside the version check at :57)
 
 **Interfaces:**
-- Consumes: `Entry` type (`install.go`), `DefaultBinary`, `KindRespond`, `KindToolDone`, existing atomic-write helper (`install.go:722`).
+- Consumes: `Entry` (`install.go`), `DefaultBinary`, `KindToolDone`, `writeAtomic(path string, data []byte, existed bool) error` (`install.go:722`; it creates dirs with 0755, keeps an existing file's mode, new files 0600).
 - Produces:
-  - `func CopilotEntries() []Entry` returning, in this order: `{"Notification","permission_prompt","permission"}`, `{"Notification","elicitation_dialog","question"}`, `{"PreToolUse","AskUserQuestion","question"}`, `{"Stop","","finished"}`, `{"UserPromptSubmit","","turn-start"}`, `{"SessionStart","","session-start"}`, `{"PermissionRequest","*",KindRespond}`, `{"PostToolUse","*",KindToolDone}`, `{"PostToolUseFailure","*",KindToolDone}`.
-  - `func CopilotPath() (string, error)`: `$COPILOT_HOME/hooks/hookbell.json` if `COPILOT_HOME` is set, else `<os.UserHomeDir()>/.copilot/hooks/hookbell.json`.
-  - `func RenderCopilot(binary string) ([]byte, error)`: `{"version":1,"hooks":{<Event>:[<handler>,…]}}`, events in first-appearance order of `CopilotEntries`, handlers in entry order, 2-space indent, trailing newline. Handler: `"type":"command"`, then `"command":"hookbell hook --host copilot <kind>"` when `binary == DefaultBinary`, else `"exec":<binary>,"args":["hook","--host","copilot",<kind>]`; `"timeoutSec"`: 3600 for respond, 10 otherwise; `"matcher"` only when non-empty.
+  - `func CopilotEntries() []Entry`, in order: `{"Notification","permission_prompt","permission"}`, `{"Notification","elicitation_dialog","question"}`, `{"PreToolUse","AskUserQuestion","question"}`, `{"Stop","","finished"}`, `{"UserPromptSubmit","","turn-start"}`, `{"SessionStart","","session-start"}`, `{"PostToolUse","*",KindToolDone}`, `{"PostToolUseFailure","*",KindToolDone}`.
+  - `func CopilotHome() (string, error)`: `$COPILOT_HOME` if set, else `<os.UserHomeDir()>/.copilot`.
+  - `func CopilotPath() (string, error)`: `<CopilotHome>/hooks/hookbell.json`.
+  - `func RenderCopilot(binary string) ([]byte, error)`: `{"version":1,"hooks":{<Event>:[<handler>,…]}}`, events in first-appearance order of `CopilotEntries`, handlers in entry order, 2-space indent, trailing newline. Handler keys in order: `"type":"command"`; then `"command":"hookbell hook --host copilot <kind>"` when `binary == DefaultBinary`, else `"exec":<binary>,"args":["hook","--host","copilot",<kind>]`; `"timeoutSec":10`; `"matcher"` only when non-empty.
   - `type CopilotStatus int` with `CopilotMissing`, `CopilotCurrent`, `CopilotStale`, `CopilotForeign`.
-  - `func InspectCopilot(path string) (CopilotStatus, error)`: Missing if the file does not exist; Foreign if it does not parse or holds any handler that is not a hookbell Copilot handler (shell form exactly `<…/>hookbell hook --host copilot <kind>`, or exec whose base name is `hookbell`/`hookbell.exe` with args `["hook","--host","copilot",<kind>]`); Current if the (event, matcher, kind, timeoutSec) set equals `CopilotEntries`; else Stale.
-  - `func InstallCopilot(path, binary string, dryRun bool, w io.Writer) error`: Foreign → error `"<path> exists and is not a hookbell hook file; not overwriting"`; content already equal to `RenderCopilot(binary)` → print `"hookbell: <path> is already up to date"` and do nothing; otherwise print `"hookbell: writing <path>"` (and with dryRun print the rendered file and stop); create parent dirs with 0700, write atomically with mode 0600.
-  - `func UninstallCopilot(path string, dryRun bool, w io.Writer) error`: Missing → print `"hookbell: nothing to remove at <path>"`; Foreign → error, file left alone; else print `"hookbell: removing <path>"` and (unless dryRun) delete it.
-  - `func CopilotPluginInstalled() bool`: true if any `plugin.json` within depth 4 under `<copilot home>/installed-plugins/` has `"name": "hookbell"`; false on any error.
-- Plugin files: `plugin.json` = `{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"hookbell","version":<same as .claude-plugin/plugin.json>,"description":"Phone alerts via Slack and/or Telegram when GitHub Copilot needs you. Requires the hookbell binary on PATH.","author":{"name":"Robenie Fernandez"},"homepage":"https://github.com/robbydf/claude-hookbell","repository":"https://github.com/robbydf/claude-hookbell","license":"MIT","keywords":["notifications","slack","telegram","hooks","copilot"]}`; `com.github.copilot/hooks/hooks.json` = `RenderCopilot("hookbell")` byte for byte.
+  - `func InspectCopilot(path string) (CopilotStatus, error)`: Missing if absent; Foreign if it doesn't parse or holds any handler that isn't a hookbell Copilot handler (shell form whose command is exactly `<dir/>hookbell hook --host copilot <kind>` or `hookbell hook --host copilot <kind>`, or exec whose base name is `hookbell`/`hookbell.exe` with args `["hook","--host","copilot",<kind>]`); Current if its (event, matcher, kind, timeoutSec) multiset equals `CopilotEntries` with timeoutSec 10; else Stale. Read errors other than not-exist are returned.
+  - `func InstallCopilot(path, binary string, dryRun bool, w io.Writer) error`: Foreign → error `"<path> exists and is not a hookbell hook file; not overwriting"`; bytes already equal `RenderCopilot(binary)` → print `"hookbell: <path> is already up to date\n"`, no write; else print `"hookbell: writing <path>\n"`, with dryRun also print the rendered file and stop; otherwise `os.MkdirAll(filepath.Dir(path), 0o700)` then `writeAtomic(path, data, existed)`.
+  - `func UninstallCopilot(path string, dryRun bool, w io.Writer) error`: Missing → print `"hookbell: nothing to remove at <path>\n"`; Foreign → error as above, file untouched; else print `"hookbell: removing <path>\n"` and delete unless dryRun.
+  - `func CopilotPluginInstalled() bool`: true if any `plugin.json` within 4 directory levels under `<CopilotHome>/installed-plugins/` has `"name":"hookbell"`; false on any error or if the dir is missing.
+- `plugin.json` (root): `{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"hookbell","version":<same as .claude-plugin/plugin.json>,"description":"Phone alerts via Slack and/or Telegram when GitHub Copilot needs you. Requires the hookbell binary on PATH.","author":{"name":"Robenie Fernandez"},"homepage":"https://github.com/robbydf/claude-hookbell","repository":"https://github.com/robbydf/claude-hookbell","license":"MIT","keywords":["notifications","slack","telegram","hooks","copilot"]}`.
+- `com.github.copilot/hooks/hooks.json` = `RenderCopilot("hookbell")` byte for byte.
 - `tag.yml`: add the same version check for `plugin.json` as for `.claude-plugin/plugin.json`.
 
-**Done when:** `go test -race ./internal/install/...` passes; `git diff hooks/hooks.json internal/install/install.go` is empty.
+**Done when:** `go test -race ./internal/install/...` passes; `git diff main -- hooks/hooks.json internal/install/install.go internal/install/install_test.go` is empty.
 
-- [ ] **Step 1: Write failing tests** in `copilot_test.go`: `TestRenderCopilotDefault` (golden: compare to `../../com.github.copilot/hooks/hooks.json`); `TestRenderCopilotExec` (binary `/opt/bin/hookbell` → every handler has `exec` `/opt/bin/hookbell`, `args` `["hook","--host","copilot",<kind>]`, no `command`); `TestRenderCopilotTimeouts` (respond 3600, others 10, no `async` key anywhere); `TestCopilotPath` (with `COPILOT_HOME=/x` → `/x/hooks/hookbell.json`; unset → ends with `.copilot/hooks/hookbell.json`); `TestInstallCopilotIdempotent` (two installs into a temp dir: second prints "already up to date", file mode 0600, content = render); `TestInstallCopilotRefusesForeign` (pre-existing file with a user hook → error, file unchanged); `TestInstallCopilotDryRun` (no file created); `TestInspectCopilot` (Missing / Current / Stale (respond timeout 30) / Foreign); `TestUninstallCopilot` (removes current file; refuses foreign; Missing prints nothing-to-remove); `TestCopilotPluginInstalled` (temp `COPILOT_HOME` with `installed-plugins/m/hookbell/plugin.json` name hookbell → true; name other → false; no dir → false); `TestCopilotPluginManifest` (root `plugin.json` parses, `$schema` as above, `name` "hookbell", `version` equals `.claude-plugin/plugin.json` version).
+- [ ] **Step 1: Write failing tests** in `copilot_test.go`: `TestRenderCopilotDefault` (equals `../../com.github.copilot/hooks/hooks.json`); `TestRenderCopilotExec` (binary `/opt/bin/hookbell` → every handler has `exec` `/opt/bin/hookbell`, `args` `["hook","--host","copilot",<kind>]`, no `command`); `TestRenderCopilotShape` (`version` 1; every `timeoutSec` 10; no `async`; no `PermissionRequest` key; event order as listed); `TestCopilotPath` (`COPILOT_HOME=/x` → `/x/hooks/hookbell.json`; unset with `HOME` temp → `<HOME>/.copilot/hooks/hookbell.json`); `TestInstallCopilotFresh` (temp path in a non-existent dir → file created, mode 0600, parent dir mode 0700, content = render); `TestInstallCopilotIdempotent` (second install prints "already up to date", file unchanged); `TestInstallCopilotRefusesForeign` (pre-existing file with a user `bash` hook → error, bytes unchanged); `TestInstallCopilotDryRun` (no file created, output contains `"version": 1`); `TestInspectCopilot` (Missing / Current / Stale (one handler with `timeoutSec` 30) / Foreign / exec form with `/usr/local/bin/hookbell` → Current); `TestUninstallCopilot` (removes current file; refuses foreign; missing prints "nothing to remove"; dry run keeps the file); `TestCopilotPluginInstalled` (temp `COPILOT_HOME` with `installed-plugins/m/hookbell/plugin.json` name hookbell → true; name other → false; no dir → false); `TestCopilotPluginManifest` (root `plugin.json` parses; `$schema` as above; `name` "hookbell"; `version` equals `.claude-plugin/plugin.json` version; only Agent Plugins 1.0 keys).
 - [ ] **Step 2: Run** `go test ./internal/install/...` → FAIL (undefined RenderCopilot).
-- [ ] **Step 3: Implement** functions and create the two plugin files and the tag.yml check.
+- [ ] **Step 3: Implement** the functions, the two plugin files, and the tag.yml check.
 - [ ] **Step 4: Run** `go test -race ./internal/install/...` → PASS.
 - [ ] **Step 5: Commit** `feat(install): add Copilot hook file and plugin`.
 
-### Task 4: "App:" line in alerts
+### Task 3: "App:" line in alerts
 
-**Delegate:** implement `haiku` (`general-purpose`) · review `sonnet` · wave 2. Why this model: applies one pattern in three files.
+**Delegate:** implement `haiku` (`general-purpose`) · review `sonnet` · wave 2. Why this model: one field and one line applied in three files.
 
-**Files:** Modify `internal/channel/channel.go` (`Rendered` :70ish, `Fields` :93), `internal/channel/slack/slack.go` (`render` :345), `internal/channel/telegram/telegram.go` (`render` :440), and their `_test.go` files.
+**Files:** Modify `internal/channel/channel.go` (`Rendered` struct, `Fields` :93), `internal/channel/slack/slack.go` (`render` :345), `internal/channel/telegram/telegram.go` (`render` :440). Create `internal/channel/app_test.go`, `internal/channel/slack/app_test.go`, `internal/channel/telegram/app_test.go`.
 
 **Interfaces:**
 - Consumes: `Alert.Host`, `Host.Label()` (Task 1).
 - Produces: `Rendered.App string`, set by `Fields` at every level to `a.Host.Label()`.
 
-**Done when:** `go test -race ./internal/channel/...` passes with existing assertions unchanged.
+**Done when:** `go test -race ./internal/channel/...` passes; existing channel test files unedited.
 
-- [ ] **Step 1: Write failing tests:** `TestFieldsApp` (channel): Host copilot → `App "Copilot"` at minimal, summary and full; Host "" → `App ""`. Slack and Telegram `render` tests: copilot alert text contains `"Project: p\nApp: Copilot\n"` (Telegram) / `"Project: p\nApp: Copilot"` followed by the next field (Slack); Claude alert text contains no `"App:"`.
+- [ ] **Step 1: Write failing tests:** `TestFieldsApp`: Host copilot → `App == "Copilot"` at minimal, summary and full; Host `""` → `App == ""`. Slack `TestRenderApp` and Telegram `TestRenderApp`: copilot alert with Project `p` and Branch `b` → text contains `"Project: p\nApp: Copilot\nBranch: b"`; Claude alert → no `"App:"`; Slack fallback text identical for both.
 - [ ] **Step 2: Run** `go test ./internal/channel/...` → FAIL.
-- [ ] **Step 3: Implement:** in both renderers, right after writing the Project line: `if r.App != "" { b.WriteString("\nApp: " + esc(r.App)) }`. Slack fallback text unchanged.
+- [ ] **Step 3: Implement:** in both `render` funcs, right after the Project line: `if r.App != "" { b.WriteString("\nApp: " + esc(r.App)) }`.
 - [ ] **Step 4: Run** `go test -race ./internal/channel/...` → PASS.
 - [ ] **Step 5: Commit** `feat(channel): show the app for non-Claude alerts`.
 
-### Task 5: Copilot decision encoding
-
-**Delegate:** implement `sonnet` (`general-purpose`) · review `sonnet` · wave 2. Why this model: emits permission-granting output.
-
-**Files:** Modify `internal/reply/reply.go` (after `Decision` :353), `internal/reply/reply_test.go`.
-
-**Interfaces:**
-- Consumes: `event.Host`, `event.HostCopilot` (Task 1); existing `Decision`, `ChoiceAllow`, `ChoiceDeny`, `DenyMessage`.
-- Produces: `func DecisionFor(h event.Host, kind event.Kind, input json.RawMessage, choice string) ([]byte, error)`.
-
-**Done when:** `go test -race ./internal/reply/...` passes; `Decision` unchanged.
-
-- [ ] **Step 1: Write failing test** `TestDecisionForCopilot`: (copilot, permission, allow) → exactly `{"behavior":"allow"}`; (copilot, permission, deny) → `{"behavior":"deny","message":<DenyMessage>}`; (copilot, permission, "maybe") → error; (copilot, question, any) → error; (copilot, plan, any) → error. `TestDecisionForClaudeDelegates`: for HostClaude and `""`, every row of the existing `TestDecision` table gives the same bytes/error as `Decision`.
-- [ ] **Step 2: Run** `go test ./internal/reply/...` → FAIL.
-- [ ] **Step 3: Implement:** copilot → marshal a struct `{Behavior string \`json:"behavior"\`; Message string \`json:"message,omitempty"\`}`; non-permission kinds → error; else `return Decision(kind, input, choice)`.
-- [ ] **Step 4: Run** `go test -race ./internal/reply/...` → PASS.
-- [ ] **Step 5: Commit** `feat(reply): encode Copilot permission decisions`.
-
-### Task 6: Install/uninstall `--host` and doctor for Copilot
+### Task 4: Install/uninstall `--host` and doctor for Copilot
 
 **Delegate:** implement `sonnet` (`general-purpose`) · review `sonnet` · wave 2. Why this model: CLI wiring with exact messages.
 
-**Files:** Modify `internal/cli/installcmd.go` (`runInstall` :17, `runUninstall` :99), `internal/cli/doctor.go` (call at :49, new func after `doctorHooks`); Create `internal/cli/copilot_install_test.go`.
+**Files:** Modify `internal/cli/installcmd.go` (`runInstall` :17, `runUninstall` :99), `internal/cli/doctor.go` (call after `doctorHooks(r)` at :49; new func after `doctorHooks`). Create `internal/cli/copilot_install_test.go`.
 
 **Interfaces:**
-- Consumes: Task 3 functions; `event.ParseHost` (Task 1).
-- Produces: `--host` flag on `install` and `uninstall`; `func doctorCopilot(r *report)`.
+- Consumes: Task 2 functions; `event.ParseHost` (Task 1); existing `report` (`doctor.go:29`, methods `ok/warn/fail`), `resolveBinary`, `expandBinary`, `install.CheckBinaryName`.
+- Produces: `--host` flag on `install`/`uninstall`; `func doctorCopilot(r *report)`.
 
-**Done when:** `go test -race ./internal/cli/...` passes with existing assertions unchanged.
+**Done when:** `go test -race ./internal/cli/...` passes; existing cli test files unedited.
 
-- [ ] **Step 1: Write failing tests** (use `t.Setenv("COPILOT_HOME", t.TempDir())`):
-  - `TestInstallHostCopilot`: `install --host copilot` writes `CopilotPath()` equal to `RenderCopilot("hookbell")`, exit 0, `~/.claude/settings.json` (via `CLAUDE_CONFIG_DIR` temp) untouched; `--binary` uses exec form with the absolute path.
-  - `TestInstallHostCopilotRejectsSettings`: `install --host copilot --settings x` → exit 2, stderr mentions `--settings`.
-  - `TestInstallUnknownHost`: `install --host opencode` → exit 2.
-  - `TestInstallHostCopilotWarnsPlugin`: with a fake installed plugin → stdout contains `"the hookbell Copilot plugin is also installed"`.
-  - `TestUninstallHostCopilot`: removes the file; exit 0.
-  - `TestDoctorCopilot` table, asserting lines: no copilot home dir → no line starting `"copilot:"`; current file → `"✓ copilot: hooks installed"`; stale → `"! copilot: "` + `"out of date"`; foreign → `"! copilot: "` + `"not a hookbell hook file"`; missing + plugin → `"✓ copilot: hooks provided by the hookbell plugin"`; missing, no plugin → `"! copilot: no hookbell hooks"`; file + plugin → `"! copilot: both the hook file and the hookbell plugin are active"`.
+- [ ] **Step 1: Write failing tests** (`t.Setenv("COPILOT_HOME", t.TempDir())`, `CLAUDE_CONFIG_DIR` temp):
+  - `TestInstallHostCopilot`: `install --host copilot` → exit 0, `CopilotPath()` bytes = `RenderCopilot("hookbell")`, Claude settings file not created; `install --host copilot --binary <temp>/hookbell` → exec form with that absolute path.
+  - `TestInstallHostCopilotRejectsSettings`: `install --host copilot --settings x` → exit 2, stderr contains `--settings`.
+  - `TestInstallUnknownHost`: `install --host opencode` and `uninstall --host opencode` → exit 2.
+  - `TestInstallHostCopilotWarnsPlugin`: fake installed plugin → stdout contains `"the hookbell Copilot plugin is also installed"`.
+  - `TestUninstallHostCopilot`: file removed, exit 0.
+  - `TestDoctorCopilot` (table; asserts lines in doctor output): copilot home absent → no line containing `"copilot:"`; current → `"✓ copilot: hooks installed ("`; stale → `"! copilot: "` and `"out of date"` and `"hookbell install --host copilot"`; foreign → `"! copilot: "` and `"not a hookbell hook file"`; missing + plugin → `"✓ copilot: hooks provided by the hookbell plugin"`; missing, no plugin → `"! copilot: no hookbell hooks found"`; current + plugin → `"! copilot: both the hook file and the hookbell plugin are active"`.
 - [ ] **Step 2: Run** `go test ./internal/cli/ -run 'Copilot|UnknownHost'` → FAIL.
-- [ ] **Step 3: Implement:** `fs.String("host", "claude", ...)`; validate with `event.ParseHost` (error → stderr, exit 2). Copilot branch: `--settings` set → exit 2; resolve binary exactly as the Claude branch does; `InstallCopilot(path, bin, *dry, stdout)`; PATH warning as today; plugin warning when `CopilotPluginInstalled()`. Claude branch unchanged. `doctorCopilot` runs only if the copilot home dir exists (`filepath.Dir(filepath.Dir(CopilotPath()))`), and is called right after `doctorHooks(r)`.
+- [ ] **Step 3: Implement:** `fs.String("host", "claude", "app to install the hooks for: claude or copilot")`; validate with `event.ParseHost` (error → stderr `install: unknown --host "<v>"`, exit 2). Copilot branch: `--settings` given → stderr `install: --settings does not apply to --host copilot`, exit 2; binary resolution identical to the Claude branch; `InstallCopilot(path, bin, *dry, stdout)`; same PATH warning; plugin warning `warning: the hookbell Copilot plugin is also installed; alerts would be sent twice. Remove the plugin or run \`hookbell uninstall --host copilot\`.` when `CopilotPluginInstalled()`. Claude branch byte-identical. `doctorCopilot`: return silently unless `CopilotHome()` exists as a directory; then emit exactly one line per the table (the both-active warning replaces the installed line).
 - [ ] **Step 4: Run** `go test -race ./internal/cli/...` → PASS.
 - [ ] **Step 5: Commit** `feat(cli): install and doctor for GitHub Copilot`.
 
-### Task 7: `hookbell hook --host` wiring
+### Task 5: `hookbell hook --host` wiring
 
-**Delegate:** implement `sonnet` (`general-purpose`) · review `opus` (subagent) · wave 3. Why this model: well-specified, but the review guards permission output and A2/A3.
+**Delegate:** implement `sonnet` (`general-purpose`) · review `opus` (subagent) · wave 3. Why this model: specified wiring; the review guards A2/A3 at the hook entry point.
 
-**Files:** Modify `internal/cli/hook.go` (`runHook` :129, `hookParent` :187, `handledByRespond` :283, `readInput` :308, `enrichAlert` :613), `internal/cli/respond.go` (`runRespond`/`respond` :45-160, decision at :338, `runToolDone` :536); Create `internal/cli/copilot_hook_test.go`.
+**Files:** Modify `internal/cli/hook.go` (`runHook` :129, `hookParent` :187, `handledByRespond` :283, `readInput` :308, `enrichAlert` :613), `internal/cli/respond.go` (`runToolDone` :536 and its `readInput` call :543). Create `internal/cli/copilot_hook_test.go`.
 
 **Interfaces:**
-- Consumes: Tasks 1, 2, 4, 5.
-- Produces: `readInput(r io.Reader, h event.Host) (event.HookInput, error)` (uses `event.AdapterFor(h).Parse`); `handledByRespond(cfg, log, h event.Host, kind string, in event.HookInput, now time.Time) bool`; `hookParent`, `runRespond`, `runToolDone` gain an `h event.Host` parameter after `log`.
+- Consumes: Task 1 (`ParseHost`, `AdapterFor`, `SupportsKind`, `Alert.Host`), Task 3 (App line, for assertions).
+- Produces (D15): `func readHostInput(r io.Reader, h event.Host) (event.HookInput, error)` (the body of today's `readInput`, calling `event.AdapterFor(h).Parse`); `readInput(r)` becomes `return readHostInput(r, event.HostClaude)`; `hookParent(cfg, log, h event.Host, kind string, stdin io.Reader)`; `runToolDone(cfg, log, h event.Host, stdin io.Reader)`; `handledByRespond(cfg, log, h event.Host, kind string, in event.HookInput, now time.Time) bool`. `respond`, `runRespond`, `enrichAlert` signatures unchanged.
 
-**Done when:** `go test -race ./internal/cli/...` passes with existing assertions unchanged (only mechanical call-site updates).
+**Done when:** `go test -race ./...` passes; `git diff main --stat -- 'internal/cli/*_test.go'` lists only `copilot_hook_test.go` and `copilot_install_test.go`.
 
-- [ ] **Step 1: Write failing tests** in `copilot_hook_test.go` (reuse the existing hook test helpers for config/state/fake channels):
-  - `TestHookHostFlagOrder`: `hook --host copilot permission` and `hook permission --host copilot` both parse host copilot and kind permission.
-  - `TestHookUnknownHost`: `hook --host nope permission` → exit 0, stdout empty, nothing sent, error logged.
-  - `TestCopilotPermissionAlert`: fixture `copilot_notification_permission.json` → one alert, Kind permission, Host copilot, rendered text contains `"App: Copilot"`.
-  - `TestCopilotIdleAndPlanIgnored`: `hook --host copilot idle` and `… plan` → nothing sent, exit 0.
-  - `TestCopilotFinishedNoClaudeExtras`: `copilot_stop.json` → alert sent, `Account` empty even with `general.show_account` on, `SessionName` empty (transcript not read).
-  - `TestCopilotRespondPermission`: replies active, phone answers allow → stdout exactly `{"behavior":"allow"}` + newline; deny → `{"behavior":"deny","message":…}`.
-  - `TestCopilotRespondQuestionSilent`: `respond` with tool `AskUserQuestion` → stdout empty, exit 0, nothing sent.
-  - `TestCopilotRespondSeenIsolated` (A3): after a copilot `respond` run, `state.RespondSeen` is zero and `RespondActiveFor("copilot")` true; a Claude `permission` alert is still sent (not suppressed); a copilot `permission` alert is suppressed; a copilot PreToolUse `question` alert is still sent.
-  - `TestCopilotHookErrorsExitZero` (A2): invalid JSON and empty stdin for each copilot kind → exit 0, stdout empty.
+- [ ] **Step 1: Write failing tests** in `copilot_hook_test.go` (reuse existing helpers for temp config, state and fake channels):
+  - `TestHookHostFlagParsing`: `hook --host copilot permission`, `hook permission --host copilot`, `hook --host claude --host copilot permission` all run as host copilot kind permission; `hook permission --host` (no value) → unknown host: nothing sent, exit 0, stdout empty.
+  - `TestHookUnknownHost`: `hook --host nope permission` → exit 0, stdout empty, nothing sent, error logged, stdin drained.
+  - `TestCopilotPermissionAlert`: `copilot_notification_permission.json` → one alert of kind permission whose rendered text contains `"App: Copilot"`.
+  - `TestCopilotIdleAndPlanIgnored`: `hook --host copilot idle` / `plan` → nothing sent, exit 0, stdout empty.
+  - `TestCopilotRespondNoop`: `hook --host copilot respond` with a permission payload and replies active → exit 0, stdout empty, nothing sent, `state.RespondSeen` still zero.
+  - `TestCopilotFinishedNoClaudeExtras`: `copilot_stop.json` with `general.show_account` on → alert sent, `Account ""`, `SessionName ""`.
+  - `TestCopilotNotSuppressedByClaudeRespond` (A3): replies active and `state.RespondSeen = now` (Claude respond fresh) → a copilot `permission` alert and a copilot PreToolUse `question` alert are both sent; a Claude `permission` alert is still suppressed as today.
+  - `TestCopilotDeliverCarriesHost`: a detached delivery (`--deliver` spool written by a copilot `finished` hook) renders `"App: Copilot"` and no account line.
+  - `TestCopilotHookErrorsExitZero` (A2): for each copilot kind (permission, question, finished, turn-start, session-start, tool-done, respond), invalid JSON and empty stdin → exit 0, stdout empty.
 - [ ] **Step 2: Run** `go test ./internal/cli/ -run 'Copilot|HookHost|UnknownHost'` → FAIL.
 - [ ] **Step 3: Implement:**
-  - `runHook`: accept `--host <v>` anywhere in args (consume the value); `event.ParseHost` error → log, `drainInput(stdin)`, return 0.
-  - `hookParent`: after the kind switch, `if !h.SupportsKind(event.Kind(kind)) { log.Debug("suppressed", "kind", kind, "reason", "unsupported by host"); drainInput(stdin); return }` (turn-start and session-start are always supported).
-  - `handledByRespond`: for non-claude hosts return true only when `kind == "permission"` and `snap.RespondActiveFor(string(h), now)`; Claude branch unchanged except calling `RespondActiveFor("claude", now)`.
-  - `respond`: replace `s.RespondSeen = time.Now()` with `s.MarkRespondSeen(string(h), time.Now())`; after `kind := reply.KindFor(in.ToolName)`, `if !h.CanAnswer(kind) { log.Debug(...); return nil }`; at :338 call `reply.DecisionFor(h, kind, in.ToolInput, out.Answer.Choice)`.
-  - `enrichAlert`: when `a.Host != ""` skip `account.For` and `TranscriptTitle`.
-- [ ] **Step 4: Run** `go test -race ./internal/cli/...` → PASS; `go test -race ./...` → PASS.
+  - `runHook`: parse `--host <v>` anywhere (last wins; missing value → invalid); `event.ParseHost` error → log `"unknown host"`, `drainInput(stdin)`, return 0. Before `config.LoadLenient`. Under copilot, kind `respond` → `drainInput(stdin)`, return 0 (no config, no state write). Pass `h` to `hookParent` and `runToolDone`. The `--deliver` path is unchanged: the spool's `Alert.Host` is the host carrier (do not add `--host` to the deliver re-exec).
+  - `hookParent`: after the kind switch, `if !h.SupportsKind(event.Kind(kind)) { log.Debug("suppressed", "kind", kind, "reason", "unsupported by host"); drainInput(stdin); return }`; use `readHostInput(stdin, h)`; pass `h` to `handledByRespond`.
+  - `handledByRespond`: `if h != event.HostClaude { return false }` first; rest unchanged.
+  - `runToolDone`: use `readHostInput(stdin, h)`; otherwise unchanged.
+  - `enrichAlert`: when `a.Host != ""`, leave `Account` empty and skip `TranscriptTitle`.
+- [ ] **Step 4: Run** `go test -race ./...` → PASS.
 - [ ] **Step 5: Commit** `feat(cli): hookbell hook --host copilot`.
 
-### Task 8: Documentation
+### Task 6: Documentation
 
 **Delegate:** implement `sonnet` (`general-purpose`) · review `sonnet` · wave 4. Why this model: user-facing prose that must match behaviour exactly.
 
-**Files:** Create `docs/copilot.md`; Modify `README.md` (intro, a "GitHub Copilot" integration section, Documentation list), `docs/hooks.md` (a Copilot hooks table).
+**Files:** Create `docs/copilot.md`; Modify `README.md` (intro sentence, a "GitHub Copilot" section, Documentation list), `docs/hooks.md` (a Copilot hooks table).
 
-**Done when:** every command, path, flag and message quoted in the docs matches the code (reviewer checks against Tasks 3, 6, 7); README links resolve.
+**Done when:** every command, path, flag and message quoted in the docs matches the code (reviewer checks against Tasks 2, 4, 5); README links resolve.
 
-- [ ] **Step 1:** `docs/copilot.md` covers: supported surfaces (Copilot CLI documented; Copilot app via plugin, unverified for user-level hooks), the two install paths (`copilot plugin install robbydf/claude-hookbell` or `hookbell install --host copilot`, never both), the hook table (D10), what differs from Claude (no 💤 Waiting, no 📋 Plan, replies only for permissions, no session names or account line, "App: Copilot" line), `COPILOT_HOME`, `hookbell doctor` lines, uninstall.
-- [ ] **Step 2:** README: one sentence in the intro that Copilot is supported, a short "GitHub Copilot" section linking `docs/copilot.md`, and the Documentation list entry. `docs/hooks.md`: Copilot hooks table.
+- [ ] **Step 1:** `docs/copilot.md` covers: surfaces (Copilot CLI documented; Copilot app via the plugin, user-level hooks unverified there); the two install paths (`copilot plugin install robbydf/claude-hookbell` or `hookbell install --host copilot`, never both); the hook table (D10); differences from Claude (no 💤 Waiting, no 📋 Plan, no phone replies at all and why, no session names or account line, the `App: Copilot` line, possible duplicate ❓ Question alerts and `noise.dedupe_window`); minimum hookbell binary version for the plugin (the release that ships this change); `COPILOT_HOME`; that a repo's `.claude/settings.json` hookbell hooks also run under Copilot (avoid `hookbell install --settings .claude/settings.json` in repos used with Copilot); `hookbell doctor` lines; uninstall.
+- [ ] **Step 2:** README: one intro sentence that Copilot is supported (one-way alerts), a short "GitHub Copilot" section linking `docs/copilot.md`, the Documentation list entry. `docs/hooks.md`: Copilot hooks table.
 - [ ] **Step 3: Commit** `docs: GitHub Copilot support`.
 
 ## Review focus
 
-1. Copilot sends `tool_input` for PermissionRequest as a JSON string → unwrapped to the object so previews and question detection work (test added in Task 1).
-2. A user's own `~/.copilot/hooks/hookbell.json` that isn't ours → install/uninstall refuse and leave it alone (test added in Task 3).
-3. A Copilot `respond` run must not silence Claude's one-way permission alerts, and vice versa (test added in Task 7).
-4. `--host` placed after the kind, or given an unknown value → still exits 0 with no output (test added in Task 7).
-5. Copilot `Stop` with `general.show_account` on → no Claude account line (test added in Task 7).
+1. Copilot camelCase payloads with numeric `timestamp` and `toolResult` objects decode without error (fixture in Task 1).
+2. `tool_input` delivered as a JSON string → unwrapped to the object so the question preview works (test in Task 1).
+3. A user's own `~/.copilot/hooks/hookbell.json` → install/uninstall refuse and leave it alone (test in Task 2).
+4. Claude's fresh `RespondSeen` must not silence Copilot alerts (test in Task 5).
+5. A plugin pointing a copilot `respond`/unknown kind at the binary, or `--host` misplaced/missing its value → exit 0, no output (tests in Task 5).
 
 ## Verification
 
-- [ ] Full test suite: `go test -race ./...`, expected all PASS; `go vet ./...` and `golangci-lint run` clean.
-- [ ] `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...` and `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./...` succeed.
-- [ ] G1: Task 1 adapter tests; `git diff main -- internal/event/event.go` shows only the two Host fields and the `Build` copy.
-- [ ] G2: Task 1 fixture tests + Task 7 alert tests. G3: Task 5 + `TestCopilotRespondPermission`. G4: Task 3 + Task 6 tests; `com.github.copilot/hooks/hooks.json` golden test. G5: `TestDoctorCopilot`. G6: Task 8 review.
-- [ ] A1: `git diff main -- hooks/hooks.json .claude-plugin/` empty; no existing test assertion changed (reviewer checks `git diff main -- '*_test.go'` touches only call sites). A2: `TestCopilotHookErrorsExitZero`. A3: `TestCopilotRespondSeenIsolated`. A4: `git diff main -- go.mod go.sum` empty.
-- [ ] Manual check: `COPILOT_HOME=$(mktemp -d) hookbell install --host copilot --dry-run` prints the file; real install then `hookbell doctor` shows `✓ copilot: hooks installed`; `echo '{"hook_event_name":"Notification","sessionId":"x","cwd":".","message":"m","notification_type":"permission_prompt"}' | hookbell hook --host copilot permission` with `hookbell test` channels configured delivers an alert with `App: Copilot`.
+- [ ] Full test suite: `go test -race ./...` all PASS; `go vet ./...`, `golangci-lint run`, `gofmt -l .` clean.
+- [ ] Cross-builds: `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...` and `GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build ./...` succeed.
+- [ ] G1: Task 1 tests; `git diff main -- internal/event/event.go` shows only the two `Host` fields and the `Build` copy.
+- [ ] G2: Task 1 fixtures + Task 5 tests. G4: Task 2 + Task 4 tests and the hooks.json golden test. G5: `TestDoctorCopilot`. G6: Task 6 review.
+- [ ] A1: `git diff main --stat -- hooks/hooks.json .claude-plugin/ internal/reply internal/state` empty; `git diff main --name-only -- '*_test.go'` lists only new files (`host_test.go`, `copilot_test.go`, `app_test.go` ×3, `copilot_install_test.go`, `copilot_hook_test.go`). A2: `TestCopilotHookErrorsExitZero`, `TestCopilotRespondNoop`. A3: `TestCopilotNotSuppressedByClaudeRespond`. A4: `git diff main -- go.mod go.sum` empty.
+- [ ] Manual check: `COPILOT_HOME=$(mktemp -d) hookbell install --host copilot --dry-run` prints the file; after a real install `hookbell doctor` shows `✓ copilot: hooks installed`; piping `{"hook_event_name":"Notification","sessionId":"x","cwd":".","message":"m","notification_type":"permission_prompt"}` into `hookbell hook --host copilot permission` with a configured channel delivers an alert containing `App: Copilot`.
 - [ ] Whole-branch review with review-code-loop (`sonnet`).
 
 ## Risks and open questions
 
-- The Copilot app may not load user-level hooks (`~/.copilot/hooks/`); its docs only promise repo and plugin hooks. Mitigation: docs recommend the plugin for the app; `install --host copilot` is documented as CLI-proven.
-- Copilot's real PermissionRequest/Notification input is unverified (no Copilot runtime here). Mitigation: the adapter accepts both spellings and string-wrapped tool input; failures degrade to plain alerts with fewer fields, never to a block (A2). First real-world test should be done by the user.
-- Copilot might also load `.claude-plugin/plugin.json` + `hooks/hooks.json` when installing this repo; the root Agent Plugins `plugin.json` takes precedence per the docs. Risk: a Copilot version without Agent Plugins support would load the Claude hooks and alerts would lack `--host copilot`. Mitigation: documented; doctor can't detect it.
-- Whether Claude Code tolerates a root `plugin.json` and a `com.github.copilot/` directory in its plugin repo is assumed (it reads `.claude-plugin/`). Mitigation: user checks the Claude plugin still installs after merge.
-- Added beyond the agreed decisions, for you to accept or cut: the `tag.yml` version check for the root `plugin.json`; the Copilot install refusing to overwrite a foreign `hookbell.json`; skipping the Claude account line for Copilot alerts.
+- The Copilot app may not load user-level hooks (`~/.copilot/hooks/`); its docs only promise repo and plugin hooks. Mitigation: docs recommend the plugin for the app; `install --host copilot` is documented as proven for Copilot CLI.
+- Copilot's real Notification/PreToolUse input in the app is unverified (no Copilot runtime here). Mitigation: the adapter accepts both spellings and string-wrapped tool input and ignores type-varying fields; a mismatch degrades to an alert with fewer fields, never a block (A2). The user should run a real Copilot session once after merge.
+- Copilot may fire `elicitation_dialog` for `ask_user` as well as `PreToolUse AskUserQuestion`, giving two ❓ Question alerts per question unless `noise.dedupe_window` is set. Mitigation: documented; drop one entry after real-world testing if needed.
+- A repo's `.claude/settings.json` hookbell hooks (from `hookbell install --settings .claude/settings.json`) also run under Copilot, as Claude-host hooks. Mitigation: documented; doctor can't see every repo.
+- A Copilot version without Agent Plugins support could load `.claude-plugin/` + `hooks/hooks.json` instead of the root manifest, running Claude-host hooks. Mitigation: documented; low likelihood per current docs.
+- Plugin newer than the binary: an old binary treats `--host` as the kind and logs "unknown hook kind" (still exit 0, no output). Mitigation: docs state the minimum binary version.
+- Whether Claude Code tolerates a root `plugin.json` and a `com.github.copilot/` directory in this repo is assumed (it reads `.claude-plugin/`). Mitigation: the user checks the Claude plugin still installs after merge.
+- Added beyond the agreed decisions, for you to accept or cut: the `tag.yml` version check for the root `plugin.json`; refusing to overwrite a foreign `hookbell.json`; skipping the Claude account line for Copilot alerts; keeping the `tool-done` hooks for Copilot (needed by alert holding).
 
 ## Review
 
