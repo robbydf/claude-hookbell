@@ -1,0 +1,1 @@
+{"session_id":"cop-1","timestamp":"2026-12-13T10:00:00.000Z","cwd":"/home/u/proj","hook_event_name":"PostToolUse","tool_name":"ask_user","tool_input":{"question":"Which database?"},"tool_result":{"result_type":"success","text_result_for_llm":"pg"}}

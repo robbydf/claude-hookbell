@@ -1,0 +1,1 @@
+{"sessionId":"cop-2","timestamp":1765600000000,"cwd":"/home/u/proj","toolName":"bash","toolArgs":"{\"command\":\"ls\"}","toolResult":{"resultType":"success","textResultForLlm":"a b"}}
