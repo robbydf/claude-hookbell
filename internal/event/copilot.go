@@ -90,6 +90,9 @@ func (copilotAdapter) Parse(r io.Reader) (HookInput, error) {
 	if mapped, ok := copilotToolNames[name]; ok {
 		name = mapped
 	}
+	if name == "AskUserQuestion" {
+		raw = normalizeAskUser(raw)
+	}
 
 	in = HookInput{
 		Host:             HostCopilot,
@@ -121,4 +124,27 @@ func unwrapJSONObject(raw json.RawMessage) (json.RawMessage, bool) {
 		return nil, false
 	}
 	return json.RawMessage(s), true
+}
+
+// normalizeAskUser rewrites Copilot's native ask_user input
+// {"question":"…","choices":[…]} to Claude's {"questions":[{"question":"…"}]}
+// so toolPreview finds the text. Choices are dropped. Other shapes pass
+// through unchanged.
+func normalizeAskUser(raw json.RawMessage) json.RawMessage {
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(raw, &obj) != nil || obj == nil {
+		return raw
+	}
+	if _, has := obj["questions"]; has {
+		return raw
+	}
+	var q string
+	if json.Unmarshal(obj["question"], &q) != nil || q == "" {
+		return raw
+	}
+	out, err := json.Marshal(map[string]any{"questions": []map[string]string{{"question": q}}})
+	if err != nil {
+		return raw
+	}
+	return out
 }

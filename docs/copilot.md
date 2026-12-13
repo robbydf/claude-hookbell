@@ -79,7 +79,7 @@ The hooks wired are listed in [Hooks and internals](hooks.md#copilot-hooks).
 
 ## A repository's Claude hooks also run under Copilot
 
-GitHub documents that Copilot also reads a repository's `.claude/settings.json`. If you ran `hookbell install --settings .claude/settings.json` in a repo, those hookbell hooks would run under Copilot too, as Claude-host hooks (without `--host copilot`). Avoid that command in repositories you also use with Copilot, and use `hookbell install` (user-level) or the Claude plugin instead. `hookbell doctor` cannot see every repository.
+GitHub documents that Copilot also reads a repository's `.claude/settings.json`. If you ran `hookbell install --settings .claude/settings.json` in a repo, those hookbell hooks would run under Copilot too, as Claude-host hooks (without `--host copilot`). That includes hookbell's synchronous `respond` PermissionRequest hook if replies were installed there; under Copilot it could wait up to an hour for a phone reply and print a Claude-shaped decision. Do not install hookbell into a repository's `.claude/settings.json` in repositories you also use with Copilot, and use `hookbell install` (user-level Claude settings) or the Claude plugin instead. `hookbell doctor` cannot see every repository.
 
 Similarly, a Copilot version without Agent Plugins support might load the legacy `.claude-plugin/` files instead of the root `plugin.json` and run the Claude hooks. This is unlikely with current Copilot.
 

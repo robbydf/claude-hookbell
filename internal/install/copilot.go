@@ -36,9 +36,13 @@ func CopilotEntries() []Entry {
 	}
 }
 
-// CopilotHome returns $COPILOT_HOME, or ~/.copilot when it is unset.
+// CopilotHome returns $COPILOT_HOME, or ~/.copilot when it is unset. A
+// relative COPILOT_HOME is an error.
 func CopilotHome() (string, error) {
 	if h := os.Getenv("COPILOT_HOME"); h != "" {
+		if !filepath.IsAbs(h) {
+			return "", fmt.Errorf("COPILOT_HOME must be an absolute path, got %q", h)
+		}
 		return h, nil
 	}
 	home, err := os.UserHomeDir()
@@ -255,8 +259,20 @@ func errForeignCopilot(path string) error {
 	return fmt.Errorf("%s exists and is not a hookbell hook file; not overwriting", path)
 }
 
+// refuseCopilotSymlink errors when path is a symlink, which writeAtomic and
+// os.Remove would replace or delete instead of following.
+func refuseCopilotSymlink(path string) error {
+	if fi, err := os.Lstat(path); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%s is a symlink; not modifying it", path)
+	}
+	return nil
+}
+
 // InstallCopilot writes the hookbell-owned Copilot hook file at path.
 func InstallCopilot(path, binary string, dryRun bool, w io.Writer) error {
+	if err := refuseCopilotSymlink(path); err != nil {
+		return err
+	}
 	st, err := InspectCopilot(path)
 	if err != nil {
 		return err
@@ -285,6 +301,9 @@ func InstallCopilot(path, binary string, dryRun bool, w io.Writer) error {
 
 // UninstallCopilot deletes the hookbell-owned Copilot hook file at path.
 func UninstallCopilot(path string, dryRun bool, w io.Writer) error {
+	if err := refuseCopilotSymlink(path); err != nil {
+		return err
+	}
 	st, err := InspectCopilot(path)
 	if err != nil {
 		return err

@@ -317,3 +317,14 @@ func TestCopilotHookErrorsExitZero(t *testing.T) {
 		t.Errorf("alerts sent for bad input: slack=%d", len(f.slack))
 	}
 }
+
+func TestCopilotNativeAskUserQuestion(t *testing.T) {
+	f := setup(t, "")
+	code, _ := hookArgs(t, copilotFixture(t, "copilot_pretooluse_askuser_native.json"), "--host", "copilot", "question")
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	if len(f.slack) != 1 || !strings.Contains(f.slack[0], "Which DB?") || !strings.Contains(f.slack[0], "App: Copilot") {
+		t.Fatalf("slack=%v", f.slack)
+	}
+}

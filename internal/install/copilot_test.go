@@ -149,12 +149,13 @@ func TestRenderCopilotMatchersCompile(t *testing.T) {
 }
 
 func TestCopilotPath(t *testing.T) {
-	t.Setenv("COPILOT_HOME", "/x")
+	x := t.TempDir()
+	t.Setenv("COPILOT_HOME", x)
 	got, err := CopilotPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := filepath.Join("/x", "hooks", "hookbell.json"); got != want {
+	if want := filepath.Join(x, "hooks", "hookbell.json"); got != want {
 		t.Errorf("got %s, want %s", got, want)
 	}
 	home := t.TempDir()
@@ -461,5 +462,45 @@ func TestCopilotPluginInstalledTooDeep(t *testing.T) {
 	}
 	if CopilotPluginInstalled() {
 		t.Error("true for plugin nested deeper than 4 levels")
+	}
+}
+
+func TestCopilotHomeRelativeRejected(t *testing.T) {
+	t.Setenv("COPILOT_HOME", "rel/copilot")
+	_, err := CopilotHome()
+	if err == nil || !strings.Contains(err.Error(), "COPILOT_HOME") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := CopilotPath(); err == nil {
+		t.Error("CopilotPath: want error")
+	}
+}
+
+func TestCopilotSymlinkRefused(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target.json")
+	rendered := renderCopilot(t, DefaultBinary)
+	if err := os.WriteFile(target, rendered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "hookbell.json")
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	for name, fn := range map[string]func() error{
+		"install":   func() error { return InstallCopilot(path, "/other/hookbell", false, &bytes.Buffer{}) },
+		"uninstall": func() error { return UninstallCopilot(path, false, &bytes.Buffer{}) },
+	} {
+		err := fn()
+		if err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("%s: err = %v", name, err)
+		}
+		fi, lerr := os.Lstat(path)
+		if lerr != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("%s: symlink replaced or removed: %v", name, lerr)
+		}
+		if b, _ := os.ReadFile(target); !bytes.Equal(b, rendered) {
+			t.Errorf("%s: target modified", name)
+		}
 	}
 }

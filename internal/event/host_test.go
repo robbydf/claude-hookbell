@@ -222,3 +222,31 @@ func TestCopilotToolInputForms(t *testing.T) {
 		t.Errorf("null: %+v, %v", in, err)
 	}
 }
+
+func TestCopilotAskUserNativePreview(t *testing.T) {
+	now := time.Now()
+	check := func(t *testing.T, in HookInput) {
+		t.Helper()
+		if in.ToolName != "AskUserQuestion" {
+			t.Errorf("ToolName = %q", in.ToolName)
+		}
+		if p := Build(KindQuestion, in, now).Preview; !strings.Contains(p, "Which DB?") {
+			t.Errorf("Preview = %q", p)
+		}
+	}
+	t.Run("fixture", func(t *testing.T) {
+		in, err := AdapterFor(HostCopilot).Parse(bytes.NewReader(readFixture(t, "copilot_pretooluse_askuser_native.json")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, in)
+	})
+	t.Run("string-wrapped toolArgs", func(t *testing.T) {
+		const js = `{"hook_event_name":"PreToolUse","toolName":"ask_user","toolArgs":"{\"question\":\"Which DB?\",\"choices\":[\"pg\"]}"}`
+		in, err := AdapterFor(HostCopilot).Parse(strings.NewReader(js))
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, in)
+	})
+}
