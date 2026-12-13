@@ -22,6 +22,23 @@ All entries are `async: true` with `timeout: 10` (seconds), except `respond`. Th
 
 When replies are active, `respond` sends the permission, question and plan alerts on every enabled channel (a channel that is not set up for replies gets the normal plain alert; Slack gets interactive messages in bot mode with Slack replies set up), and the legacy `permission` hook and the `PreToolUse` `question`/`plan` hooks stay silent so nothing is sent twice. They stay silent only while `respond` has actually run within the last 7 days (it records that in the state file whenever it runs with replies active, even if it then exits early); until then the one-way alerts keep working, so nothing is lost if the hook is not installed. Elicitation questions (`Notification`) still use the legacy hook. After upgrading, re-run `hookbell install` (or update the plugin) so the new entries exist (the plugin needs version 0.2.0 or newer). For settings.json installs `hookbell doctor` checks the entries; for the plugin it only reports that the hooks are provided by the plugin, without inspecting them. Do not use both the plugin and `hookbell install` with replies on: two `respond` hooks would each post their own message, and dedupe does not apply to them. `doctor` flags this.
 
+## Copilot hooks
+
+For GitHub Copilot (see [GitHub Copilot](copilot.md)) hookbell wires these hooks, all as `hookbell hook --host copilot <kind>` with `timeoutSec: 10` and no `async` field (or the equivalent exec form with `--binary`). Copilot alerts are one-way: there is no `respond`, idle or plan hook, and nothing is ever printed to stdout.
+
+| Event | Matcher | Kind |
+|---|---|---|
+| `Notification` | `permission_prompt` | 🔐 Permission |
+| `Notification` | `elicitation_dialog` | ❓ Question |
+| `PreToolUse` | `AskUserQuestion` | ❓ Question |
+| `Stop` | none | ✅ Done |
+| `UserPromptSubmit` | none | internal: `turn-start`, no alert |
+| `SessionStart` | none | internal: `session-start`, no alert |
+| `PostToolUse` | none | internal: `tool-done`, so a held alert is dropped when you answer in the terminal |
+| `PostToolUseFailure` | none | internal: the same, when the tool fails |
+
+The two `PostToolUse` rows have no matcher because Copilot compiles matchers as regular expressions, where `*` is invalid. Under `--host copilot` a stray `respond` hook is drained and does nothing, and an unknown `--host` value is logged and ignored (exit 0).
+
 ## How it works
 
 - `hookbell hook <kind>` reads the hook JSON from stdin, applies the filters, then re-executes itself as a detached child to deliver. The hook returns in milliseconds, and delivery survives Claude Code's teardown (including `claude -p`).
