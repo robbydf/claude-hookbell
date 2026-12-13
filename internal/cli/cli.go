@@ -46,8 +46,8 @@ Usage:
 
 Commands:
   init        interactive setup wizard (channels, secrets, config)
-  install     add hookbell hooks to Claude Code's settings.json
-  uninstall   remove hookbell hooks from settings.json
+  install     add hookbell hooks to Claude Code's settings.json (--host copilot: GitHub Copilot)
+  uninstall   remove hookbell hooks from settings.json (--host copilot: GitHub Copilot)
   test        send a test alert to the enabled channels
   doctor      check configuration, secrets, connectivity and hooks
   hook <kind> run as a Claude Code hook (reads JSON on stdin; prints only for respond)

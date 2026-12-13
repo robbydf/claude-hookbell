@@ -1,4 +1,5 @@
-// Package event normalises Claude Code hook input into an Alert.
+// Package event normalises hook input from a host app (Claude Code by default,
+// via per-host adapters) into an Alert.
 package event
 
 import (
@@ -40,14 +41,21 @@ type Alert struct {
 	Preview     string    `json:"preview,omitempty"` // question/plan/tool input preview (full only)
 	Time        time.Time `json:"time"`
 	Cwd         string    `json:"cwd,omitempty"` // INTERNAL ONLY; never rendered
+	// Host is the app that sent the alert; empty for Claude Code.
+	Host Host `json:"host,omitempty"`
 	// HeldFor is how long the alert was held while the user was active. Set
 	// only when the hold was long enough to explain a late alert.
 	HeldFor time.Duration `json:"held_for,omitempty"`
 }
 
-// HookInput is the subset of Claude Code's hook stdin JSON that hookbell uses.
+// HookInput is the subset of a host's hook stdin JSON that hookbell uses. The
+// field names follow Claude Code, the default host; per-host adapters map other
+// hosts onto them.
 // Unknown fields are ignored by encoding/json.
 type HookInput struct {
+	// Host is set by the host adapter; empty for Claude Code.
+	Host Host `json:"-"`
+
 	SessionID      string `json:"session_id"`
 	TranscriptPath string `json:"transcript_path"`
 	Cwd            string `json:"cwd"`
@@ -128,6 +136,7 @@ func Build(kind Kind, in HookInput, now time.Time) Alert {
 		Kind:      kind,
 		SessionID: in.SessionID,
 		Cwd:       in.Cwd,
+		Host:      in.Host,
 		Message:   in.Message,
 		Time:      now,
 	}

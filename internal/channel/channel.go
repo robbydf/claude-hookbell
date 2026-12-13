@@ -74,6 +74,7 @@ func Prefix(k event.Kind) string {
 type Rendered struct {
 	Title       string // kind prefix
 	Project     string
+	App         string // app that sent the alert, e.g. Copilot; empty for Claude
 	Branch      string
 	SessionName string
 	Held        string // how long the alert was held while you were active, empty if not worth showing
@@ -94,6 +95,7 @@ func Fields(a event.Alert, lvl Level) Rendered {
 	r := Rendered{
 		Title:       Prefix(a.Kind),
 		Project:     OneLine(a.Project, 0),
+		App:         a.Host.Label(),
 		Branch:      OneLine(a.Branch, 0),
 		SessionName: OneLine(a.SessionName, 0),
 	}

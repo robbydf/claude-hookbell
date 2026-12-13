@@ -2,7 +2,7 @@
 
 Phone alerts for [Claude Code](https://code.claude.com) via Slack and/or Telegram.
 
-hookbell is a small, static Go binary that plugs into Claude Code's hooks and pushes a short message to your phone when Claude needs a permission decision, asks a question, presents a plan, sits idle, or finishes a turn. It is meant for setups where Claude Code remote control and mobile access are unavailable, for example if your organisation disables them. Alerts are one-way by default: the alert hooks run asynchronously, never block or deny anything, and always exit 0, so hookbell cannot slow down or break a session. Optionally, [Replies](docs/replies.md) (Telegram, or Slack bot mode) lets you answer permission prompts, questions and plans from your phone.
+hookbell is a small, static Go binary that plugs into Claude Code's hooks and pushes a short message to your phone when Claude needs a permission decision, asks a question, presents a plan, sits idle, or finishes a turn. It is meant for setups where Claude Code remote control and mobile access are unavailable, for example if your organisation disables them. Alerts are one-way by default: the alert hooks run asynchronously, never block or deny anything, and always exit 0, so hookbell cannot slow down or break a session. Optionally, [Replies](docs/replies.md) (Telegram, or Slack bot mode) lets you answer permission prompts, questions and plans from your phone. [GitHub Copilot](docs/copilot.md) sessions are supported too, with one-way alerts only.
 
 Example alert (Slack or Telegram):
 
@@ -85,12 +85,24 @@ hookbell uninstall [--dry-run] [--settings PATH]
 - `--dry-run` shows what would change. `--binary` sets the executable used in the hooks (default `hookbell`, which is looked up on `PATH`). The path is made absolute and must exist (on Windows `.exe` is added if you leave it off), and the hooks then use Claude Code's exec form (`"command": "<path>", "args": ["hook", "<kind>"]`), which involves no shell, so spaces, backslashes and UNC paths work in Git Bash, PowerShell and cmd. The binary must be named `hookbell` (or `hookbell.exe`), so rename it or copy it to a file with that name (a symlink works on Linux and macOS; on Windows creating one needs Developer Mode or admin rights). `--settings` targets another settings file. `--settings` and `--binary` accept `~` and relative paths on every shell.
 - `uninstall` removes only hookbell's own entries (either the exec form above or a command that is exactly `<path>/hookbell hook <kind>`; compound or hand-written commands are left untouched). Re-running `install` with or without `--binary` replaces the old form instead of adding to it.
 
+## GitHub Copilot
+
+hookbell also alerts for GitHub Copilot, one-way only (no phone replies, no 💤 Waiting or 📋 Plan alerts). Alerts carry an `App: Copilot` line. Use either the plugin (recommended for the Copilot app; needs hookbell 0.6.0 or newer) or `hookbell install --host copilot` (documented for Copilot CLI), never both:
+
+```sh
+copilot plugin install robbydf/claude-hookbell
+hookbell install --host copilot
+```
+
+Details, differences from Claude Code and caveats: [GitHub Copilot](docs/copilot.md).
+
 ## Documentation
 
 - [Slack setup](docs/slack.md): create the Slack app (webhook or bot mode) and get its credentials.
 - [Telegram setup](docs/telegram.md): create the Telegram bot and find your chat ID.
 - [Configuration](docs/configuration.md): config file location, every setting, content levels, account display, "only when away" filtering (and holding alerts until you are away), and secrets.
 - [Replies](docs/replies.md): answer permission prompts, questions and plans from your phone (Telegram, or Slack in bot mode).
+- [GitHub Copilot](docs/copilot.md): one-way alerts for Copilot (plugin or `install --host copilot`), differences from Claude Code and caveats.
 - [Hooks and internals](docs/hooks.md): which Claude Code hooks are wired and how hookbell works.
 - [Platforms](docs/platforms.md): Windows install and behaviour, and restricted environments.
 - [Verifying releases](docs/verifying-releases.md): cosign signatures, checksums, and unsigned binaries.

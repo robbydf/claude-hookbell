@@ -441,6 +441,9 @@ func render(r channel.Rendered) string {
 	var b strings.Builder
 	b.WriteString("<b>" + esc(r.Title) + "</b>\n")
 	b.WriteString("Project: " + esc(r.Project))
+	if r.App != "" {
+		b.WriteString("\nApp: " + esc(r.App))
+	}
 	if r.Branch != "" {
 		b.WriteString("\nBranch: " + esc(r.Branch))
 	}

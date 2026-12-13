@@ -533,14 +533,14 @@ func resolveSession(cfg config.Config, log *logx.Logger, sessionID string, now t
 // request are stale. It marks that request
 // as answered in the terminal; its respond process then cleans up. It prints
 // nothing.
-func runToolDone(cfg config.Config, log *logx.Logger, stdin io.Reader) {
+func runToolDone(cfg config.Config, log *logx.Logger, h event.Host, stdin io.Reader) {
 	replies := cfg.RepliesActive()
 	hold := filter.HoldEnabled(cfg)
 	if !replies && !hold {
 		drainInput(stdin)
 		return
 	}
-	in, err := readInput(stdin)
+	in, err := readHostInput(stdin, h)
 	if err != nil {
 		log.Error("parse hook input", "kind", kindToolDone, "err", err)
 		return
@@ -548,7 +548,8 @@ func runToolDone(cfg config.Config, log *logx.Logger, stdin io.Reader) {
 	if hold {
 		recordToolDone(cfg, log, in)
 	}
-	if !replies {
+	if !replies || h != event.HostClaude {
+		// Non-Claude hosts have no pending phone requests to mark.
 		return
 	}
 	var id string

@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "hooks": {
+    "Notification": [
+      {
+        "type": "command",
+        "command": "hookbell hook --host copilot permission",
+        "timeoutSec": 10,
+        "matcher": "permission_prompt"
+      },
+      {
+        "type": "command",
+        "command": "hookbell hook --host copilot question",
+        "timeoutSec": 10,
+        "matcher": "elicitation_dialog"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "type": "command",
+        "command": "hookbell hook --host copilot question",
+        "timeoutSec": 10,
+        "matcher": "AskUserQuestion"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "hookbell hook --host copilot finished",
+        "timeoutSec": 10
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "type": "command",
+        "command": "hookbell hook --host copilot turn-start",
+        "timeoutSec": 10
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "hookbell hook --host copilot session-start",
+        "timeoutSec": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "type": "command",
+        "command": "hookbell hook --host copilot tool-done",
+        "timeoutSec": 10
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "type": "command",
+        "command": "hookbell hook --host copilot tool-done",
+        "timeoutSec": 10
+      }
+    ]
+  }
+}

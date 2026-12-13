@@ -1,0 +1,1 @@
+{"hook_event_name":"PreToolUse","session_id":"s1","cwd":"/tmp","tool_name":"ask_user","tool_input":{"question":"Which DB?","choices":["pg","sqlite"]}}

@@ -59,6 +59,11 @@ jobs:
             echo "::error::.claude-plugin/plugin.json has version $plugin, expected ${VERSION#v}"
             exit 1
           fi
+          copilot=$(jq -r .version plugin.json)
+          if [ "v$copilot" != "$VERSION" ]; then
+            echo "::error::plugin.json has version $copilot, expected ${VERSION#v}"
+            exit 1
+          fi
 
       - name: Create and push tag
         env:

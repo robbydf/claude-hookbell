@@ -134,15 +134,33 @@ func runHook(args []string, stdin io.Reader, stdout io.Writer) int {
 		}
 	}()
 
-	var kind, deliverFile string
+	var kind, deliverFile, hostArg string
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--deliver" && i+1 < len(args):
 			deliverFile = args[i+1]
 			i++
+		case args[i] == "--host":
+			// Last occurrence wins; a missing value is an unknown host.
+			hostArg = "(missing)"
+			if i+1 < len(args) {
+				hostArg = args[i+1]
+				i++
+			}
 		case kind == "":
 			kind = args[i]
 		}
+	}
+	host, err := event.ParseHost(hostArg)
+	if err != nil {
+		log.Error("unknown host", "host", hostArg, "err", err)
+		drainInput(stdin)
+		return 0
+	}
+	if host != event.HostClaude && kind == kindRespond {
+		// Only Claude has a respond hook; a stray one must print nothing.
+		drainInput(stdin)
+		return 0
 	}
 
 	if deliverFile != "" && !inSpoolDir(deliverFile) {
@@ -155,7 +173,7 @@ func runHook(args []string, stdin io.Reader, stdout io.Writer) int {
 		log.Error("load config", "err", err)
 		if deliverFile != "" {
 			_ = os.Remove(deliverFile)
-		} else if kind == kindRespond || kind == kindToolDone {
+		} else if kind == kindRespond || kind == kindToolDone || host != event.HostClaude {
 			drainInput(stdin)
 		}
 		return 0
@@ -177,21 +195,26 @@ func runHook(args []string, stdin io.Reader, stdout io.Writer) int {
 	case kindRespond:
 		runRespond(cfg, log, stdin, stdout)
 	case kindToolDone:
-		runToolDone(cfg, log, stdin)
+		runToolDone(cfg, log, host, stdin)
 	default:
-		hookParent(cfg, log, kind, stdin)
+		hookParent(cfg, log, host, kind, stdin)
 	}
 	return 0
 }
 
-func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reader) {
+func hookParent(cfg config.Config, log *logx.Logger, h event.Host, kind string, stdin io.Reader) {
 	switch kind {
 	case "permission", "idle", "question", "plan", "finished", "turn-start", kindSessionStart:
 	default:
 		log.Error("unknown hook kind", "kind", kind)
 		return
 	}
-	in, err := readInput(stdin)
+	if !h.SupportsKind(event.Kind(kind)) {
+		log.Debug("suppressed", "kind", kind, "reason", "unsupported by host")
+		drainInput(stdin)
+		return
+	}
+	in, err := readHostInput(stdin, h)
 	if err != nil {
 		log.Error("parse hook input", "kind", kind, "err", err)
 		return
@@ -199,7 +222,7 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 	if kind == "finished" || kind == "turn-start" {
 		resolveSession(cfg, log, in.SessionID, time.Now())
 	}
-	if handledByRespond(cfg, log, kind, in, time.Now()) {
+	if handledByRespond(cfg, log, h, kind, in, time.Now()) {
 		log.Debug("handled by the respond hook", "kind", kind)
 		return
 	}
@@ -280,7 +303,10 @@ func hookParent(cfg config.Config, log *logx.Logger, kind string, stdin io.Reade
 // recently (so it is known to be installed; otherwise, e.g. after upgrading
 // the binary without re-running install, nothing would alert). Elicitation
 // questions (Notification) are not covered by the respond hook and stay legacy.
-func handledByRespond(cfg config.Config, log *logx.Logger, kind string, in event.HookInput, now time.Time) bool {
+func handledByRespond(cfg config.Config, log *logx.Logger, h event.Host, kind string, in event.HookInput, now time.Time) bool {
+	if h != event.HostClaude {
+		return false // only Claude has a respond hook
+	}
 	if !cfg.RepliesActive() {
 		return false
 	}
@@ -306,6 +332,11 @@ func handledByRespond(cfg config.Config, log *logx.Logger, kind string, in event
 const stdinTimeout = 5 * time.Second
 
 func readInput(r io.Reader) (event.HookInput, error) {
+	return readHostInput(r, event.HostClaude)
+}
+
+// readHostInput parses a hook payload with the adapter of host h.
+func readHostInput(r io.Reader, h event.Host) (event.HookInput, error) {
 	type res struct {
 		in  event.HookInput
 		err error
@@ -317,7 +348,7 @@ func readInput(r io.Reader) (event.HookInput, error) {
 				ch <- res{err: fmt.Errorf("panic reading input: %v", p)}
 			}
 		}()
-		in, err := event.ParseInput(r)
+		in, err := event.AdapterFor(h).Parse(r)
 		ch <- res{in, err}
 	}()
 	select {
@@ -611,14 +642,17 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool, hold bool) {
 // enrichAlert fills in the project, branch, session name and (when
 // general.show_account is on) the Claude account of a.
 func enrichAlert(ctx context.Context, st *state.Store, cfg config.Config, a *event.Alert, transcriptPath string) {
-	a.Account = account.For(cfg.General.ShowAccount)
+	foreign := a.Host != "" && a.Host != event.HostClaude // not a Claude Code alert
+	if !foreign {
+		a.Account = account.For(cfg.General.ShowAccount)
+	}
 	gctx, gcancel := context.WithTimeout(ctx, gitTimeout)
 	a.Project, a.Branch = event.ProjectAndBranch(gctx, a.Cwd)
 	gcancel()
 	if snap, err := st.Read(); err == nil {
 		a.SessionName = snap.SessionTitles[a.SessionID].Title
 	}
-	if a.SessionName == "" && transcriptPath != "" {
+	if a.SessionName == "" && transcriptPath != "" && !foreign {
 		a.SessionName = event.TranscriptTitle(transcriptPath, a.SessionID)
 	}
 }
