@@ -1,5 +1,5 @@
 ---
-plan-work-status: reviewed
+plan-work-status: approved
 ---
 
 # Multi-host support (event adapters + GitHub Copilot app): Implementation Plan
