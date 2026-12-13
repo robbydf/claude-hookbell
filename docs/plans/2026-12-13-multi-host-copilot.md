@@ -1,5 +1,5 @@
 ---
-plan-work-status: reviewing
+plan-work-status: reviewed
 ---
 
 # Multi-host support (event adapters + GitHub Copilot app): Implementation Plan
@@ -169,7 +169,7 @@ Skipped: the only open question (the real PermissionRequest/Notification input t
 
 **Files:**
 - Create: `internal/event/host.go`, `internal/event/claude.go`, `internal/event/copilot.go`, `internal/event/host_test.go`
-- Create fixtures in `internal/event/testdata/`: `copilot_notification_permission.json` (camelCase `sessionId`, numeric `timestamp`), `copilot_notification_elicitation.json`, `copilot_pretooluse_askuser.json` (snake_case, ISO-string `timestamp`), `copilot_stop.json`, `copilot_posttooluse.json` (`tool_result` object), `copilot_camel_toolargs.json` (`toolName "bash"`, `toolArgs` as a JSON *string* `"{\"command\":\"ls\"}"`, numeric `timestamp`, `toolResult` object)
+- Create fixtures in `internal/event/testdata/`: `copilot_notification_permission.json` (camelCase `sessionId`, numeric `timestamp`), `copilot_notification_elicitation.json`, `copilot_pretooluse_askuser.json` (snake_case, ISO-string `timestamp`), `copilot_stop.json`, `copilot_posttooluse.json` (snake_case, `tool_name "ask_user"`, `tool_result` object), `copilot_camel_toolargs.json` (`toolName "bash"`, `toolArgs` as a JSON *string* `"{\"command\":\"ls\"}"`, numeric `timestamp`, `toolResult` object)
 - Modify: `internal/event/event.go` (`Alert` :31, `HookInput` :50, `Build` :126)
 
 **Interfaces:**
@@ -183,7 +183,7 @@ Skipped: the only open question (the real PermissionRequest/Notification input t
   - `TestHostLabel`: HostClaude→`""`, HostCopilot→`"Copilot"`.
   - `TestHostSupportsKind`: HostClaude true for KindPermission, KindIdle, KindQuestion, KindPlan, KindFinished, KindTurnStart; HostCopilot false for KindIdle and KindPlan, true for the other four.
   - `TestClaudeAdapterMatchesParseInput`: for every `testdata/*.json` not prefixed `copilot_`, `AdapterFor(HostClaude).Parse` equals `ParseInput` (reflect.DeepEqual) and `.Host == ""`.
-  - `TestCopilotAdapter` (table over the six fixtures): all → `Host == HostCopilot`, no error; notification_permission → `HookEventName "Notification"`, `NotificationType "permission_prompt"`, `SessionID` taken from `sessionId`, `Message` non-empty; notification_elicitation → `NotificationType "elicitation_dialog"`; pretooluse_askuser → `ToolName "AskUserQuestion"`, `ToolInput` contains `questions`; stop → `HookEventName "Stop"`, `TranscriptPath` non-empty, `LastAssistantMessage ""`, `BackgroundTasks` nil, `SessionTitle ""`; posttooluse → `ToolName` set; camel_toolargs → `ToolName "Bash"` (mapped from `bash`), compacted `ToolInput == {"command":"ls"}`.
+  - `TestCopilotAdapter` (table over the six fixtures): all → `Host == HostCopilot`, no error; notification_permission → `HookEventName "Notification"`, `NotificationType "permission_prompt"`, `SessionID` taken from `sessionId`, `Message` non-empty; notification_elicitation → `NotificationType "elicitation_dialog"`; pretooluse_askuser → `ToolName "AskUserQuestion"`, `ToolInput` contains `questions`; stop → `HookEventName "Stop"`, `TranscriptPath` non-empty, `LastAssistantMessage ""`, `BackgroundTasks` nil, `SessionTitle ""`; posttooluse → `ToolName "AskUserQuestion"` (mapped from `ask_user`); camel_toolargs → `ToolName "Bash"` (mapped from `bash`), compacted `ToolInput == {"command":"ls"}`.
   - `TestCopilotToolNameMapping`: table over every runtime name in the mapping plus `ask_user`→`AskUserQuestion` and an unknown `run_program`→`run_program`.
   - `TestCopilotAdapterSnakeWins`: `{"session_id":"a","sessionId":"b"}` → `SessionID "a"`.
   - `TestCopilotAdapterLimits`: input over 1 MiB → error; `not json` → error.
@@ -288,7 +288,7 @@ Skipped: the only open question (the real PermissionRequest/Notification input t
   - `TestCopilotFinishedNoClaudeExtras`: `copilot_stop.json` with `general.show_account` on → alert sent, `Account ""`, `SessionName ""`.
   - `TestCopilotNotSuppressedByClaudeRespond` (A3): replies active and `state.RespondSeen = now` (Claude respond fresh) → a copilot `permission` alert and a copilot PreToolUse `question` alert are both sent; a Claude `permission` alert is still suppressed as today.
   - `TestCopilotHeldQuestionCancelledByToolDone`: with holding on, a held copilot PreToolUse question alert is dropped after `hook --host copilot tool-done` with `tool_name "ask_user"` for the same session.
-  - `TestCopilotToolDoneNoStateWrite`: replies active, nothing held → after `hook --host copilot tool-done`, the state file's mtime and bytes are unchanged.
+  - `TestCopilotToolDoneNoStateWrite`: replies active, nothing held → after `hook --host copilot tool-done` with `tool_name "bash"` (maps to `Bash`; `AskUserQuestion`/`ExitPlanMode` always record by design), the state file's mtime and bytes are unchanged.
   - `TestCopilotDeliverCarriesHost`: a detached delivery (`--deliver` spool written by a copilot `finished` hook) renders `"App: Copilot"` and no account line.
   - `TestCopilotHookErrorsExitZero` (A2): for each copilot kind (permission, question, finished, turn-start, session-start, tool-done, respond), invalid JSON and empty stdin → exit 0, stdout empty.
 - [ ] **Step 2: Run** `go test ./internal/cli/ -run 'Copilot|HookHost|UnknownHost'` → FAIL.
@@ -349,11 +349,20 @@ Skipped: the only open question (the real PermissionRequest/Notification input t
 
 ### Run 1
 
-- **Rounds:** <N>/5 · **Reviewer:** `<opus / sonnet>`, agent ID `<id>` · **Verdict:** <APPROVED / CHANGES_REQUIRED>
-- **Unresolved Critical/Important findings and disagreements:** <list, or "none">
+- **Rounds:** 3/5 · **Reviewer:** `opus`, agent ID `a253830f5b925919c` · **Verdict:** APPROVED
+- **Unresolved Critical/Important findings and disagreements:** none
 
 | ID | Severity | Summary | Action |
 | --- | --- | --- | --- |
-| R1-1 | Important | <...> | Fixed / Rebutted: <why> / Deferred |
+| R1-1 | Critical | Copilot `permissionRequest` fires before its rules/auto-allow; reply hook would intercept nearly every tool call, hold would block, 7-day suppression could hide prompts | Fixed: user revised D4 → no Copilot phone replies (N7); respond no-op; `handledByRespond` false for non-Claude |
+| R1-2 | Important | respond's "Claude needs…" strings for Copilot | Fixed (moot after D4) |
+| R1-3 | Important | Task 7 (now 5) too risky for "well-specified" sonnet | Fixed: now plain wiring; opus reviews |
+| R1-4 | Important | `InspectCopilot` signature mismatch; `respond` signature change unlisted | Fixed: one signature; D15 keeps test-called signatures |
+| R1-5 | Important | `writeAtomic` perms vs 0700/0600 requirement | Fixed: MkdirAll 0700 then writeAtomic |
+| R1-6..R1-12 | Minor | version skew, repo `.claude/settings.json`, timestamp types, duplicate question alerts, flag edge cases, spool carrier test, A1 check list | Fixed |
+| R2-1 | Important | `"matcher":"*"` invalid regex on Copilot PostToolUse | Fixed: empty matcher + compile test |
+| R2-2 | Important | Copilot PostToolUse uses runtime tool names; hold-cancel broken | Fixed: adapter maps names; tests |
+| R2-3..R2-5 | Minor | tool-done state write, uninstall --settings, alertTool regex | Fixed / R2-5 recorded in Risks |
+| R3-1, R3-2 | Minor | test payload tool name; snake PostToolUse mapping fixture | Fixed |
 
-**Deferred Minor findings:** <list, or "none">
+**Deferred Minor findings:** none
