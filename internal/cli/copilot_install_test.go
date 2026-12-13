@@ -120,6 +120,15 @@ func TestUninstallHostCopilot(t *testing.T) {
 	}
 }
 
+func TestDoctorCopilotRelativeHome(t *testing.T) {
+	t.Setenv("COPILOT_HOME", filepath.Join("rel", "dir"))
+	var buf bytes.Buffer
+	doctorCopilot(&report{w: &buf})
+	if out := buf.String(); !strings.Contains(out, "! copilot: ") || !strings.Contains(out, "COPILOT_HOME") {
+		t.Errorf("want a COPILOT_HOME warning, got %q", out)
+	}
+}
+
 func TestDoctorCopilot(t *testing.T) {
 	render := func(t *testing.T, home, bin string) {
 		t.Helper()

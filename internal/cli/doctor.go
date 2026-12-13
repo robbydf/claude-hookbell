@@ -296,6 +296,7 @@ func doctorHooks(r *report) {
 func doctorCopilot(r *report) {
 	home, err := install.CopilotHome()
 	if err != nil {
+		r.warn("copilot: %s", cleanText(err))
 		return
 	}
 	if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
