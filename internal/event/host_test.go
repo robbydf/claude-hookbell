@@ -271,3 +271,11 @@ func TestCopilotAskUserChoicesAndAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestAskUserUnknownShapeFallsBackToRawInput(t *testing.T) {
+	in := HookInput{HookEventName: "PreToolUse", ToolName: "AskUserQuestion",
+		ToolInput: []byte(`{"questions":[{"text":"Which DB?"}]}`)}
+	if p := Build(KindQuestion, in, time.Now()).Preview; p != `{"questions":[{"text":"Which DB?"}]}` {
+		t.Errorf("Preview = %q", p)
+	}
+}

@@ -169,7 +169,11 @@ func toolPreview(in HookInput) string {
 					qs = append(qs, q.Question)
 				}
 			}
-			return strings.Join(qs, " / ")
+			if len(qs) > 0 {
+				return strings.Join(qs, " / ")
+			}
+			// No question text in a shape we know: fall through to the raw
+			// input so the alert still shows what was asked.
 		}
 	case "ExitPlanMode":
 		var ti struct {
