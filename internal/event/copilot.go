@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"io"
+	"strings"
 )
 
 // copilotAdapter parses GitHub Copilot hook input. Copilot sends either
@@ -127,9 +128,11 @@ func unwrapJSONObject(raw json.RawMessage) (json.RawMessage, bool) {
 }
 
 // normalizeAskUser rewrites Copilot's native ask_user input
-// {"question":"…","choices":[…]} to Claude's {"questions":[{"question":"…"}]}
-// so toolPreview finds the text. Choices are dropped. Other shapes pass
-// through unchanged.
+// {"question":"…","choices":["a","b"]} to Claude's
+// {"questions":[{"question":"…"}]} so toolPreview finds the text. Choices are
+// appended to the question as "(a / b)" so the alert shows what is on offer.
+// "prompt" and "message" are accepted as aliases for "question". Other shapes
+// pass through unchanged.
 func normalizeAskUser(raw json.RawMessage) json.RawMessage {
 	var obj map[string]json.RawMessage
 	if json.Unmarshal(raw, &obj) != nil || obj == nil {
@@ -139,8 +142,21 @@ func normalizeAskUser(raw json.RawMessage) json.RawMessage {
 		return raw
 	}
 	var q string
-	if json.Unmarshal(obj["question"], &q) != nil || q == "" {
+	for _, k := range []string{"question", "prompt", "message"} {
+		if json.Unmarshal(obj[k], &q) == nil && q != "" {
+			break
+		}
+		q = ""
+	}
+	if q == "" {
 		return raw
+	}
+	for _, k := range []string{"choices", "options"} {
+		var choices []string
+		if json.Unmarshal(obj[k], &choices) == nil && len(choices) > 0 {
+			q += " (" + strings.Join(choices, " / ") + ")"
+			break
+		}
 	}
 	out, err := json.Marshal(map[string]any{"questions": []map[string]string{{"question": q}}})
 	if err != nil {

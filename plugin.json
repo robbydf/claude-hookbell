@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "hookbell",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Phone alerts via Slack and/or Telegram when GitHub Copilot needs you. Requires the hookbell binary on PATH.",
   "author": {
     "name": "Robenie Fernandez"
