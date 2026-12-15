@@ -250,3 +250,24 @@ func TestCopilotAskUserNativePreview(t *testing.T) {
 		check(t, in)
 	})
 }
+
+func TestCopilotAskUserChoicesAndAliases(t *testing.T) {
+	tests := []struct{ name, input, want string }{
+		{"choices", `{"question":"Which DB?","choices":["pg","sqlite"]}`, "Which DB? (pg / sqlite)"},
+		{"options alias", `{"question":"Which DB?","options":["pg"]}`, "Which DB? (pg)"},
+		{"prompt alias", `{"prompt":"Proceed?"}`, "Proceed?"},
+		{"no choices", `{"question":"Proceed?","choices":[]}`, "Proceed?"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			js := `{"hook_event_name":"PreToolUse","tool_name":"ask_user","tool_input":` + tc.input + `}`
+			in, err := AdapterFor(HostCopilot).Parse(strings.NewReader(js))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p := Build(KindQuestion, in, time.Now()).Preview; p != tc.want {
+				t.Errorf("Preview = %q, want %q", p, tc.want)
+			}
+		})
+	}
+}
