@@ -348,7 +348,7 @@ func TestPluginManifest(t *testing.T) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m["name"] != "hookbell" || m["version"] != "0.6.0" {
+	if m["name"] != "hookbell" || m["version"] != "0.6.1" {
 		t.Fatalf("%v", m)
 	}
 }
