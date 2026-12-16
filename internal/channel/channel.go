@@ -46,7 +46,7 @@ type Notifier interface {
 }
 
 // PreviewLimit is the maximum number of runes in a rendered preview.
-const PreviewLimit = 300
+const PreviewLimit = 2000
 
 // MessageLimit is the maximum number of runes in a rendered message.
 const MessageLimit = 1000
@@ -88,7 +88,7 @@ type Rendered struct {
 //
 //	minimal: Title, Project, Branch, SessionName only
 //	summary: plus Message and Tool
-//	full:    plus Preview (truncated to 300 runes with an ellipsis)
+//	full:    plus Preview (truncated to PreviewLimit runes with an ellipsis)
 //
 // An unknown level is treated as minimal.
 func Fields(a event.Alert, lvl Level) Rendered {
