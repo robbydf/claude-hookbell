@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/slack/slacktest"
 	"github.com/robbydf/claude-hookbell/internal/config"
 	"github.com/robbydf/claude-hookbell/internal/logx"
@@ -320,8 +321,8 @@ func TestSlackFullLevelTooLongOffersOnlyDeny(t *testing.T) {
 			if !strings.Contains(text, tc.deny) || !strings.Contains(text, "Too long to review here — approve in the terminal") {
 				t.Errorf("blocks: %s", text)
 			}
-			if strings.Contains(text, "rich_text") || strings.Contains(text, strings.Repeat("a", 400)) ||
-				strings.Contains(text, strings.Repeat("p", 400)) || strings.Contains(text, strings.Repeat("g", 400)) {
+			if strings.Contains(text, "rich_text") || strings.Contains(text, strings.Repeat("a", channel.PreviewLimit+500)) ||
+				strings.Contains(text, strings.Repeat("p", channel.PreviewLimit+500)) || strings.Contains(text, strings.Repeat("g", channel.PreviewLimit+500)) {
 				t.Error("partial content shown")
 			}
 		})

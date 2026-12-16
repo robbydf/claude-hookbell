@@ -76,7 +76,7 @@ func TestNeverSessionIDOrCwd(t *testing.T) {
 
 func TestTruncate(t *testing.T) {
 	a := leaky()
-	a.Preview = strings.Repeat("é", 500)
+	a.Preview = strings.Repeat("é", 3000)
 	p := Fields(a, LevelFull).Preview
 	if n := len([]rune(p)); n != PreviewLimit || !strings.HasSuffix(p, "…") {
 		t.Errorf("len %d %q", n, p[len(p)-4:])

@@ -58,9 +58,9 @@ Every alert includes the kind, project name, git branch and session name (when k
 |---|---|---|
 | `minimal` | nothing | No prompts, code, paths, commands or Claude's text |
 | `summary` (default) | Claude's notification message and the tool name | e.g. "Claude needs your permission to use Bash" |
-| `full` | a preview of the question, plan or tool input, truncated to 300 characters | Most useful, most revealing |
+| `full` | a preview of the question, plan or tool input, truncated to 2000 characters | Most useful, most revealing |
 
-The `full` preview is a compact, 300-character cut and is for awareness only. Phone approvals under [Replies](replies.md#replies) use a separate, uncut view of the command or plan, and only at `full`. In every level, control characters and Unicode bidirectional controls are stripped from text that comes from Claude or your repository before it is shown, and header fields (project, branch, session, tool, message) are collapsed to one line. On Slack, `*`, `~`, backticks and stray `_` in those fields are shown as look-alike characters so they cannot format the message.
+The `full` preview is a 2000-character cut and is for awareness only. Phone approvals under [Replies](replies.md#replies) use a separate, uncut view of the command or plan, and only at `full`. In every level, control characters and Unicode bidirectional controls are stripped from text that comes from Claude or your repository before it is shown, and header fields (project, branch, session, tool, message) are collapsed to one line. On Slack, `*`, `~`, backticks and stray `_` in those fields are shown as look-alike characters so they cannot format the message.
 
 Alerts travel through Slack's or Telegram's servers, which you may not control. If you work with sensitive code, use `minimal`, or set `minimal` per channel (for example on Telegram) and a richer level elsewhere.
 
