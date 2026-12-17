@@ -238,6 +238,16 @@ func doctorIdle(r *report, cfg config.Config) {
 		r.warn("idle detection: unavailable on this system%s; only_when_away is off, so this does not matter", idleWhy(err))
 	default:
 		r.ok("idle detection (%s): idle for %s; only_when_away=%v, threshold %s", d.Method(), got.Round(time.Second), n.OnlyWhenAway, n.AwayIdleThreshold.D())
+		if n.OnlyWhenAway && n.LockCountsAsAway {
+			switch locked, lerr := idle.Locked(ctx, d); {
+			case lerr != nil:
+				r.warn("lock detection: unknown on this system%s; a locked screen is only treated as away after %s idle", idleWhy(lerr), n.AwayIdleThreshold.D())
+			case locked:
+				r.ok("lock detection: screen is locked, so you count as away")
+			default:
+				r.ok("lock detection: screen is unlocked")
+			}
+		}
 	}
 }
 

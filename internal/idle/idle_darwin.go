@@ -21,3 +21,13 @@ func (darwinDetector) Idle(ctx context.Context) (time.Duration, error) {
 	}
 	return parseIoreg(out)
 }
+
+// Locked reads IOConsoleLocked / CGSSessionScreenIsLocked from the IORegistry
+// root, which only appears while the console session is locked.
+func (darwinDetector) Locked(ctx context.Context) (bool, error) {
+	out, err := run(ctx, 2*time.Second, "ioreg", "-n", "Root", "-d1")
+	if err != nil {
+		return false, err
+	}
+	return parseIoregLocked(out)
+}

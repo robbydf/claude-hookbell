@@ -846,3 +846,19 @@ func TestHoldWhileActiveTimeout(t *testing.T) {
 		}
 	}
 }
+
+func TestLockCountsAsAway(t *testing.T) {
+	if !Defaults().Noise.LockCountsAsAway {
+		t.Fatal("lock_counts_as_away must default to true")
+	}
+	p := filepath.Join(t.TempDir(), "c.toml")
+	_ = os.WriteFile(p, []byte(sample), 0o600)
+	trust(t, p)
+	cfg, err := LoadFrom(p, envMap(map[string]string{"HOOKBELL_LOCK_COUNTS_AS_AWAY": "false"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Noise.LockCountsAsAway {
+		t.Error("env override to false ignored")
+	}
+}
