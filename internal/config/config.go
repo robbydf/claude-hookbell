@@ -199,6 +199,9 @@ type Noise struct {
 	RateLimit         RateLimit `toml:"rate_limit"`
 	OnlyWhenAway      bool      `toml:"only_when_away"`
 	AwayIdleThreshold Duration  `toml:"away_idle_threshold"`
+	// LockCountsAsAway treats a locked screen as away at once, without
+	// waiting for away_idle_threshold. Only applies where lock state can be read.
+	LockCountsAsAway bool `toml:"lock_counts_as_away"`
 	// HoldFinishedWhileBackground skips "finished" when the turn ended with
 	// background subagents or shells still running.
 	HoldFinishedWhileBackground bool `toml:"hold_finished_while_background"`
@@ -380,6 +383,7 @@ func Defaults() Config {
 			RateLimit:         RateLimit{Count: 10, Window: 5 * time.Minute},
 			OnlyWhenAway:      true,
 			AwayIdleThreshold: Duration(2 * time.Minute),
+			LockCountsAsAway:  true,
 
 			HoldFinishedWhileBackground: true,
 			HoldWhileActiveTimeout:      Duration(DefaultHoldWhileActive),
@@ -789,6 +793,7 @@ func applyEnv(c *Config, env func(string) string) (ignored []string, _ error) {
 	dur("HOOKBELL_AWAY_IDLE_THRESHOLD", &c.Noise.AwayIdleThreshold)
 	dur("HOOKBELL_HOLD_WHILE_ACTIVE_TIMEOUT", &c.Noise.HoldWhileActiveTimeout)
 	boolean("HOOKBELL_ONLY_WHEN_AWAY", &c.Noise.OnlyWhenAway)
+	boolean("HOOKBELL_LOCK_COUNTS_AS_AWAY", &c.Noise.LockCountsAsAway)
 	boolean("HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND", &c.Noise.HoldFinishedWhileBackground)
 	if v := env("HOOKBELL_RATE_LIMIT"); v != "" {
 		if err := c.Noise.RateLimit.UnmarshalText([]byte(v)); err != nil {

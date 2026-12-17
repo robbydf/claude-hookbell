@@ -41,6 +41,49 @@ func encodePS(script string) string {
 type linuxDetector struct {
 	method string
 	probe  func(context.Context) (time.Duration, error)
+	lock   func(context.Context) (bool, error) // nil: lock state unknown
+}
+
+// Locked reports the session lock state, or ErrUnavailable when this
+// detector has no lock probe.
+func (d linuxDetector) Locked(ctx context.Context) (bool, error) {
+	if d.lock == nil {
+		return false, ErrUnavailable
+	}
+	return d.lock(ctx)
+}
+
+// loginctlLocked reads the logind LockedHint of the current session. The hint
+// is only set when the screen locker reports it (GNOME and KDE do; many
+// standalone lockers do not), so "no" can be a false negative.
+func loginctlLocked(ctx context.Context) (bool, error) {
+	sid := os.Getenv("XDG_SESSION_ID")
+	if sid == "" {
+		sid = "auto"
+	}
+	out, err := run(ctx, 2*time.Second, "loginctl", "show-session", sid, "-p", "LockedHint", "--value")
+	if err != nil {
+		return false, err
+	}
+	return parseLockedHint(out)
+}
+
+// lockProbe returns loginctlLocked when loginctl is installed, else nil.
+func lockProbe() func(context.Context) (bool, error) {
+	if _, err := exec.LookPath("loginctl"); err != nil {
+		return nil
+	}
+	return loginctlLocked
+}
+
+const wslLockScript = `[bool](Get-Process -Name LogonUI -ErrorAction SilentlyContinue)`
+
+func wslLocked(ctx context.Context) (bool, error) {
+	out, err := run(ctx, 8*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodePS(wslLockScript))
+	if err != nil {
+		return false, err
+	}
+	return parseBool(out)
 }
 
 func (d linuxDetector) Method() string { return d.method }
@@ -62,7 +105,7 @@ func Detect() Detector {
 				return 0, err
 			}
 			return parseMillis(out)
-		}}
+		}, wslLocked}
 	}
 	if os.Getenv("DISPLAY") != "" {
 		if _, err := exec.LookPath("xprintidle"); err == nil {
@@ -72,7 +115,7 @@ func Detect() Detector {
 					return 0, err
 				}
 				return parseMillis(out)
-			}}
+			}, lockProbe()}
 		}
 	}
 	return unavailable{}

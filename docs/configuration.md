@@ -31,6 +31,7 @@ Set `HOOKBELL_CONFIG` to use another path; a path inside the project directory i
 | `noise.hold_finished_while_background` | `HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND` | `true` | Skip `finished` while background subagents or shells are still running; the Done comes when the agent finishes after they complete |
 | `noise.only_when_away` | `HOOKBELL_ONLY_WHEN_AWAY` | `true` | Send only if you are idle |
 | `noise.away_idle_threshold` | `HOOKBELL_AWAY_IDLE_THRESHOLD` | `2m` | Idle time required |
+| `noise.lock_counts_as_away` | `HOOKBELL_LOCK_COUNTS_AS_AWAY` | `true` | Treat a locked screen as away at once, without waiting for `away_idle_threshold`. See [Locked screen](#locked-screen) |
 | `noise.hold_while_active_timeout` | `HOOKBELL_HOLD_WHILE_ACTIVE_TIMEOUT` | `10m` | Hold an alert that was suppressed only because you were active, and send it once you go away; `0` turns holding off, maximum `55m`. See [Holding alerts](#holding-alerts-while-you-are-active) |
 | `channels.slack.enabled` | `HOOKBELL_SLACK_ENABLED` | `false` | |
 | `channels.slack.mode` | `HOOKBELL_SLACK_MODE` | `bot` | `bot` or `webhook` |
@@ -85,6 +86,19 @@ With `noise.only_when_away = true` (default), alerts are sent only when OS input
 | Linux, Wayland or headless | unknown, so alerts are always sent |
 
 `hookbell doctor` shows the active method and the current idle time. Set `only_when_away = false` to always send.
+
+### Locked screen
+
+With `noise.lock_counts_as_away = true` (default), a locked screen counts as away immediately, even if you were active less than `away_idle_threshold` ago. Idle time is checked first; the lock state is only read when idle time says you are still active. If the lock state cannot be read, hookbell uses idle time alone.
+
+| Platform | Lock check |
+|---|---|
+| macOS | `ioreg -n Root` (`IOConsoleLocked`) |
+| Windows | `WTSQuerySessionInformation` (`WTSSessionInfoEx`); Windows 8 and later |
+| WSL | `powershell.exe` checking for the Windows `LogonUI` process |
+| Linux, X11 | `loginctl show-session -p LockedHint`; works only if your screen locker sets the hint (GNOME and KDE do, many standalone lockers do not) |
+
+`hookbell doctor` shows whether the lock state can be read and whether the screen is locked now.
 
 ### Holding alerts while you are active
 

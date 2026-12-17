@@ -187,6 +187,36 @@ func TestAway(t *testing.T) {
 	}
 }
 
+func TestAwayLocked(t *testing.T) {
+	ctx := context.Background()
+	active := idle.Fixed(5*time.Second, nil)
+	tests := []struct {
+		name   string
+		on     bool
+		d      idle.Detector
+		send   bool
+		reason string
+	}{
+		{"locked while active", true, idle.FixedLock(active, true, nil), true, ReasonLocked},
+		{"unlocked while active", true, idle.FixedLock(active, false, nil), false, "user-active"},
+		{"lock unknown while active", true, idle.FixedLock(active, false, idle.ErrUnavailable), false, "user-active"},
+		{"no lock support", true, active, false, "user-active"},
+		{"locked but setting off", false, idle.FixedLock(active, true, nil), false, "user-active"},
+		{"idle beats lock check", true, idle.FixedLock(idle.Fixed(time.Hour, nil), false, nil), true, "ok"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cfg()
+			c.Noise.OnlyWhenAway = true
+			c.Noise.LockCountsAsAway = tc.on
+			d := Away(ctx, c, tc.d)
+			if d.Send != tc.send || d.Reason != tc.reason {
+				t.Fatalf("got %+v", d)
+			}
+		})
+	}
+}
+
 func TestCheckRateAndRecordSend(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Noise.RateLimit = config.RateLimit{Count: 2, Window: time.Minute}

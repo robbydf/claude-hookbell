@@ -91,3 +91,58 @@ func TestFixedAndUnavailable(t *testing.T) {
 		t.Fatal("empty method")
 	}
 }
+
+func TestParseIoregLocked(t *testing.T) {
+	locked := `+-o Root  <class IORegistryEntry>
+    {
+      "IOConsoleLocked" = Yes
+      "IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=Yes,"CGSSessionScreenIsLocked"=Yes})
+    }`
+	unlocked := `+-o Root  <class IORegistryEntry>
+    {
+      "IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=Yes,"CGSSessionScreenIsLocked"=No})
+    }`
+	noKey := `+-o Root  <class IORegistryEntry>
+    { "IOKitBuildVersion" = "x" }`
+	for name, tc := range map[string]struct {
+		in   string
+		want bool
+	}{"locked": {locked, true}, "explicit no": {unlocked, false}, "key absent": {noKey, false}} {
+		got, err := parseIoregLocked(tc.in)
+		if err != nil || got != tc.want {
+			t.Errorf("%s: got %v, %v", name, got, err)
+		}
+	}
+	if _, err := parseIoregLocked("  \n"); err == nil {
+		t.Error("empty output must be an error")
+	}
+}
+
+func TestParseLockedHintAndBool(t *testing.T) {
+	for in, want := range map[string]bool{"yes\n": true, "no\n": false, " YES ": true} {
+		if got, err := parseLockedHint(in); err != nil || got != want {
+			t.Errorf("hint %q: %v, %v", in, got, err)
+		}
+	}
+	if _, err := parseLockedHint("maybe"); err == nil {
+		t.Error("bad hint accepted")
+	}
+	for in, want := range map[string]bool{"True\r\n": true, "\ufeffFalse": false, "noise\nTrue\n": true} {
+		if got, err := parseBool(in); err != nil || got != want {
+			t.Errorf("bool %q: %v, %v", in, got, err)
+		}
+	}
+	if _, err := parseBool("x"); err == nil {
+		t.Error("bad bool accepted")
+	}
+}
+
+func TestLockedHelper(t *testing.T) {
+	ctx := context.Background()
+	if _, err := Locked(ctx, Fixed(0, nil)); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("detector without lock support: %v", err)
+	}
+	if got, err := Locked(ctx, FixedLock(Fixed(0, nil), true, nil)); err != nil || !got {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}

@@ -96,6 +96,10 @@ only_when_away = true
 # If idle time cannot be determined, the alert is sent anyway.
 away_idle_threshold = "2m"
 
+# Treat a locked screen as away immediately, without waiting for away_idle_threshold.
+# Only where the lock state can be read (macOS, Windows 8+, Linux via loginctl, WSL).
+lock_counts_as_away = true
+
 # If an alert is suppressed only because you were active, hold it and send it once you
 # have been idle for away_idle_threshold, unless you answered meanwhile. Alerts still
 # held after this long are dropped. 0 disables holding. Maximum 55m.

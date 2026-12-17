@@ -103,6 +103,10 @@ const ReasonIdleUnknown = "ok (idle unknown"
 // because the user is at the machine.
 const ReasonUserActive = "user-active"
 
+// ReasonLocked is the Decision reason when the screen is locked, which counts
+// as away even though idle time is below the threshold.
+const ReasonLocked = "ok (locked)"
+
 // HoldEnabled reports whether alerts suppressed only because the user is
 // active are held (see Stale and the cli package).
 func HoldEnabled(cfg config.Config) bool {
@@ -173,6 +177,13 @@ func Away(ctx context.Context, cfg config.Config, d idle.Detector) Decision {
 		return send(ReasonIdleUnknown + ": " + err.Error() + ")")
 	}
 	if got < cfg.Noise.AwayIdleThreshold.D() {
+		// Only probe the lock state when idle time alone says "active"; an
+		// unknown lock state falls back to the idle result.
+		if cfg.Noise.LockCountsAsAway {
+			if locked, lerr := idle.Locked(ctx, d); lerr == nil && locked {
+				return send(ReasonLocked)
+			}
+		}
 		return suppress(ReasonUserActive)
 	}
 	return send("ok")
