@@ -254,6 +254,15 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		flow = questionFlow(in, tgCh, slCh)
 	}
 
+	// A channel that could not show every step as sent would drop the answers
+	// given so far at the later step, so it takes no part in the flow.
+	tgFlow := flow != nil && tgCh != nil && tgCh.Level != channel.LevelMinimal && flowFits(tgCh, a, *flow)
+	slFlow := flow != nil && slCh != nil && slCh.Level != channel.LevelMinimal && flowFits(slCh, a, *flow)
+	if flow != nil && tgCh != nil && tgCh.Level != channel.LevelMinimal && !tgFlow ||
+		flow != nil && slCh != nil && slCh.Level != channel.LevelMinimal && !slFlow {
+		log.Info("a question step does not fit; sending the plain alert there")
+	}
+
 	// The interactive messages go out concurrently.
 	var tgSent, slSent replySent
 	var sendWG sync.WaitGroup
@@ -267,7 +276,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 					tgSent = replySent{err: errors.New("panic")}
 				}
 			}()
-			if flow != nil && tgCh.Level != channel.LevelMinimal {
+			if tgFlow {
 				var tooLong bool
 				if tgSent, tooLong = postStep0(sctx, cfg, log, tgCh, a, *flow); !tooLong {
 					return
@@ -286,7 +295,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 					slSent = replySent{err: errors.New("panic")}
 				}
 			}()
-			if flow != nil && slCh.Level != channel.LevelMinimal {
+			if slFlow {
 				var tooLong bool
 				if slSent, tooLong = postStep0(sctx, cfg, log, slCh, a, *flow); !tooLong {
 					return
@@ -434,6 +443,16 @@ func questionFlow(in event.HookInput, tgCh *reply.TelegramChannel, slCh *reply.S
 		return nil
 	}
 	return &f
+}
+
+// flowFits reports whether every step of f fits ch as it would be sent.
+func flowFits(ch reply.Channel, a event.Alert, f qflow.Flow) bool {
+	for i := range f.Questions {
+		if !ch.Fits(a, f, i) {
+			return false
+		}
+	}
+	return true
 }
 
 // postStep0 posts the first question of a flow. tooLong reports a step that

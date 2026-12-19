@@ -195,8 +195,9 @@ func (d *SlackDispatcher) flowTap(r *state.PendingRequest, id string, t slack.Ta
 		return nil, toastDenied
 	}
 	m := r.Flow.Posted[idx]
+	// Only a live message is checked: a stale tap gets the stale toast below.
 	if ev, ok := qflow.DecodeChoice(choice); ok && ev.Kind == qflow.EvOther &&
-		!hasAction(m.Blocks, CallbackData(id, choice)) {
+		ev.Step == r.Flow.Step && !m.Closed && !hasAction(m.Blocks, CallbackData(id, choice)) {
 		return nil, toastInvalid // this message was posted without an Other button
 	}
 	nf, res, toast := applyTap(*r.Flow, m, choice, state.ChannelSlack)

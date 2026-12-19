@@ -894,3 +894,30 @@ func waitPosted(ch, id string) {
 		time.Sleep(2 * time.Millisecond)
 	}
 }
+
+// A later step that cannot be shown must be found before step 0 is posted:
+// the channel gets the plain alert and nothing interactive.
+func TestRespondLaterStepTooLongGetsPlainAlert(t *testing.T) {
+	setup(t, repliesOn)
+	tg := newReplyTG(t)
+	fastReplies(t)
+	desc := jsonStr(strings.Repeat("long description ", 100))
+	in := `{"questions":[{"question":"Fine?","options":[{"label":"y"},{"label":"n"}]},` +
+		`{"question":"Which?","options":[{"label":"a","description":` + desc + `},{"label":"b","description":` + desc + `},` +
+		`{"label":"c","description":` + desc + `}]}]}`
+	start := time.Now()
+	code, out := respondRun(t, permReq("AskUserQuestion", in))
+	if code != 0 || out != "" || time.Since(start) > 3*time.Second {
+		t.Fatalf("code=%d out=%q after %v", code, out, time.Since(start))
+	}
+	if tg.sentCount() != 1 {
+		t.Fatalf("sent %d", tg.sentCount())
+	}
+	body := tg.sent[0]
+	if _, has := body["reply_markup"]; has || !strings.Contains(body["text"].(string), "Answer in the terminal") {
+		t.Errorf("not the plain alert: %v", body)
+	}
+	if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {
+		t.Errorf("pending: %+v", st.Pending)
+	}
+}

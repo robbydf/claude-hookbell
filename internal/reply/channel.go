@@ -33,6 +33,9 @@ type Channel interface {
 	// Post sends step of a question flow, rendered at the channel's own
 	// content level (never minimal), and returns what it posted.
 	Post(ctx context.Context, a event.Alert, f qflow.Flow, step int) (qflow.PostedMsg, error)
+	// Fits reports, without any network access, whether Post of step would
+	// pass the channel's size limits. It renders exactly as Post does.
+	Fits(a event.Alert, f qflow.Flow, step int) bool
 	// Edit replaces a posted flow message by its stored body plus line
 	// (escaped by the channel) and removes the buttons.
 	Edit(ctx context.Context, m qflow.PostedMsg, line string) error
@@ -133,13 +136,24 @@ type TelegramChannel struct {
 // OtherOK implements Channel: Telegram takes typed answers as a reply.
 func (c *TelegramChannel) OtherOK() bool { return true }
 
-// Post implements Channel.
-func (c *TelegramChannel) Post(ctx context.Context, a event.Alert, f qflow.Flow, step int) (qflow.PostedMsg, error) {
+// sendOptions is the message of step: what Post sends and Fits checks.
+func (c *TelegramChannel) sendOptions(a event.Alert, f qflow.Flow, step int) (event.Alert, telegram.SendOptions) {
 	v := qflow.View(f, step, c.Level == channel.LevelFull, c.OtherOK(), channel.MessageLimit, TelegramMaxLabel)
 	qa, lines := stepMessage(a, v)
-	ref, text, err := c.TG.SendWith(ctx, qa, c.Level, telegram.SendOptions{
-		Keyboard: telegramKeyboard(c.ReqID, v), Lines: lines, Strict: true,
-	})
+	return qa, telegram.SendOptions{Keyboard: telegramKeyboard(c.ReqID, v), Lines: lines, Strict: true}
+}
+
+// Fits implements Channel.
+func (c *TelegramChannel) Fits(a event.Alert, f qflow.Flow, step int) bool {
+	qa, o := c.sendOptions(a, f, step)
+	_, err := telegram.Build(qa, c.Level, o)
+	return err == nil
+}
+
+// Post implements Channel.
+func (c *TelegramChannel) Post(ctx context.Context, a event.Alert, f qflow.Flow, step int) (qflow.PostedMsg, error) {
+	qa, o := c.sendOptions(a, f, step)
+	ref, text, err := c.TG.SendWith(ctx, qa, c.Level, o)
 	if err != nil {
 		return qflow.PostedMsg{}, err
 	}
@@ -282,13 +296,24 @@ func (c *SlackChannel) OtherOK() bool {
 	return known && slack.HasHistoryScope(scopes, c.Disp.Channel)
 }
 
-// Post implements Channel.
-func (c *SlackChannel) Post(ctx context.Context, a event.Alert, f qflow.Flow, step int) (qflow.PostedMsg, error) {
+// sendOptions is the message of step: what Post sends and Fits checks.
+func (c *SlackChannel) sendOptions(a event.Alert, f qflow.Flow, step int) (event.Alert, slack.SendOptions) {
 	v := qflow.View(f, step, c.Level == channel.LevelFull, c.OtherOK(), channel.MessageLimit, SlackMaxLabel)
 	qa, lines := stepMessage(a, v)
-	ref, blocks, fb, err := c.Bot.SendWith(ctx, qa, c.Level, slack.SendOptions{
-		Buttons: slackButtons(c.ReqID, v), Lines: lines, Strict: true,
-	})
+	return qa, slack.SendOptions{Buttons: slackButtons(c.ReqID, v), Lines: lines, Strict: true}
+}
+
+// Fits implements Channel. slack.Blocks is what SendWith builds from.
+func (c *SlackChannel) Fits(a event.Alert, f qflow.Flow, step int) bool {
+	qa, o := c.sendOptions(a, f, step)
+	_, _, err := slack.Blocks(qa, c.Level, o)
+	return err == nil
+}
+
+// Post implements Channel.
+func (c *SlackChannel) Post(ctx context.Context, a event.Alert, f qflow.Flow, step int) (qflow.PostedMsg, error) {
+	qa, o := c.sendOptions(a, f, step)
+	ref, blocks, fb, err := c.Bot.SendWith(ctx, qa, c.Level, o)
 	if err != nil {
 		return qflow.PostedMsg{}, err
 	}

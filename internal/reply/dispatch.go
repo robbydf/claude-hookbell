@@ -322,7 +322,10 @@ func (d *Dispatcher) sendForceReply(ctx context.Context, id string, fj *flowJob)
 // Telegram's limit. The stored answer is never shortened.
 const maxEchoRunes = 300
 
+// capEcho is the answer as echoed in the closing edit: sanitized like the
+// message body (labels are raw) and bounded. The stored answer stays raw.
 func capEcho(s string) string {
+	s = channel.Sanitize(s)
 	if r := []rune(s); len(r) > maxEchoRunes {
 		return string(r[:maxEchoRunes]) + "…"
 	}
