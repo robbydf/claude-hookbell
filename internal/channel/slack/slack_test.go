@@ -199,7 +199,7 @@ func TestHelpers(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	u, team, err := AuthTest(context.Background(), tok, WithBaseURL(srv.URL))
+	u, team, _, err := AuthTest(context.Background(), tok, WithBaseURL(srv.URL))
 	if err != nil || u != "U1" || team != "Acme" {
 		t.Fatal(u, team, err)
 	}
@@ -385,5 +385,108 @@ func TestEscDefusesMrkdwn(t *testing.T) {
 	text, _ := Render(channel.Fields(event.Alert{Kind: event.KindPermission, Project: "*p*", SessionName: "a\nTool: Read"}, channel.LevelFull))
 	if strings.Contains(text, "*p*") || strings.Contains(text, "\nTool: Read") {
 		t.Errorf("header not neutralised:\n%s", text)
+	}
+}
+
+func TestScopesFromHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-OAuth-Scopes", "chat:write, im:write,channels:history")
+		_, _ = io.WriteString(w, `{"ok":true,"user_id":"U1","team":"Acme"}`)
+	}))
+	defer srv.Close()
+	a := NewAPI("xoxb-tok", WithBaseURL(srv.URL))
+	if _, known := a.Scopes(); known {
+		t.Error("known before any call")
+	}
+	if _, _, err := a.AuthTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, known := a.Scopes()
+	if !known || len(got) != 3 || got[2] != "channels:history" {
+		t.Errorf("scopes = %v, %v", got, known)
+	}
+	_, _, scopes, err := AuthTest(context.Background(), "xoxb-tok", WithBaseURL(srv.URL))
+	if err != nil || len(scopes) != 3 {
+		t.Errorf("AuthTest scopes = %v, %v", scopes, err)
+	}
+}
+
+func TestScopesUnknownWithoutHeader(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+	a := NewAPI("xoxb-tok", WithBaseURL(srv.URL))
+	_, _, _ = a.AuthTest(context.Background())
+	if _, known := a.Scopes(); known {
+		t.Error("known without a header")
+	}
+}
+
+func TestHasHistoryScope(t *testing.T) {
+	all := []string{"channels:history", "groups:history", "im:history", "mpim:history"}
+	tests := []struct {
+		scopes []string
+		ch     string
+		want   bool
+	}{
+		{[]string{"channels:history"}, "C123", true},
+		{[]string{"channels:history"}, "G1", false},
+		{[]string{"im:history"}, "D1", true},
+		{[]string{"groups:history"}, "G1", true},
+		{[]string{"channels:history", "groups:history", "im:history"}, "X1", false},
+		{all, "X1", true},
+		{nil, "C1", false},
+	}
+	for _, tc := range tests {
+		if got := HasHistoryScope(tc.scopes, tc.ch); got != tc.want {
+			t.Errorf("HasHistoryScope(%v, %q) = %v", tc.scopes, tc.ch, got)
+		}
+	}
+	if got := MissingHistoryScopes([]string{"channels:history"}, "C1"); len(got) != 0 {
+		t.Errorf("%v", got)
+	}
+	if got := MissingHistoryScopes([]string{"chat:write"}, "D1"); len(got) != 1 || got[0] != "im:history" {
+		t.Errorf("%v", got)
+	}
+	if got := MissingHistoryScopes([]string{"im:history"}, "X1"); len(got) != 3 {
+		t.Errorf("%v", got)
+	}
+}
+
+func TestPostThreadAndEscape(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &body)
+		_, _ = io.WriteString(w, `{"ok":true,"ts":"9.9"}`)
+	}))
+	defer srv.Close()
+	ts, err := NewAPI("xoxb-tok", WithBaseURL(srv.URL)).PostThread(context.Background(), "C1", "1.1", "hi")
+	if err != nil || ts != "9.9" {
+		t.Fatal(ts, err)
+	}
+	if body["channel"] != "C1" || body["thread_ts"] != "1.1" || body["text"] != "hi" {
+		t.Errorf("%v", body)
+	}
+	if got := EscapeMrkdwn("a & <b> &amp;"); got != "a &amp; &lt;b&gt; &amp;amp;" {
+		t.Errorf("%q", got)
+	}
+}
+
+func TestScopesEmptyHeaderIsKnown(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-OAuth-Scopes", "")
+		_, _ = io.WriteString(w, `{"ok":true,"user_id":"U1","team":"Acme"}`)
+	}))
+	defer srv.Close()
+	_, _, scopes, err := AuthTest(context.Background(), "xoxb-tok", WithBaseURL(srv.URL))
+	if err != nil || scopes == nil || len(scopes) != 0 {
+		t.Errorf("scopes = %#v, %v", scopes, err)
+	}
+	a := NewAPI("xoxb-tok", WithBaseURL(srv.URL))
+	_, _, _ = a.AuthTest(context.Background())
+	if got, known := a.Scopes(); !known || got == nil {
+		t.Errorf("Scopes = %#v, %v", got, known)
 	}
 }

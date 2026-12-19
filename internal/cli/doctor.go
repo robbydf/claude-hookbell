@@ -189,12 +189,13 @@ func doctorChannels(r *report, cfg config.Config) {
 			}
 			if ok && hc != nil {
 				cctx, c := context.WithTimeout(ctx, 3*time.Second)
-				_, team, err := slack.AuthTest(cctx, tok, append(slackOpts(), slack.WithHTTPClient(hc))...)
+				_, team, scopes, err := slack.AuthTest(cctx, tok, append(slackOpts(), slack.WithHTTPClient(hc))...)
 				c()
 				if err != nil {
 					r.fail("slack auth.test: %s", cleanText(err))
 				} else {
 					r.ok("slack connected (workspace %s)", team)
+					doctorSlackFreeText(r, cfg, scopes)
 				}
 			}
 		case "telegram":
@@ -500,6 +501,21 @@ func doctorSlackReplies(r *report, cfg config.Config) bool {
 	}
 	r.ok("replies: note: the Slack app must have Interactivity and Socket Mode enabled (and be reinstalled after changing its manifest); hookbell cannot verify that, see https://github.com/robbydf/claude-hookbell/blob/main/docs/replies.md#slack-replies")
 	return active
+}
+
+// doctorSlackFreeText warns when Slack replies are configured but the bot
+// lacks the history scopes that free-text answers (thread replies) need.
+func doctorSlackFreeText(r *report, cfg config.Config, scopes []string) {
+	sl := cfg.Channels.Slack
+	if !cfg.Replies.Enabled || len(cfg.AllowedSlackUsers()) == 0 || !config.ValidSlackChannelID(sl.Channel) || scopes == nil {
+		return
+	}
+	if _, _, err := secretStore().Get(secrets.KeySlackAppToken); err != nil {
+		return // replies are off without the app-level token; doctorSlackReplies says so
+	}
+	if missing := slack.MissingHistoryScopes(scopes, sl.Channel); len(missing) > 0 {
+		r.warn("replies: Slack free-text answers need scopes %s and bot events message.channels, message.groups, message.im, message.mpim; update the app manifest (docs/replies.md#slack-replies) and reinstall", strings.Join(missing, ", "))
+	}
 }
 
 // doctorReplies checks the two-way reply setup.

@@ -407,3 +407,81 @@ func TestSocketDropsTapsWhenHandlersAreBusyButKeepsAcking(t *testing.T) {
 		t.Errorf("%d handlers ran at once, limit %d", n, maxHandlers)
 	}
 }
+
+type replySink struct {
+	mu   sync.Mutex
+	got  []ThreadReply
+	seen chan struct{}
+}
+
+func (r *replySink) on(_ context.Context, tr ThreadReply) {
+	r.mu.Lock()
+	r.got = append(r.got, tr)
+	r.mu.Unlock()
+	select {
+	case r.seen <- struct{}{}:
+	default:
+	}
+}
+
+func TestSocketThreadReply(t *testing.T) {
+	srv := slacktest.New(t)
+	sink := &replySink{seen: make(chan struct{}, 8)}
+	s := newSocket(srv, nil)
+	s.OnReply = sink.on
+	stop := runSocket(t, s, newSink().handle)
+	defer stop()
+	waitFor(t, "connection", srv.Connected)
+
+	srv.Message(slacktest.Message{User: "U1", Channel: "C1", ThreadTS: "1.1", TS: "1.5",
+		Text: "a&lt;b &amp; c <@U1> <https://x|label>"})
+	select {
+	case <-sink.seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnReply not called")
+	}
+	want := ThreadReply{UserID: "U1", ChannelID: "C1", ThreadTS: "1.1", TS: "1.5", Text: "a<b & c @U1 label"}
+	sink.mu.Lock()
+	if len(sink.got) != 1 || sink.got[0] != want {
+		t.Fatalf("got %+v, want %+v", sink.got, want)
+	}
+	sink.mu.Unlock()
+
+	// All of these are acked and ignored.
+	srv.Message(slacktest.Message{User: "U1", Channel: "C1", ThreadTS: "1.1", TS: "1.6", Text: "bot", BotID: "B1"})
+	srv.Message(slacktest.Message{User: "U1", Channel: "C1", TS: "1.7", Text: "no thread"})
+	srv.Message(slacktest.Message{User: "U1", Channel: "C1", ThreadTS: "1.1", TS: "1.8", Text: "edited", Subtype: "message_changed"})
+	srv.Message(slacktest.Message{User: "U1", Channel: "C1", ThreadTS: "1.1", TS: "1.9", Text: "retry", RetryAttempt: 1})
+	waitFor(t, "four more acks", func() bool { return len(srv.Acks()) == 5 })
+	srv.Message(slacktest.Message{User: "U1", Channel: "C1", ThreadTS: "1.1", TS: "2.0", Text: "also to channel", Subtype: "thread_broadcast"})
+	select {
+	case <-sink.seen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("thread_broadcast not delivered")
+	}
+	time.Sleep(50 * time.Millisecond)
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if len(sink.got) != 2 || sink.got[1].TS != "2.0" {
+		t.Errorf("ignored messages reached OnReply: %+v", sink.got)
+	}
+}
+
+func TestDecodeText(t *testing.T) {
+	for in, want := range map[string]string{
+		"<https://x>":              "https://x",
+		"<mailto:a@b|a@b>":         "a@b",
+		"<mailto:a@b>":             "mailto:a@b",
+		"<https://x|>":             "https://x",
+		"<https://x|a b>":          "a b",
+		"<@U123|bob> hi":           "@U123 hi",
+		"<#C1|general>":            "<#C1|general>",
+		"&amp;lt;":                 "&lt;",
+		"plain":                    "plain",
+		"<unterminated &gt; &amp;": "<unterminated > &",
+	} {
+		if got := decodeText(in); got != want {
+			t.Errorf("decodeText(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

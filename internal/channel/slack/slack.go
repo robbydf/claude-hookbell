@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -76,6 +77,10 @@ type API struct {
 	HTTP    *http.Client
 
 	loopbackSocket bool
+
+	scopeMu     sync.Mutex
+	scopes      []string
+	scopesKnown bool
 }
 
 // NewAPI returns an API client using token (a bot token, or for
@@ -118,6 +123,7 @@ func (a *API) call(ctx context.Context, method string, payload any) (map[string]
 		return nil, channel.TransientIfRequest(ctx, err, fmt.Errorf("slack %s: request failed: %s", method, cleanErr(err, a.Token)))
 	}
 	defer func() { _ = resp.Body.Close() }()
+	a.recordScopes(resp.Header)
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if resp.StatusCode/100 != 2 {
 		return nil, httpStatusErr(resp, fmt.Errorf("slack %s: HTTP %d", method, resp.StatusCode))
@@ -136,6 +142,90 @@ func (a *API) call(ctx context.Context, method string, payload any) (map[string]
 	}
 	return out, nil
 }
+
+// recordScopes caches the granted scopes from the X-OAuth-Scopes header.
+func (a *API) recordScopes(h http.Header) {
+	vals, ok := h["X-Oauth-Scopes"]
+	if !ok {
+		return
+	}
+	scopes := []string{}
+	for _, v := range vals {
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				scopes = append(scopes, p)
+			}
+		}
+	}
+	a.scopeMu.Lock()
+	a.scopes, a.scopesKnown = scopes, true
+	a.scopeMu.Unlock()
+}
+
+// Scopes returns the scopes from the last X-OAuth-Scopes header seen by a Web
+// API call; known is false before any such header. Safe for concurrent use.
+func (a *API) Scopes() (scopes []string, known bool) {
+	a.scopeMu.Lock()
+	defer a.scopeMu.Unlock()
+	if !a.scopesKnown {
+		return nil, false
+	}
+	return append([]string{}, a.scopes...), true
+}
+
+var historyScopes = []string{"channels:history", "groups:history", "im:history", "mpim:history"}
+
+// requiredHistory is the history scope(s) needed to read replies in the
+// channel: by channel type, or all four when the type is unknown.
+func requiredHistory(channelID string) []string {
+	switch {
+	case strings.HasPrefix(channelID, "C"):
+		return historyScopes[:1]
+	case strings.HasPrefix(channelID, "G"):
+		return historyScopes[1:2]
+	case strings.HasPrefix(channelID, "D"):
+		return historyScopes[2:3]
+	}
+	return historyScopes
+}
+
+// MissingHistoryScopes lists the history scopes channelID needs that scopes
+// lacks (all four when the channel type is unknown).
+func MissingHistoryScopes(scopes []string, channelID string) []string {
+	have := map[string]bool{}
+	for _, s := range scopes {
+		have[s] = true
+	}
+	var missing []string
+	for _, s := range requiredHistory(channelID) {
+		if !have[s] {
+			missing = append(missing, s)
+		}
+	}
+	return missing
+}
+
+// HasHistoryScope reports whether scopes let the bot read replies in channelID.
+func HasHistoryScope(scopes []string, channelID string) bool {
+	return len(MissingHistoryScopes(scopes, channelID)) == 0
+}
+
+// PostThread posts text as a reply in the thread of threadTS and returns the
+// new message's timestamp.
+func (a *API) PostThread(ctx context.Context, channelID, threadTS, text string) (ts string, err error) {
+	out, err := a.call(ctx, "chat.postMessage", map[string]any{
+		"channel": channelID, "thread_ts": threadTS, "text": text,
+		"unfurl_links": false, "unfurl_media": false,
+	})
+	if err != nil {
+		return "", err
+	}
+	return str(out, "ts"), nil
+}
+
+// EscapeMrkdwn escapes & < > so typed text can be echoed without Slack reading
+// it as a link, mention or entity.
+func EscapeMrkdwn(s string) string { return escaper.Replace(s) }
 
 // httpStatusErr marks err transient for HTTP 5xx and 429 (with Slack's
 // Retry-After hint); other statuses are returned unchanged.
@@ -213,9 +303,16 @@ func (a *API) PostEphemeral(ctx context.Context, channelID, userID, text string)
 }
 
 // AuthTest is a convenience wrapper around API.AuthTest.
-func AuthTest(ctx context.Context, token string, opts ...Option) (userID, teamName string, err error) {
+// It also returns the bot's granted scopes (nil only when Slack sent no X-OAuth-Scopes header; an empty header gives an empty non-nil slice).
+func AuthTest(ctx context.Context, token string, opts ...Option) (userID, teamName string, scopes []string, err error) {
 	c := newConfig(opts)
-	return (&API{Token: token, BaseURL: c.baseURL, HTTP: c.client}).AuthTest(ctx)
+	a := &API{Token: token, BaseURL: c.baseURL, HTTP: c.client}
+	userID, teamName, err = a.AuthTest(ctx)
+	if err != nil {
+		return "", "", nil, err
+	}
+	scopes, _ = a.Scopes()
+	return userID, teamName, scopes, nil
 }
 
 // OpenDM is a convenience wrapper around API.OpenDM.

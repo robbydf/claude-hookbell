@@ -272,7 +272,7 @@ func (w *wizard) slack(cfg *config.Config, hc *http.Client, save func(key, value
 			return err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		_, team, aerr := slack.AuthTest(ctx, token, append(slackOpts(), slack.WithHTTPClient(hc))...)
+		_, team, _, aerr := slack.AuthTest(ctx, token, append(slackOpts(), slack.WithHTTPClient(hc))...)
 		cancel()
 		if aerr != nil {
 			pf(w.out, "✗ Token check failed: %s\n", cleanText(aerr))
