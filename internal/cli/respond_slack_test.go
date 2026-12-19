@@ -150,13 +150,13 @@ func TestSlackRespondDecisions(t *testing.T) {
 				t.Errorf("%v", d)
 			}
 		}, "Denied from phone"},
-		{"question", "AskUserQuestion", askInput, "o1", func(t *testing.T, d map[string]any) {
+		{"question", "AskUserQuestion", askInput, "0o1", func(t *testing.T, d map[string]any) {
 			ui, _ := d["updatedInput"].(map[string]any)
 			ans, _ := ui["answers"].(map[string]any)
 			if d["behavior"] != "allow" || ans["Tea or coffee?"] != "Coffee" || ui["metadata"] == nil {
 				t.Errorf("%v", d)
 			}
-		}, "Answer sent from phone"},
+		}, "✅ Coffee (from phone"},
 		{"plan approve", "ExitPlanMode", planInput, "a", func(t *testing.T, d map[string]any) {
 			ui, _ := d["updatedInput"].(map[string]any)
 			perms, _ := d["updatedPermissions"].([]any)
@@ -379,7 +379,7 @@ func TestSlackQuestionButtons(t *testing.T) {
 	}
 	blocks := slackBlocksOf(lastPost(t, sl))
 	ids := actionIDs(blocks)
-	if len(ids) != 2 || suffixOf(ids[0]) != "o0" || suffixOf(ids[1]) != "o1" {
+	if len(ids) != 2 || suffixOf(ids[0]) != "0o0" || suffixOf(ids[1]) != "0o1" {
 		t.Errorf("buttons: %v", ids)
 	}
 	text := sectionsText(blocks)
@@ -390,11 +390,12 @@ func TestSlackQuestionButtons(t *testing.T) {
 
 func TestSlackQuestionWithoutButtons(t *testing.T) {
 	prefix := strings.Repeat("a", 80)
-	multi := `{"questions":[{"question":"A?","options":[{"label":"x"}],"multiSelect":true}]}`
-	two := `{"questions":[{"question":"A?","options":[{"label":"x"}]},{"question":"B?","options":[{"label":"y"}]}]}`
+	q := func(text string) string { return `{"question":"` + text + `","options":[{"label":"x"}]}` }
+	five := `{"questions":[` + strings.Join([]string{q("A?"), q("B?"), q("C?"), q("D?"), q("E?")}, ",") + `]}`
+	same := `{"questions":[` + q("A?") + `,` + q("A?") + `]}`
 	for _, tc := range []struct{ name, level, in string }{
-		{"multiselect", "full", multi},
-		{"two questions", "full", two},
+		{"five questions", "full", five},
+		{"repeated question", "full", same},
 		{"minimal level", "minimal", `{"questions":[{"question":"A?","options":[{"label":"x"}]}]}`},
 		{"cut labels collide", "full", `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `1"},{"label":"` + prefix + `2"}]}]}`},
 		{"question too long", "full", `{"questions":[{"question":` + jsonStr(strings.Repeat("q", 1001)) + `,"options":[{"label":"x"},{"label":"y"}]}]}`},
@@ -853,5 +854,88 @@ func TestSlackHiddenOrPaddedContentOffersOnlyDeny(t *testing.T) {
 				t.Errorf("sections: %s", sectionsText(blocks))
 			}
 		})
+	}
+}
+
+func TestRespondQuestionNotFitTerminal(t *testing.T) {
+	// Slack only, without typed answers: a question whose buttons would look
+	// the same cannot be offered as "Other only", so the call goes to the terminal.
+	sl := slackRig(t, nil)
+	prefix := strings.Repeat("a", 80)
+	in := `{"questions":[{"question":"Fine?","options":[{"label":"y"}]},` +
+		`{"question":"Q?","options":[{"label":"` + prefix + `1"},{"label":"` + prefix + `2"}]}]}`
+	start := time.Now()
+	code, out := respondRun(t, permReq("AskUserQuestion", in))
+	if code != 0 || out != "" || time.Since(start) > 3*time.Second {
+		t.Fatalf("code=%d out=%q after %v", code, out, time.Since(start))
+	}
+	blocks := slackBlocksOf(lastPost(t, sl))
+	if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the terminal") {
+		t.Errorf("blocks: %s", blocksText(blocks))
+	}
+	if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {
+		t.Errorf("pending: %+v", st.Pending)
+	}
+}
+
+func TestFlowMinimalChannel(t *testing.T) {
+	sl := slackRig(t, map[string]string{"HOOKBELL_TELEGRAM_ENABLED": "true", "HOOKBELL_SLACK_CONTENT_LEVEL": "minimal",
+		"HOOKBELL_TELEGRAM_CONTENT_LEVEL": "full"})
+	tg := newReplyTG(t)
+	tg.autoTap = func(d []string) string { return d[0] }
+	in := `{"questions":[{"question":"Tea or coffee?","options":[{"label":"Tea","description":"hot"},{"label":"Coffee"}]}]}`
+	_, out := respondRun(t, permReq("AskUserQuestion", in))
+	if !strings.Contains(out, `"answers":{"Tea or coffee?":"Tea"}`) {
+		t.Fatalf("out: %s", out)
+	}
+	body := sentBody(t, tg)
+	if got := strings.Join(buttonSuffixes(tg, body), " "); got != "0o0 0o1 0x" {
+		t.Errorf("telegram buttons: %s", got)
+	}
+	if !strings.Contains(body["text"].(string), "1. Tea: hot") {
+		t.Errorf("telegram text (full level shows descriptions): %s", body["text"])
+	}
+	blocks := slackBlocksOf(lastPost(t, sl))
+	if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the terminal") {
+		t.Errorf("slack: %s", blocksText(blocks))
+	}
+	if n := sl.Count("chat.update"); n != 0 {
+		t.Errorf("slack one-way alert edited %d times", n)
+	}
+	st, _ := state.OpenDefault().Read()
+	for _, p := range st.Pending {
+		if p.Slack != nil || p.Flow == nil || len(p.Flow.Posted) != 1 {
+			t.Errorf("pending: %+v", p)
+		}
+	}
+}
+
+func TestSlackQuestionFlowTwoQuestions(t *testing.T) {
+	sl := slackRig(t, nil)
+	sl.OnPost = func(ch, ts string, blocks []any) {
+		raw, _ := json.Marshal(map[string]any{"blocks": blocks})
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		for _, id := range actionIDs(slackBlocksOf(body)) {
+			if s := suffixOf(id); s == "0o1" || s == "1o0" {
+				go func() {
+					waitPosted("slack", ts) // tap once the message is on record
+					sl.Tap(slacktest.Tap{User: "U1", Channel: ch, TS: ts, ActionID: id})
+				}()
+			}
+		}
+	}
+	in := `{"questions":[{"question":"Tea or coffee?","options":[{"label":"Tea"},{"label":"Coffee"}]},` +
+		`{"question":"Now?","options":[{"label":"Yes"},{"label":"Later"}]}]}`
+	_, out := respondRun(t, permReq("AskUserQuestion", in))
+	if !strings.Contains(out, `"Tea or coffee?":"Coffee"`) || !strings.Contains(out, `"Now?":"Yes"`) {
+		t.Fatalf("out: %s", out)
+	}
+	posts := sl.Calls("chat.postMessage")
+	if len(posts) != 2 || !strings.Contains(sectionsText(slackBlocksOf(posts[1].Body)), "Question 2/2") {
+		t.Errorf("posts: %d", len(posts))
+	}
+	if ids := actionIDs(slackBlocksOf(posts[0].Body)); len(ids) != 2 {
+		t.Errorf("slack offers Other without typed answers: %v", ids)
 	}
 }

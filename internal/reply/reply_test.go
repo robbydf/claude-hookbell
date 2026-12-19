@@ -101,25 +101,6 @@ func TestDecision(t *testing.T) {
 	}
 }
 
-func TestSingleQuestion(t *testing.T) {
-	tests := []struct {
-		name, in string
-		ok       bool
-	}{
-		{"single", qInput, true},
-		{"two questions", `{"questions":[{"question":"a","options":[{"label":"x"}]},{"question":"b","options":[{"label":"y"}]}]}`, false},
-		{"multiselect", `{"questions":[{"question":"a","multiSelect":true,"options":[{"label":"x"}]}]}`, false},
-		{"no options", `{"questions":[{"question":"a","options":[]}]}`, false},
-		{"empty label", `{"questions":[{"question":"a","options":[{"label":""}]}]}`, false},
-		{"garbage", `nope`, false},
-	}
-	for _, tc := range tests {
-		if _, ok := SingleQuestion(json.RawMessage(tc.in)); ok != tc.ok {
-			t.Errorf("%s: ok = %v", tc.name, ok)
-		}
-	}
-}
-
 func TestNewIDAndCallbackData(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 200; i++ {

@@ -34,6 +34,8 @@ type replyTG struct {
 	// autoTap, when set, answers every sendMessage that has buttons: it gets
 	// the callback_data values and returns the one to tap ("" = no tap).
 	autoTap func(data []string) string
+	// autoTaps is autoTap for several taps on one message, in order.
+	autoTaps func(data []string) []string
 	// rejectLong makes the next N sendMessage calls fail with Telegram's
 	// "message is too long" 400.
 	rejectLong int
@@ -70,6 +72,20 @@ func (f *replyTG) handle(w http.ResponseWriter, r *http.Request) {
 				if pick := f.autoTap(data); pick != "" {
 					f.queueTap(42, 42, f.nextMsg, pick)
 				}
+			}
+		}
+		if f.autoTaps != nil {
+			if data := f.buttons(body); len(data) > 0 {
+				picks, msg := f.autoTaps(data), f.nextMsg
+				// Tap like a person would: once the message is on record.
+				go func() {
+					waitPosted("telegram", strconv.FormatInt(msg, 10))
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					for _, pick := range picks {
+						f.queueTap(42, 42, msg, pick)
+					}
+				}()
 			}
 		}
 		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":`+strconv.FormatInt(f.nextMsg, 10)+`,"chat":{"id":42}}}`)
@@ -185,13 +201,13 @@ func TestRespondDecisions(t *testing.T) {
 				t.Errorf("%v", d)
 			}
 		}, "Denied from phone"},
-		{"question", "AskUserQuestion", askInput, "o1", func(t *testing.T, d map[string]any) {
+		{"question", "AskUserQuestion", askInput, "0o1", func(t *testing.T, d map[string]any) {
 			ui, _ := d["updatedInput"].(map[string]any)
 			ans, _ := ui["answers"].(map[string]any)
 			if d["behavior"] != "allow" || ans["Tea or coffee?"] != "Coffee" || ui["metadata"] == nil || ui["questions"] == nil {
 				t.Errorf("%v", d)
 			}
-		}, "Answer sent from phone"},
+		}, "✅ Coffee (from phone"},
 		{"plan approve", "ExitPlanMode", planInput, "a", func(t *testing.T, d map[string]any) {
 			ui, _ := d["updatedInput"].(map[string]any)
 			perms, _ := d["updatedPermissions"].([]any)
@@ -289,7 +305,7 @@ func TestRespondQuestionButtonsOnePerRowTruncated(t *testing.T) {
 		t.Errorf("full label missing from answer: %s", out)
 	}
 	rows := tg.sent[0]["reply_markup"].(map[string]any)["inline_keyboard"].([]any)
-	if len(rows) != 3 {
+	if len(rows) != 4 { // three options, then Other
 		t.Fatalf("rows = %d", len(rows))
 	}
 	first := rows[0].([]any)[0].(map[string]any)["text"].(string)
@@ -303,14 +319,15 @@ func TestRespondQuestionButtonsOnePerRowTruncated(t *testing.T) {
 }
 
 func TestRespondQuestionNotAnswerable(t *testing.T) {
-	multi := `{"questions":[{"question":"A?","options":[{"label":"x"}],"multiSelect":true}]}`
-	two := `{"questions":[{"question":"A?","options":[{"label":"x"}]},{"question":"B?","options":[{"label":"y"}]}]}`
+	q := func(text string) string { return `{"question":"` + text + `","options":[{"label":"x"}]}` }
+	five := `{"questions":[` + strings.Join([]string{q("A?"), q("B?"), q("C?"), q("D?"), q("E?")}, ",") + `]}`
+	same := `{"questions":[` + q("A?") + `,` + q("A?") + `]}`
 	single := `{"questions":[{"question":"A?","options":[{"label":"x"}],"multiSelect":false}]}`
 	tests := []struct {
 		name, level, input string
 	}{
-		{"multiselect", "full", multi},
-		{"two questions", "full", two},
+		{"five questions", "full", five},
+		{"repeated question", "full", same},
 		{"minimal level", "minimal", single},
 	}
 	for _, tc := range tests {
@@ -778,5 +795,102 @@ func TestDrainInputNilAndCapped(t *testing.T) {
 	drainInput(r)
 	if left := r.Len(); left != 2<<20 {
 		t.Errorf("left %d, want exactly the 1 MiB cap consumed", left)
+	}
+}
+
+// pickSuffixes returns the buttons of data whose choices are in want, in want's order.
+func pickSuffixes(data []string, want ...string) []string {
+	var out []string
+	for _, w := range want {
+		for _, d := range data {
+			if strings.HasSuffix(d, ":"+w) {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+func TestRespondQuestionFlowDecision(t *testing.T) {
+	setup(t, repliesOn)
+	tg := newReplyTG(t)
+	fastReplies(t)
+	tg.autoTaps = func(d []string) []string { return pickSuffixes(d, "0o1", "1t0", "1t2", "1k") }
+	in := `{"questions":[` +
+		`{"question":"Tea or coffee?","header":"Drink","options":[{"label":"Tea"},{"label":"Coffee"}],"multiSelect":false},` +
+		`{"question":"Extras?","header":"Extras","options":[{"label":"Milk"},{"label":"Sugar"},{"label":"Honey"}],"multiSelect":true}` +
+		`],"metadata":{"source":"x"}}`
+	code, out := respondRun(t, permReq("AskUserQuestion", in))
+	if code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	var m struct {
+		Hook struct {
+			Decision struct {
+				Behavior     string `json:"behavior"`
+				UpdatedInput struct {
+					Answers   map[string]string `json:"answers"`
+					Questions []any             `json:"questions"`
+					Metadata  any               `json:"metadata"`
+				} `json:"updatedInput"`
+			} `json:"decision"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out), &m); err != nil {
+		t.Fatalf("stdout is not JSON: %q", out)
+	}
+	d := m.Hook.Decision
+	if d.Behavior != "allow" || d.UpdatedInput.Answers["Tea or coffee?"] != "Coffee" ||
+		d.UpdatedInput.Answers["Extras?"] != "Milk, Honey" || len(d.UpdatedInput.Questions) != 2 || d.UpdatedInput.Metadata == nil {
+		t.Errorf("decision: %s", out)
+	}
+	if tg.sentCount() != 2 {
+		t.Fatalf("sent %d", tg.sentCount())
+	}
+	tg.mu.Lock()
+	first, second := tg.sent[0]["text"].(string), tg.sent[1]["text"].(string)
+	tg.mu.Unlock()
+	if !strings.Contains(first, "Question 1/2") || !strings.Contains(first, "Tea or coffee?") ||
+		!strings.Contains(second, "Question 2/2") || !strings.Contains(second, "Extras?") {
+		t.Errorf("texts:\n%s\n---\n%s", first, second)
+	}
+	edits := strings.Join(tg.editTexts(), "\n---\n")
+	if !strings.Contains(edits, "✅ Coffee (from phone") || !strings.Contains(edits, "✅ Milk, Honey (from phone") {
+		t.Errorf("edits:\n%s", edits)
+	}
+	tg.mu.Lock()
+	all := string(mustJSON(tg.edits))
+	tg.mu.Unlock()
+	if !strings.Contains(all, "☑ Milk") {
+		t.Errorf("no toggle refresh: %s", all)
+	}
+	st, _ := state.OpenDefault().Read()
+	for _, p := range st.Pending {
+		if p.Resolved != state.ResolvedPhone || p.HasText() || p.Flow == nil || len(p.Flow.Answers) != 2 {
+			t.Errorf("pending: %+v", p)
+		}
+	}
+	if log := logOf(t); !strings.Contains(log, `"msg":"decision emitted"`) || !strings.Contains(log, `"choice":"q"`) {
+		t.Errorf("log:\n%s", log)
+	}
+}
+
+// waitPosted waits (up to 5s) until a question flow in state records message
+// id on channel ch.
+func waitPosted(ch, id string) {
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ := state.OpenDefault().Read()
+		for _, p := range st.Pending {
+			if p.Flow == nil {
+				continue
+			}
+			for _, m := range p.Flow.Posted {
+				if m.Channel == ch && m.MessageID == id {
+					return
+				}
+			}
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }

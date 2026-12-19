@@ -39,7 +39,7 @@ type PostedMsg struct {
 	ChatID    string          `json:"chat_id"`
 	MessageID string          `json:"message_id"`
 	Text      string          `json:"text"`
-	Blocks    json.RawMessage `json:"blocks"`
+	Blocks    json.RawMessage `json:"blocks,omitempty"`
 	Prompt    bool            `json:"prompt"`
 	Closed    bool            `json:"closed"`
 }

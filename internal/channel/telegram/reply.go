@@ -79,13 +79,22 @@ func (n *Notifier) AnswerCallback(ctx context.Context, id, text string) error {
 
 // EditMessage replaces the HTML text of a sent message and removes its inline keyboard.
 func (n *Notifier) EditMessage(ctx context.Context, chatID, messageID, htmlText string) error {
+	return n.EditMessageKeyboard(ctx, chatID, messageID, htmlText, nil)
+}
+
+// EditMessageKeyboard replaces the HTML text of a sent message and its inline
+// keyboard by kb (none when empty).
+func (n *Notifier) EditMessageKeyboard(ctx context.Context, chatID, messageID, htmlText string, kb [][]Button) error {
+	if kb == nil {
+		kb = [][]Button{}
+	}
 	_, err := n.call(ctx, "editMessageText", map[string]any{
 		"chat_id":                  chatID,
 		"message_id":               json.Number(strings.TrimSpace(messageID)),
 		"text":                     htmlText,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
-		"reply_markup":             map[string]any{"inline_keyboard": [][]Button{}},
+		"reply_markup":             map[string]any{"inline_keyboard": kb},
 	})
 	return err
 }

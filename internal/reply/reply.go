@@ -304,42 +304,6 @@ func reviewPlan(input json.RawMessage) Review {
 	return rv
 }
 
-// Question is the single, single-select question hookbell can answer.
-type Question struct {
-	Text    string
-	Options []string // labels
-}
-
-// SingleQuestion extracts the question of an AskUserQuestion tool_input. It
-// reports false unless there is exactly one question, it is not multi-select
-// and it has between 1 and MaxOptions options.
-func SingleQuestion(raw json.RawMessage) (Question, bool) {
-	var ti struct {
-		Questions []struct {
-			Question    string `json:"question"`
-			MultiSelect bool   `json:"multiSelect"`
-			Options     []struct {
-				Label string `json:"label"`
-			} `json:"options"`
-		} `json:"questions"`
-	}
-	if json.Unmarshal(raw, &ti) != nil || len(ti.Questions) != 1 {
-		return Question{}, false
-	}
-	q := ti.Questions[0]
-	if q.MultiSelect || q.Question == "" || len(q.Options) == 0 || len(q.Options) > MaxOptions {
-		return Question{}, false
-	}
-	out := Question{Text: q.Question}
-	for _, o := range q.Options {
-		if o.Label == "" {
-			return Question{}, false
-		}
-		out.Options = append(out.Options, o.Label)
-	}
-	return out, true
-}
-
 // maxFlowQuestions is the most questions AskUserQuestion allows.
 const maxFlowQuestions = 4
 
@@ -470,16 +434,19 @@ func Decision(kind event.Kind, input json.RawMessage, choice string) ([]byte, er
 			return nil, fmt.Errorf("invalid plan choice %q", choice)
 		}
 	case event.KindQuestion:
-		q, ok := SingleQuestion(input)
+		// The legacy single-question answer ("o<n>"); question flows are
+		// answered with DecisionAnswers.
+		f, ok := FlowOf(input)
 		n, okc := OptionIndex(choice)
-		if !ok || !okc || n >= len(q.Options) {
+		if !ok || !okc || len(f.Questions) != 1 || f.Questions[0].Multi || n >= len(f.Questions[0].Labels) {
 			return nil, fmt.Errorf("invalid question choice %q", choice)
 		}
+		q := f.Questions[0]
 		var m map[string]json.RawMessage
 		if err := json.Unmarshal(input, &m); err != nil {
 			return nil, err
 		}
-		answers, _ := json.Marshal(map[string]string{q.Text: q.Options[n]})
+		answers, _ := json.Marshal(map[string]string{q.Text: q.Labels[n]})
 		m["answers"] = answers
 		merged, err := json.Marshal(m)
 		if err != nil {
