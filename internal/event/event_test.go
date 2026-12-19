@@ -2,6 +2,7 @@ package event
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,7 +35,7 @@ func TestBuild(t *testing.T) {
 		{"notification_permission.json", KindPermission, "Claude needs your permission to use Bash", "", ""},
 		{"notification_idle.json", KindIdle, "Claude is waiting for your input", "", ""},
 		{"notification_elicitation.json", KindQuestion, "Server asks: which environment?", "", "Server asks: which environment?"},
-		{"pretooluse_askuserquestion.json", KindQuestion, "", "AskUserQuestion", "Which database? / Use migrations?"},
+		{"pretooluse_askuserquestion.json", KindQuestion, "", "AskUserQuestion", "1. DB: Which database?\n   pg\n2. M: Use migrations?"},
 		{"pretooluse_exitplanmode.json", KindPlan, "", "ExitPlanMode", "1. Do A\n2. Do B"},
 		{"pretooluse_bash.json", KindQuestion, "", "Bash", `{"command":"npm test","description":"run"}`},
 		{"stop.json", KindFinished, "", "", "All done, tests pass."},
@@ -176,7 +177,7 @@ func TestBuildPermissionRequestCarriesToolAndPreview(t *testing.T) {
 	}
 	q := Build(KindQuestion, HookInput{HookEventName: "PermissionRequest", ToolName: "AskUserQuestion",
 		ToolInput: []byte(`{"questions":[{"question":"A?"},{"question":"B?"}]}`)}, time.Unix(1, 0))
-	if q.Preview != "A? / B?" {
+	if q.Preview != "1. A?\n2. B?" {
 		t.Errorf("%+v", q)
 	}
 }
@@ -213,5 +214,50 @@ func TestPendingBackground(t *testing.T) {
 		if got := in.PendingBackground(); got != tc.want {
 			t.Errorf("%s: got %d, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestToolPreviewAskUserQuestion(t *testing.T) {
+	tests := []struct {
+		name, input, want string
+	}{
+		{
+			"single with header and options",
+			`{"questions":[{"header":"DB","question":"Which database?","options":[{"label":"Postgres"},{"label":"SQLite"}]}]}`,
+			"DB: Which database?\n   Postgres · SQLite",
+		},
+		{
+			"single without header or options",
+			`{"questions":[{"question":"Ready?"}]}`,
+			"Ready?",
+		},
+		{
+			"several questions numbered",
+			`{"questions":[{"question":"A?","options":[{"label":"x"},{"label":"y"}]},{"header":"H","question":"B?"}]}`,
+			"1. A?\n   x · y\n2. H: B?",
+		},
+		{
+			"skips empty questions and labels",
+			`{"questions":[{"question":""},{"question":"A?"},{"question":"B?","options":[{"label":""},{"label":"y"}]}]}`,
+			"1. A?\n2. B?\n   y",
+		},
+		{
+			"only empty labels gives no options line",
+			`{"questions":[{"header":"  ","question":" A? ","options":[{"label":" "}]}]}`,
+			"A?",
+		},
+		{
+			"no question text falls back to raw input",
+			`{"questions":[{"header":"H"}]}`,
+			`{"questions":[{"header":"H"}]}`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := HookInput{ToolName: "AskUserQuestion", ToolInput: json.RawMessage(tc.input)}
+			if got := toolPreview(in); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
