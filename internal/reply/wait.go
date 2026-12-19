@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -595,7 +596,8 @@ func (w *Waiter) advance(ctx context.Context) {
 			continue
 		}
 		m.Step, m.Channel = step, name
-		if w.record(m) {
+		m.Picks = slices.Clone(f.Picks) // what the rendered View showed
+		if w.record(ctx, m) {
 			have[name] = true
 		}
 	}
@@ -669,10 +671,14 @@ func (w *Waiter) post(ctx context.Context, ch Channel, f qflow.Flow, step int) (
 }
 
 // record appends a posted message to the flow unless one for its step and
-// channel is already there. It reports whether the flow has one now.
-func (w *Waiter) record(m qflow.PostedMsg) bool {
+// channel is already there. It reports whether the flow has one now. A message
+// whose request was answered, resolved or moved on to another step while it
+// was being posted is not recorded; it is closed instead.
+func (w *Waiter) record(ctx context.Context, m qflow.PostedMsg) bool {
 	var has bool
+	var line string
 	err := w.Store.Update(func(s *state.State) error {
+		line = ""
 		r, ok := s.Pending[w.ID]
 		if !ok || r.Flow == nil {
 			return nil
@@ -682,6 +688,10 @@ func (w *Waiter) record(m qflow.PostedMsg) bool {
 				has = true
 				return nil
 			}
+		}
+		if r.Resolved != "" || r.Answer != nil || r.Flow.Step != m.Step {
+			line = staleLine(r, m)
+			return nil
 		}
 		w.remember(&qflow.Flow{Posted: []qflow.PostedMsg{m}})
 		nf := r.Flow.Clone()
@@ -695,7 +705,32 @@ func (w *Waiter) record(m qflow.PostedMsg) bool {
 		w.Log.Error("update state", "id", w.ID, "err", err)
 		return false
 	}
+	if line != "" {
+		if ch := w.channel(m.Channel); ch != nil {
+			cctx, cancel := context.WithTimeout(ctx, postTimeout)
+			defer cancel()
+			if err := ch.Edit(cctx, m, line); err != nil {
+				w.Log.Error("edit message", "id", w.ID, "channel", m.Channel, "err", err)
+			}
+		}
+	}
 	return has
+}
+
+// staleLine is the closing line for a message posted for m.Step that must not
+// be recorded: the same lines cleanup uses for each situation.
+func staleLine(r state.PendingRequest, m qflow.PostedMsg) string {
+	switch {
+	case r.Resolved == state.ResolvedExpired:
+		return LineExpired
+	case r.Resolved != "" && r.Resolved != state.ResolvedPhone:
+		return LineTerminal
+	}
+	f := r.Flow
+	if m.Step < len(f.AnsweredVia) && f.AnsweredVia[m.Step] != m.Channel {
+		return LineAnsweredOn(f.AnsweredVia[m.Step])
+	}
+	return LineTerminal
 }
 
 // markClosed sets Closed on the flow's copies of msgs.

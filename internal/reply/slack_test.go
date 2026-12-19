@@ -1173,3 +1173,119 @@ func TestSlackThreadRequestLevelChecks(t *testing.T) {
 		})
 	}
 }
+
+// A toggle on one channel must not let the other channel's copy, which still
+// shows the old picks, submit them.
+func TestFlowMultiStalePicksAcrossChannels(t *testing.T) {
+	setup := func(t *testing.T) (*senv, qflow.PostedMsg, qflow.PostedMsg) {
+		s := newSEnv(t)
+		f := qflow.Flow{Questions: []qflow.Question{{Text: "Pick?", Labels: []string{"A", "B", "C"}, Descs: []string{"", "", ""}, Multi: true}}}
+		addFlow(t, s.store, "abcdef", f, time.Hour, s.flowChan("abcdef"), s.flowSlackChan("abcdef"))
+		return s, postedOf(t, s.store, "abcdef", 0, "telegram"), postedOf(t, s.store, "abcdef", 0, "slack")
+	}
+	tgTap := func(s *senv, m qflow.PostedMsg, c string) bool {
+		return s.env.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+			MessageID: msgID(t, m), HasMessage: true, Data: "hb:abcdef:" + c})
+	}
+
+	t.Run("done", func(t *testing.T) {
+		s, tg0, sl0 := setup(t)
+		if tgTap(s, tg0, "0t0") {
+			t.Fatal("toggle reported as an answer")
+		}
+		tap := tapOf(slUser, slChan, sl0.MessageID, "hb:abcdef:0k")
+		if s.disp.Handle(context.Background(), tap) {
+			t.Fatal("stale slack Done accepted")
+		}
+		if eph := s.ephemerals(); len(eph) != 1 || !strings.Contains(eph[0], toastPicksChanged) {
+			t.Errorf("notices: %v", eph)
+		}
+		if up := s.updateText(0); !strings.Contains(up, "☑ A") || !strings.Contains(up, "☐ B") {
+			t.Errorf("slack message not redrawn with the current picks: %s", up)
+		}
+		if p := s.pending(t, "abcdef"); p.Answer != nil || len(p.Flow.Answers) != 0 {
+			t.Fatalf("flow changed by a refused tap: %+v", p.Flow)
+		}
+		if got := postedOf(t, s.store, "abcdef", 0, "slack").Picks; len(got) != 1 || got[0] != 0 {
+			t.Errorf("recorded picks: %v", got)
+		}
+		if !s.disp.Handle(context.Background(), tap) {
+			t.Fatal("Done refused after the redraw")
+		}
+		if p := s.pending(t, "abcdef"); p.Answer == nil || len(p.Flow.Answers) != 1 || p.Flow.Answers[0] != "A" {
+			t.Errorf("flow: %+v", p.Flow)
+		}
+	})
+
+	// Slack offers no Other button here (no history scope), so the roles swap.
+	t.Run("other", func(t *testing.T) {
+		s, tg0, sl0 := setup(t)
+		if s.disp.Handle(context.Background(), tapOf(slUser, slChan, sl0.MessageID, "hb:abcdef:0t0")) {
+			t.Fatal("toggle reported as an answer")
+		}
+		if tgTap(s, tg0, "0x") {
+			t.Fatal("stale telegram Other accepted")
+		}
+		if ts := s.f.toasts(); len(ts) == 0 || ts[len(ts)-1] != toastPicksChanged {
+			t.Errorf("toasts: %v", ts)
+		}
+		if ed := s.f.last("editMessageText"); ed == nil || !strings.Contains(marshalOf(ed["reply_markup"]), "☑ A") {
+			t.Errorf("telegram message not redrawn: %v", ed)
+		}
+		if p := s.pending(t, "abcdef"); p.Flow.Typing || p.Answer != nil || s.f.count("sendMessage") != 1 {
+			t.Fatalf("flow changed by a refused tap: %+v", p.Flow)
+		}
+		tgTap(s, tg0, "0x")
+		if p := s.pending(t, "abcdef"); !p.Flow.Typing || p.Flow.TypingVia != state.ChannelTelegram {
+			t.Errorf("Other not accepted after the redraw: %+v", p.Flow)
+		}
+	})
+}
+
+// A message posted for a request that was answered meanwhile is closed, not
+// recorded.
+func TestRecordClosesMessageOfFinishedRequest(t *testing.T) {
+	s := newSEnv(t)
+	tgc := s.flowChan("abcdef")
+	r := addFlow(t, s.store, "abcdef", twoQ(), time.Hour, tgc)
+	w := flowWaiter(s.store, s.dir, s.log, r, tgc)
+	post := func() qflow.PostedMsg {
+		m, err := tgc.Post(context.Background(), flowAlert, *r.Flow, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Step, m.Channel = 1, state.ChannelTelegram
+		return m
+	}
+	// The step is still 0: a step-1 message is stale.
+	m := post()
+	if w.record(context.Background(), m) {
+		t.Error("stale message recorded")
+	}
+	if ed := s.f.editsOf(msgID(t, m)); len(ed) != 1 || !strings.Contains(ed[0], LineTerminal) {
+		t.Errorf("edits: %v", ed)
+	}
+	// Resolved by the terminal.
+	if err := s.store.Update(func(st *state.State) error {
+		p := st.Pending["abcdef"]
+		f := p.Flow.Clone()
+		f.Step = 1
+		p.Flow, p.Resolved = &f, state.ResolvedTerminal
+		st.Pending["abcdef"] = p
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m = post()
+	if w.record(context.Background(), m) {
+		t.Error("message of a resolved request recorded")
+	}
+	if ed := s.f.editsOf(msgID(t, m)); len(ed) != 1 || !strings.Contains(ed[0], LineTerminal) {
+		t.Errorf("edits: %v", ed)
+	}
+	for _, p := range s.pending(t, "abcdef").Flow.Posted {
+		if p.Step == 1 {
+			t.Errorf("recorded: %+v", p)
+		}
+	}
+}

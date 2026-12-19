@@ -28,6 +28,8 @@ const (
 	toastDenied   = "Not allowed"
 	toastRetry    = "Try again"
 	toastInvalid  = "Not valid"
+
+	toastPicksChanged = "Selection changed on another channel. Check and tap again."
 )
 
 // Dispatcher validates button taps and records accepted answers in the shared
@@ -190,13 +192,16 @@ func (d *Dispatcher) flowTap(r *state.PendingRequest, id string, cb telegram.Cal
 	}
 	m := r.Flow.Posted[idx]
 	nf, res, toast := applyTap(*r.Flow, m, choice, state.ChannelTelegram)
-	if toast != "" {
+	if toast == toastPicksChanged {
+		// Refused, but the tapped message is redrawn with the current picks.
+		nf, res = nf.Clone(), qflow.Result{Refresh: true}
+	} else if toast != "" {
 		return nil, toast
 	}
 	fj := &flowJob{step: m.Step, chatID: m.ChatID, messageID: m.MessageID, total: len(r.Flow.Questions)}
 	switch {
 	case res.Answered:
-		fj.text = telegram.Closing(m.Text, answeredLine(res.Answer, now))
+		fj.text = telegram.Closing(m.Text, answeredLine(capEcho(res.Answer), now))
 		fj.answered = true
 		nf.Posted[idx].Text, nf.Posted[idx].Closed = fj.text, true
 		toast = Toast(r.Kind, "")
@@ -209,7 +214,10 @@ func (d *Dispatcher) flowTap(r *state.PendingRequest, id string, cb telegram.Cal
 		// buttons do not depend on the content level.
 		v := qflow.View(nf, m.Step, false, true, channel.MessageLimit, TelegramMaxLabel)
 		fj.text, fj.keyboard, fj.refresh = m.Text, telegramKeyboard(id, v), true
-		toast = ""
+		nf.Posted[idx].Picks = slices.Clone(nf.Picks)
+		if toast != toastPicksChanged {
+			toast = ""
+		}
 	case res.Prompt:
 		fj.prompt = true
 		toast = ""
@@ -219,7 +227,8 @@ func (d *Dispatcher) flowTap(r *state.PendingRequest, id string, cb telegram.Cal
 }
 
 // applyTap decodes a tapped choice for posted message m and applies it to f.
-// toast is non-empty (and f unchanged) when the tap is refused.
+// toast is non-empty (and f unchanged) when the tap is refused. A refusal with
+// toastPicksChanged also asks the caller to redraw the tapped message.
 func applyTap(f qflow.Flow, m qflow.PostedMsg, choice, via string) (qflow.Flow, qflow.Result, string) {
 	ev, ok := qflow.DecodeChoice(choice)
 	if !ok {
@@ -229,8 +238,11 @@ func applyTap(f qflow.Flow, m qflow.PostedMsg, choice, via string) (qflow.Flow, 
 		return f, qflow.Result{}, toastInvalid
 	}
 	ev.Via = via
+	ev.Shown, ev.CheckShown = m.Picks, true
 	nf, res, err := qflow.Apply(f, ev)
 	switch {
+	case errors.Is(err, qflow.ErrPicksChanged):
+		return f, qflow.Result{}, toastPicksChanged
 	case errors.Is(err, qflow.ErrStale):
 		return f, qflow.Result{}, toastAnswered
 	case err != nil:

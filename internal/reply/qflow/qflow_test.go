@@ -343,7 +343,7 @@ func TestChoiceRoundTrip(t *testing.T) {
 					t.Fatalf("too long: %q", c)
 				}
 				got, ok := DecodeChoice(c)
-				if !ok || got != ev {
+				if !ok || !reflect.DeepEqual(got, ev) {
 					t.Fatalf("%q: got %+v ok=%v want %+v", c, got, ok, ev)
 				}
 			}
@@ -353,5 +353,31 @@ func TestChoiceRoundTrip(t *testing.T) {
 		if _, ok := DecodeChoice(bad); ok {
 			t.Fatalf("accepted %q", bad)
 		}
+	}
+}
+
+func TestApplyCheckShown(t *testing.T) {
+	f := multi()
+	f.Picks = []int{2, 0}
+	before := f.Clone()
+
+	g, _, err := Apply(f, Event{Kind: EvDone, Step: 0, Shown: []int{0}, CheckShown: true})
+	if !errors.Is(err, ErrPicksChanged) {
+		t.Fatalf("done mismatch: %v", err)
+	}
+	if !reflect.DeepEqual(g, before) || !reflect.DeepEqual(f, before) {
+		t.Fatal("flow changed on refusal")
+	}
+	_, _, err = Apply(f, Event{Kind: EvOther, Step: 0, Shown: nil, CheckShown: true})
+	if !errors.Is(err, ErrPicksChanged) {
+		t.Fatalf("other mismatch: %v", err)
+	}
+	_, r, err := Apply(f, Event{Kind: EvDone, Step: 0, Shown: []int{0, 2}, CheckShown: true})
+	if err != nil || r.Answer != "A, C" {
+		t.Fatalf("same set, other order: %v %+v", err, r)
+	}
+	_, r, err = Apply(f, Event{Kind: EvDone, Step: 0, Shown: nil})
+	if err != nil || r.Answer != "A, C" {
+		t.Fatalf("CheckShown off: %v %+v", err, r)
 	}
 }

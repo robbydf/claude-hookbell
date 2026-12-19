@@ -42,6 +42,8 @@ type PostedMsg struct {
 	Blocks    json.RawMessage `json:"blocks,omitempty"`
 	Prompt    bool            `json:"prompt"`
 	Closed    bool            `json:"closed"`
+	// Picks is the set of multi-select picks the message currently shows.
+	Picks []int `json:"picks,omitempty"`
 }
 
 // Flow is the state of one AskUserQuestion call. Step == len(Questions) means
@@ -75,6 +77,10 @@ type Event struct {
 	Kind         EventKind
 	Step, Option int
 	Text, Via    string
+	// Shown is the set of picks on the tapped message. With CheckShown, Done
+	// and Other are refused (ErrPicksChanged) when it differs from f.Picks.
+	Shown      []int
+	CheckShown bool
 }
 
 // Result says what the caller should do after an accepted event.
@@ -87,6 +93,8 @@ type Result struct {
 var (
 	ErrStale   = errors.New("stale step")
 	ErrInvalid = errors.New("invalid event")
+	// ErrPicksChanged: the tapped message shows other picks than the flow has.
+	ErrPicksChanged = errors.New("picks changed")
 )
 
 // Complete reports whether every question has an accepted answer.
@@ -132,6 +140,10 @@ func apply(f Flow, ev Event) (Flow, Result, error) {
 	q := f.Questions[f.Step]
 	opt := func() bool { return ev.Option >= 0 && ev.Option < len(q.Labels) }
 	n := f.Clone()
+	if q.Multi && ev.CheckShown && (ev.Kind == EvDone || ev.Kind == EvOther) &&
+		!slices.Equal(slices.Sorted(slices.Values(ev.Shown)), slices.Sorted(slices.Values(f.Picks))) {
+		return f, Result{}, ErrPicksChanged
+	}
 
 	switch ev.Kind {
 	case EvPick:

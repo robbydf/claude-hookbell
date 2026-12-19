@@ -30,7 +30,7 @@ const (
 // slackNotice maps a refusal toast of the shared flow code to its Slack notice.
 var slackNotice = map[string]string{
 	toastExpired: noticeExpired, toastAnswered: noticeAnswered, toastDenied: noticeDenied, toastInvalid: noticeInvalid,
-	toastRetry: noticeRetry,
+	toastRetry: noticeRetry, toastPicksChanged: toastPicksChanged,
 }
 
 // SlackDispatcher validates Slack button taps like Dispatcher does for
@@ -105,6 +105,7 @@ func (d *SlackDispatcher) Handle(ctx context.Context, t slack.Tap) (accepted boo
 	msg := noticeExpired
 	var job *slackEdit
 	var fj *flowJob
+	var flowNotice string // a refusal that still redraws the message
 	var kind, tool, session, inputHash string
 	now := d.now()
 	err := d.Store.Update(func(s *state.State) error {
@@ -123,6 +124,7 @@ func (d *SlackDispatcher) Handle(ctx context.Context, t slack.Tap) (accepted boo
 			} else {
 				msg = slackNotice[toast]
 			}
+			flowNotice = toast
 		case r.Slack.TS != t.MessageTS || r.Slack.Channel != t.ChannelID:
 		case !slices.Contains(r.Slack.AllowedUsers, t.UserID) || r.Slack.AuthChannel != t.ChannelID:
 			// The request carries the authorization of the process that
@@ -149,6 +151,9 @@ func (d *SlackDispatcher) Handle(ctx context.Context, t slack.Tap) (accepted boo
 	if fj != nil {
 		d.Log.Info("reply", "id", id, "kind", kind, "tool", tool, "choice", choice, "user", t.UserID,
 			"session", prefix(session, 8), "input_hash", prefix(inputHash, 12), "message", t.MessageTS, "channel", "slack")
+		if flowNotice != "" {
+			d.notice(ctx, t, slackNotice[flowNotice])
+		}
 		d.runFlowJob(ctx, id, fj)
 		return fj.answered
 	}
@@ -195,13 +200,16 @@ func (d *SlackDispatcher) flowTap(r *state.PendingRequest, id string, t slack.Ta
 		return nil, toastInvalid // this message was posted without an Other button
 	}
 	nf, res, toast := applyTap(*r.Flow, m, choice, state.ChannelSlack)
-	if toast != "" {
+	if toast == toastPicksChanged {
+		// Refused, but the tapped message is redrawn with the current picks.
+		nf, res = nf.Clone(), qflow.Result{Refresh: true}
+	} else if toast != "" {
 		return nil, toast
 	}
 	fj := &flowJob{step: m.Step, chatID: m.ChatID, messageID: m.MessageID, total: len(r.Flow.Questions)}
 	switch {
 	case res.Answered:
-		fj.blocks, fj.text = slack.Closing(m.Blocks, m.Text, answeredLine(res.Answer, now))
+		fj.blocks, fj.text = slack.Closing(m.Blocks, m.Text, answeredLine(capEcho(res.Answer), now))
 		fj.answered = true
 		nf.Posted[idx].Blocks, nf.Posted[idx].Text, nf.Posted[idx].Closed = fj.blocks, fj.text, true
 		if res.Complete {
@@ -217,11 +225,15 @@ func (d *SlackDispatcher) flowTap(r *state.PendingRequest, id string, t slack.Ta
 		}
 		fj.blocks, fj.text, fj.refresh = blocks, m.Text, true
 		nf.Posted[idx].Blocks = blocks
+		nf.Posted[idx].Picks = slices.Clone(nf.Picks)
 	case res.Prompt:
 		fj.prompt = true
 	}
 	r.Flow = &nf
-	return fj, ""
+	if toast != toastPicksChanged {
+		toast = ""
+	}
+	return fj, toast
 }
 
 // runFlowJob performs the Slack edit of an accepted flow event.
