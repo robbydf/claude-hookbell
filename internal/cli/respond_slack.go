@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/slack"
@@ -64,6 +65,23 @@ func (s *slackReply) flowChannel(log *logx.Logger, cfg config.Config, id string,
 		Sock: s.sock, Log: log, Bot: s.bot, ReqID: id, Level: lvl,
 		Disp: &reply.SlackDispatcher{Store: s.store, API: s.api, Channel: cfg.Channels.Slack.Channel,
 			Allowed: cfg.AllowedSlackUsers(), Log: log},
+	}
+}
+
+// probeScopes learns the bot's granted scopes (the X-OAuth-Scopes header of an
+// auth.test call) unless they are known already, so SlackChannel.OtherOK can
+// tell whether typed answers work. On error the scopes stay unknown and Other
+// is not offered on Slack.
+func (s *slackReply) probeScopes(ctx context.Context, timeout time.Duration, log *logx.Logger) {
+	// Only a guard: every respond process builds a new api, so the scopes are
+	// never known here in practice.
+	if _, known := s.api.Scopes(); known {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if _, _, err := s.api.AuthTest(pctx); err != nil {
+		log.Error("slack scope probe failed; typed answers are not offered on slack", "err", err)
 	}
 }
 

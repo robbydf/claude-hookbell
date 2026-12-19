@@ -379,7 +379,7 @@ func TestSlackQuestionButtons(t *testing.T) {
 	}
 	blocks := slackBlocksOf(lastPost(t, sl))
 	ids := actionIDs(blocks)
-	if len(ids) != 2 || suffixOf(ids[0]) != "0o0" || suffixOf(ids[1]) != "0o1" {
+	if len(ids) != 3 || suffixOf(ids[0]) != "0o0" || suffixOf(ids[1]) != "0o1" || suffixOf(ids[2]) != "0x" {
 		t.Errorf("buttons: %v", ids)
 	}
 	text := sectionsText(blocks)
@@ -403,6 +403,7 @@ func TestSlackQuestionWithoutButtons(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sl := slackRig(t, map[string]string{"HOOKBELL_SLACK_CONTENT_LEVEL": tc.level})
+			sl.Scopes = "chat:write" // no history scope: no Other either
 			start := time.Now()
 			code, out := respondRun(t, permReq("AskUserQuestion", tc.in))
 			if code != 0 || out != "" || time.Since(start) > 3*time.Second {
@@ -861,6 +862,7 @@ func TestRespondQuestionNotFitTerminal(t *testing.T) {
 	// Slack only, without typed answers: a question whose buttons would look
 	// the same cannot be offered as "Other only", so the call goes to the terminal.
 	sl := slackRig(t, nil)
+	sl.Scopes = "chat:write"
 	prefix := strings.Repeat("a", 80)
 	in := `{"questions":[{"question":"Fine?","options":[{"label":"y"}]},` +
 		`{"question":"Q?","options":[{"label":"` + prefix + `1"},{"label":"` + prefix + `2"}]}]}`
@@ -935,7 +937,136 @@ func TestSlackQuestionFlowTwoQuestions(t *testing.T) {
 	if len(posts) != 2 || !strings.Contains(sectionsText(slackBlocksOf(posts[1].Body)), "Question 2/2") {
 		t.Errorf("posts: %d", len(posts))
 	}
-	if ids := actionIDs(slackBlocksOf(posts[0].Body)); len(ids) != 2 {
-		t.Errorf("slack offers Other without typed answers: %v", ids)
+	if ids := actionIDs(slackBlocksOf(posts[0].Body)); len(ids) != 3 || suffixOf(ids[2]) != "0x" {
+		t.Errorf("slack with history scopes must offer Other: %v", ids)
 	}
+}
+
+// With a bot that lacks the history scope, Slack offers no Other button.
+func TestSlackQuestionFlowWithoutHistoryScopeHasNoOther(t *testing.T) {
+	sl := slackRig(t, nil)
+	sl.Scopes = "chat:write,im:write"
+	slackAutoTap(sl, func(ids []string) string {
+		for _, id := range ids {
+			if suffixOf(id) == "0o1" {
+				return id
+			}
+		}
+		return ""
+	})
+	in := `{"questions":[{"question":"Tea or coffee?","options":[{"label":"Tea"},{"label":"Coffee"}]}]}`
+	_, out := respondRun(t, permReq("AskUserQuestion", in))
+	if !strings.Contains(out, `"Tea or coffee?":"Coffee"`) {
+		t.Fatalf("out: %s", out)
+	}
+	posts := sl.Calls("chat.postMessage")
+	if len(posts) != 1 {
+		t.Fatalf("posts: %d", len(posts))
+	}
+	for _, id := range actionIDs(slackBlocksOf(posts[0].Body)) {
+		if strings.HasSuffix(id, "x") {
+			t.Errorf("Other offered without the history scope: %s", id)
+		}
+	}
+	if sl.Count("auth.test") != 1 {
+		t.Errorf("auth.test calls: %d", sl.Count("auth.test"))
+	}
+}
+
+// A question whose labels collide as buttons is Other-only on Slack with the
+// history scope: the user taps Other and types the answer in the thread.
+func TestSlackTypedAnswerEndToEnd(t *testing.T) {
+	sl := slackRig(t, nil)
+	prefix := strings.Repeat("a", 80)
+	sl.OnPost = func(ch, ts string, blocks []any) {
+		if blocks == nil {
+			return // the thread hint
+		}
+		raw, _ := json.Marshal(map[string]any{"blocks": blocks})
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		ids := actionIDs(slackBlocksOf(body))
+		if len(ids) != 1 || suffixOf(ids[0]) != "0x" {
+			t.Errorf("want only Other: %v", ids)
+			return
+		}
+		go func() {
+			waitPosted("slack", ts)
+			sl.Tap(slacktest.Tap{User: "U1", Channel: ch, TS: ts, ActionID: ids[0]})
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				st, _ := state.OpenDefault().Read()
+				for _, p := range st.Pending {
+					if p.Flow != nil && len(p.Flow.Posted) == 2 {
+						sl.Message(slacktest.Message{User: "U1", Channel: ch, ThreadTS: ts, TS: "99.1", Text: "my own <answer>"})
+						return
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
+	in := `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `1"},{"label":"` + prefix + `2"}]}]}`
+	_, out := respondRun(t, permReq("AskUserQuestion", in))
+	var dec struct {
+		Hook struct {
+			Decision struct {
+				UpdatedInput struct {
+					Answers map[string]string `json:"answers"`
+				} `json:"updatedInput"`
+			} `json:"decision"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(out), &dec); err != nil {
+		t.Fatalf("stdout is not JSON: %q", out)
+	}
+	if got := dec.Hook.Decision.UpdatedInput.Answers["Q?"]; got != "my own <answer>" {
+		t.Fatalf("answer %q, out: %s", got, out)
+	}
+	var hint bool
+	for _, c := range sl.Calls("chat.postMessage") {
+		if c.Body["text"] == "✍️ Reply in this thread with your answer to question 1/1." {
+			hint = true
+		}
+	}
+	if !hint {
+		t.Error("no thread hint")
+	}
+}
+
+// When auth.test fails the scopes stay unknown: no Other button, and a
+// question that needs Other falls back to the terminal.
+func TestSlackScopeProbeFailureOffersNoOther(t *testing.T) {
+	t.Run("buttons without Other", func(t *testing.T) {
+		sl := slackRig(t, nil)
+		sl.APIError["auth.test"] = "invalid_auth"
+		sl.Scopes = "" // an error response carries no usable scopes
+		slackAutoTap(sl, func(ids []string) string { return ids[1] })
+		in := `{"questions":[{"question":"Tea or coffee?","options":[{"label":"Tea"},{"label":"Coffee"}]}]}`
+		_, out := respondRun(t, permReq("AskUserQuestion", in))
+		if !strings.Contains(out, `"Tea or coffee?":"Coffee"`) {
+			t.Fatalf("out: %s", out)
+		}
+		for _, id := range actionIDs(slackBlocksOf(lastPost(t, sl))) {
+			if suffixOf(id) == "0x" {
+				t.Errorf("Other offered: %s", id)
+			}
+		}
+	})
+	t.Run("other-only falls back to the terminal", func(t *testing.T) {
+		sl := slackRig(t, nil)
+		sl.APIError["auth.test"] = "invalid_auth"
+		sl.Scopes = "" // an error response carries no usable scopes
+		prefix := strings.Repeat("a", 80)
+		in := `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `1"},{"label":"` + prefix + `2"}]}]}`
+		start := time.Now()
+		code, out := respondRun(t, permReq("AskUserQuestion", in))
+		if code != 0 || out != "" || time.Since(start) > 3*time.Second {
+			t.Fatalf("code=%d out=%q after %v", code, out, time.Since(start))
+		}
+		blocks := slackBlocksOf(lastPost(t, sl))
+		if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the terminal") {
+			t.Errorf("blocks: %s", blocksText(blocks))
+		}
+	})
 }

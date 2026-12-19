@@ -271,8 +271,16 @@ type SlackChannel struct {
 	Level channel.Level
 }
 
-// OtherOK implements Channel: Slack typed answers are not wired up yet.
-func (c *SlackChannel) OtherOK() bool { return false }
+// OtherOK implements Channel: typed answers are thread replies, which the bot
+// can read only with the history scope of the configured channel. Unknown
+// scopes (no Web API response seen yet) count as missing.
+func (c *SlackChannel) OtherOK() bool {
+	if c.Disp == nil || c.Disp.API == nil {
+		return false
+	}
+	scopes, known := c.Disp.API.Scopes()
+	return known && slack.HasHistoryScope(scopes, c.Disp.Channel)
+}
 
 // Post implements Channel.
 func (c *SlackChannel) Post(ctx context.Context, a event.Alert, f qflow.Flow, step int) (qflow.PostedMsg, error) {
@@ -316,6 +324,19 @@ func (c *SlackChannel) Lead(ctx context.Context, t Timing, wake chan<- struct{})
 	}()
 	if t.SocketBackoff > 0 {
 		c.Sock.MinBackoff = t.SocketBackoff
+	}
+	c.Sock.OnReply = func(ctx context.Context, r slack.ThreadReply) {
+		defer func() {
+			if p := recover(); p != nil {
+				c.Log.Error("panic handling a thread reply", "panic", fmt.Sprint(p))
+			}
+		}()
+		if c.Disp.HandleThread(ctx, r) {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		}
 	}
 	c.Sock.Run(ctx, func(ctx context.Context, tap slack.Tap) {
 		c.Disp.Handle(ctx, tap)

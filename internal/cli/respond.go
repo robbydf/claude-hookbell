@@ -247,6 +247,10 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	}
 	var flow *qflow.Flow
 	if kind == event.KindQuestion {
+		// Other is never offered at minimal, so no scopes are needed there.
+		if slCh != nil && slCh.Level != channel.LevelMinimal {
+			sl.probeScopes(sctx, cfg.General.HTTPTimeout.D(), log)
+		}
 		flow = questionFlow(in, tgCh, slCh)
 	}
 

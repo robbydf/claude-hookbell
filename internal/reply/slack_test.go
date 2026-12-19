@@ -13,6 +13,7 @@ import (
 	"github.com/robbydf/claude-hookbell/internal/channel/slack"
 	"github.com/robbydf/claude-hookbell/internal/channel/slack/slacktest"
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
+	"github.com/robbydf/claude-hookbell/internal/reply/qflow"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
 
@@ -848,5 +849,327 @@ func TestFlowCompletionRetriesFailedAnsweredOnEdit(t *testing.T) {
 	ed := s.f.editsOf(msgID(t, tg0))
 	if len(ed) != 2 || !strings.Contains(ed[1], "Answered on Slack") || !strings.Contains(ed[1], "First question?") {
 		t.Errorf("telegram Q1 edits: %v", ed)
+	}
+}
+
+// --- Slack typed answers ---
+
+// slackOtherSetup learns the bot's scopes, posts step 0 of f on Slack (with
+// Other), taps Other and returns the posted message.
+func slackOtherSetup(t *testing.T, s *senv, f qflow.Flow, tapOther bool) qflow.PostedMsg {
+	t.Helper()
+	if _, _, err := s.api.AuthTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	addFlow(t, s.store, "abcdef", f, time.Hour, s.flowSlackChan("abcdef"))
+	m0 := postedOf(t, s.store, "abcdef", 0, "slack")
+	if !strings.Contains(marshalOf(m0.Blocks), "hb:abcdef:0x") {
+		t.Fatalf("no Other button: %s", m0.Blocks)
+	}
+	if tapOther {
+		s.disp.Handle(context.Background(), tapOf(slUser, slChan, m0.MessageID, "hb:abcdef:0x"))
+	}
+	return m0
+}
+
+func (s *senv) threadPosts() []map[string]any {
+	var out []map[string]any
+	for _, c := range s.sl.Calls("chat.postMessage") {
+		if _, ok := c.Body["thread_ts"]; ok {
+			out = append(out, c.Body)
+		}
+	}
+	return out
+}
+
+func slackPromptTS(t *testing.T, s *senv) string {
+	t.Helper()
+	for _, m := range s.pending(t, "abcdef").Flow.Posted {
+		if m.Prompt && m.Channel == "slack" {
+			return m.MessageID
+		}
+	}
+	t.Fatal("no slack prompt recorded")
+	return ""
+}
+
+func threadOf(user, ch, ts, text string) slack.ThreadReply {
+	return slack.ThreadReply{UserID: user, ChannelID: ch, ThreadTS: ts, TS: "9" + ts, Text: text}
+}
+
+func lastContextText(t *testing.T, c slacktest.Call) string {
+	t.Helper()
+	bl := c.Body["blocks"].([]any)
+	last := bl[len(bl)-1].(map[string]any)
+	return last["elements"].([]any)[0].(map[string]any)["text"].(string)
+}
+
+func TestTypedAnswerSlack(t *testing.T) {
+	s := newSEnv(t)
+	m0 := slackOtherSetup(t, s, oneQ(), true)
+	tp := s.threadPosts()
+	if len(tp) != 1 || tp[0]["thread_ts"] != m0.MessageID || tp[0]["text"] != "✍️ Reply in this thread with your answer to question 1/1." {
+		t.Fatalf("hint: %v", tp)
+	}
+	slackPromptTS(t, s)
+	if !s.disp.HandleThread(context.Background(), threadOf(slUser, slChan, m0.MessageID, "  Use Redis ")) {
+		t.Fatal("reply refused")
+	}
+	p := s.pending(t, "abcdef")
+	if len(p.Flow.Answers) != 1 || p.Flow.Answers[0] != "Use Redis" || p.Answer == nil || p.Answer.Choice != ChoiceComplete ||
+		p.Answer.Via() != "slack" || p.Answer.ByID != slUser {
+		t.Errorf("state: %+v", p)
+	}
+	ups := s.sl.Calls("chat.update")
+	if len(ups) == 0 || !strings.Contains(lastContextText(t, ups[len(ups)-1]), "✅ Use Redis (from phone") {
+		t.Errorf("updates: %d", len(ups))
+	}
+}
+
+func TestTypedAnswerSlackWithoutOther(t *testing.T) {
+	s := newSEnv(t)
+	m0 := slackOtherSetup(t, s, oneQ(), false)
+	posts := s.sl.Count("chat.postMessage")
+	if s.disp.HandleThread(context.Background(), threadOf(slUser, slChan, m0.MessageID, "hi")) ||
+		s.sl.Count("chat.postMessage") != posts || len(s.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("reply without Other was handled")
+	}
+}
+
+func TestTypedAnswerSlackAfterTelegramOther(t *testing.T) {
+	s := newSEnv(t)
+	tgc := s.flowChan("abcdef")
+	if _, _, err := s.api.AuthTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	slc := s.flowSlackChan("abcdef")
+	addFlow(t, s.store, "abcdef", oneQ(), time.Hour, tgc, slc)
+	tg0 := postedOf(t, s.store, "abcdef", 0, "telegram")
+	sl0 := postedOf(t, s.store, "abcdef", 0, "slack")
+	s.env.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, tg0), HasMessage: true, Data: "hb:abcdef:0x"})
+	posts := s.sl.Count("chat.postMessage")
+	if s.disp.HandleThread(context.Background(), threadOf(slUser, slChan, sl0.MessageID, "hi")) ||
+		s.disp.HandleThread(context.Background(), threadOf(slUser, slChan, sl0.MessageID, "a\u202eb")) ||
+		s.sl.Count("chat.postMessage") != posts || len(s.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("slack reply handled while typing via telegram")
+	}
+}
+
+func TestSlackOtherHiddenWithoutScopes(t *testing.T) {
+	s := newSEnv(t)
+	s.sl.Scopes = "chat:write,channels:read"
+	if _, _, err := s.api.AuthTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	slc := s.flowSlackChan("abcdef")
+	if slc.OtherOK() {
+		t.Fatal("OtherOK without history scope")
+	}
+	addFlow(t, s.store, "abcdef", twoQ(), time.Hour, slc)
+	m := postedOf(t, s.store, "abcdef", 0, "slack")
+	if strings.Contains(marshalOf(m.Blocks), "hb:abcdef:0x") || !strings.Contains(marshalOf(m.Blocks), "hb:abcdef:0o1") {
+		t.Errorf("blocks: %s", m.Blocks)
+	}
+	// A forged Other tap is refused.
+	if s.disp.Handle(context.Background(), tapOf(slUser, slChan, m.MessageID, "hb:abcdef:0x")); s.pending(t, "abcdef").Flow.Typing {
+		t.Error("Other accepted without a button")
+	}
+	// Unknown scopes (no call yet) also hide Other.
+	if (&SlackChannel{Disp: &SlackDispatcher{API: slack.NewAPI("x"), Channel: slChan}}).OtherOK() {
+		t.Error("OtherOK with unknown scopes")
+	}
+}
+
+func TestSlackThreadProcessAllowedAndStrangers(t *testing.T) {
+	s := newSEnv(t)
+	m0 := slackOtherSetup(t, s, oneQ(), true)
+	ctx := context.Background()
+	posts := s.sl.Count("chat.postMessage")
+	for _, r := range []slack.ThreadReply{
+		threadOf("U9", slChan, m0.MessageID, "evil"), threadOf("U9", slChan, m0.MessageID, "a\u202eb"),
+		threadOf(slUser, "C2", m0.MessageID, "evil"), threadOf(slUser, slChan, "", "evil"),
+	} {
+		if s.disp.HandleThread(ctx, r) {
+			t.Fatalf("accepted %+v", r)
+		}
+	}
+	// Allowed by the request, not by this process.
+	s.disp.Allowed = []string{"U7"}
+	if s.disp.HandleThread(ctx, threadOf(slUser, slChan, m0.MessageID, "hi")) || s.disp.HandleThread(ctx, threadOf(slUser, slChan, m0.MessageID, "a\u202eb")) {
+		t.Fatal("user outside d.Allowed handled")
+	}
+	if s.sl.Count("chat.postMessage") != posts || len(s.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("stranger changed something or got a refusal")
+	}
+}
+
+func TestSlackThreadRefusalThenRetry(t *testing.T) {
+	s := newSEnv(t)
+	m0 := slackOtherSetup(t, s, oneQ(), true)
+	ctx := context.Background()
+	posts := len(s.threadPosts())
+	for i, text := range []string{"a\u202eb", strings.Repeat("x", 2001), "   "} {
+		if s.disp.HandleThread(ctx, threadOf(slUser, slChan, m0.MessageID, text)) {
+			t.Fatalf("accepted %d", i)
+		}
+	}
+	tp := s.threadPosts()
+	if len(tp) != posts+3 || tp[posts]["thread_ts"] != m0.MessageID {
+		t.Fatalf("refusals: %v", tp)
+	}
+	if txt := tp[posts]["text"].(string); !strings.HasPrefix(txt, "⚠️ Not accepted: contains hidden or unusual characters") ||
+		!strings.HasSuffix(txt, ". Reply to the prompt again.") {
+		t.Errorf("refusal: %q", txt)
+	}
+	if p := s.pending(t, "abcdef"); len(p.Flow.Answers) != 0 || !p.Flow.Typing || p.Answer != nil {
+		t.Errorf("state changed: %+v", p)
+	}
+	if !s.disp.HandleThread(ctx, threadOf(slUser, slChan, m0.MessageID, strings.Repeat("é", 2000))) {
+		t.Fatal("retry refused")
+	}
+}
+
+func TestSlackThreadStaleOrOtherRequestIgnored(t *testing.T) {
+	s := newSEnv(t)
+	slc := s.flowSlackChan("abcdef")
+	if _, _, err := s.api.AuthTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r := addFlow(t, s.store, "abcdef", twoQ(), time.Hour, slc)
+	m0 := postedOf(t, s.store, "abcdef", 0, "slack")
+	ctx := context.Background()
+	s.disp.Handle(ctx, tapOf(slUser, slChan, m0.MessageID, "hb:abcdef:0x"))
+	// The user picks an option instead: the flow moves to step 1 and Other again.
+	s.disp.Handle(ctx, tapOf(slUser, slChan, m0.MessageID, "hb:abcdef:0o0"))
+	flowWaiter(s.store, s.dir, s.log, r, slc).advance(ctx)
+	m1 := postedOf(t, s.store, "abcdef", 1, "slack")
+	s.disp.Handle(ctx, tapOf(slUser, slChan, m1.MessageID, "hb:abcdef:1x"))
+	posts := s.sl.Count("chat.postMessage")
+	if s.disp.HandleThread(ctx, threadOf(slUser, slChan, m0.MessageID, "late")) ||
+		s.disp.HandleThread(ctx, threadOf(slUser, slChan, m0.MessageID, "a\u202eb")) {
+		t.Fatal("reply in a stale step's thread accepted")
+	}
+	// A reply in the thread of a message that belongs to no request, or to the hint itself.
+	if s.disp.HandleThread(ctx, threadOf(slUser, slChan, "1.999", "x")) {
+		t.Fatal("unknown thread accepted")
+	}
+	if s.sl.Count("chat.postMessage") != posts {
+		t.Error("refusal sent for a stale thread")
+	}
+	if p := s.pending(t, "abcdef"); len(p.Flow.Answers) != 1 || p.Flow.Step != 1 || !p.Flow.Typing {
+		t.Errorf("state: %+v", p.Flow)
+	}
+	// Another request's thread is not this request's.
+	s.addSlack(t, "zzzzzz", "permission", "5.5", 0, time.Hour)
+	if s.disp.HandleThread(ctx, threadOf(slUser, slChan, "5.5", "x")) {
+		t.Fatal("permission request thread accepted")
+	}
+	if !s.disp.HandleThread(ctx, threadOf(slUser, slChan, m1.MessageID, "fine")) {
+		t.Fatal("current step reply refused")
+	}
+}
+
+func TestSlackTypedAnswerEscapedOnce(t *testing.T) {
+	s := newSEnv(t)
+	m0 := slackOtherSetup(t, s, oneQ(), true)
+	if !s.disp.HandleThread(context.Background(), threadOf(slUser, slChan, m0.MessageID, "a<b & c")) {
+		t.Fatal("refused")
+	}
+	if p := s.pending(t, "abcdef"); p.Flow.Answers[0] != "a<b & c" {
+		t.Errorf("answers: %q", p.Flow.Answers)
+	}
+	ups := s.sl.Calls("chat.update")
+	if txt := lastContextText(t, ups[len(ups)-1]); !strings.Contains(txt, "✅ a&lt;b &amp; c (from phone") {
+		t.Errorf("line: %q", txt)
+	}
+}
+
+func TestSlackTypedLongAnswerEchoBounded(t *testing.T) {
+	s := newSEnv(t)
+	m0 := slackOtherSetup(t, s, oneQ(), true)
+	long := strings.Repeat("x", 2000)
+	if !s.disp.HandleThread(context.Background(), threadOf(slUser, slChan, m0.MessageID, long)) {
+		t.Fatal("refused")
+	}
+	if p := s.pending(t, "abcdef"); p.Flow.Answers[0] != long {
+		t.Error("stored answer shortened")
+	}
+	ups := s.sl.Calls("chat.update")
+	if txt := lastContextText(t, ups[len(ups)-1]); strings.Contains(txt, strings.Repeat("x", 400)) || !strings.Contains(txt, "…") {
+		t.Errorf("echo not bounded: %d", len(txt))
+	}
+}
+
+func TestSlackTypedAnswerViaSocket(t *testing.T) {
+	s := newSEnv(t)
+	slc := s.flowSlackChan("abcdef")
+	if _, _, err := s.api.AuthTest(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r := addFlow(t, s.store, "abcdef", oneQ(), time.Hour, slc)
+	m0 := postedOf(t, s.store, "abcdef", 0, "slack")
+	s.sl.Tap(slacktest.Tap{User: slUser, Channel: slChan, TS: m0.MessageID, ActionID: "hb:abcdef:0x"})
+	done := runWait(flowWaiter(s.store, s.dir, s.log, r, slc), context.Background())
+	eventually(t, "hint", func() bool { return len(s.threadPosts()) == 1 })
+	eventually(t, "hint recorded", func() bool {
+		for _, m := range s.pending(t, "abcdef").Flow.Posted {
+			if m.Prompt {
+				return true
+			}
+		}
+		return false
+	})
+	s.sl.Message(slacktest.Message{User: slUser, Channel: slChan, ThreadTS: m0.MessageID, TS: "77.1", Text: "Use Redis"})
+	select {
+	case out := <-done:
+		if out.Flow == nil || len(out.Flow.Answers) != 1 || out.Flow.Answers[0] != "Use Redis" {
+			t.Fatalf("outcome: %+v", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not end")
+	}
+}
+
+func TestSlackThreadRequestLevelChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(r *state.PendingRequest)
+	}{
+		{"user not in request AllowedUsers", func(r *state.PendingRequest) { r.Slack.AllowedUsers = []string{"U8"} }},
+		{"AuthChannel mismatch", func(r *state.PendingRequest) { r.Slack.AuthChannel = "C9" }},
+		{"expired", func(r *state.PendingRequest) { r.Expires = time.Now().Add(-time.Second) }},
+		{"answered", func(r *state.PendingRequest) {
+			r.Answer = &state.Answer{Choice: ChoiceComplete, ByID: slUser, Channel: state.ChannelSlack}
+		}},
+		{"resolved", func(r *state.PendingRequest) { r.Resolved = state.ResolvedTerminal }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newSEnv(t)
+			m0 := slackOtherSetup(t, s, oneQ(), true)
+			if err := s.store.Update(func(st *state.State) error {
+				r := st.Pending["abcdef"]
+				sm := *r.Slack
+				r.Slack = &sm
+				tc.mutate(&r)
+				st.Pending["abcdef"] = r
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			before := marshalOf(s.pending(t, "abcdef"))
+			posts := s.sl.Count("chat.postMessage")
+			for _, text := range []string{"hello", "a\u202eb"} {
+				if s.disp.HandleThread(context.Background(), threadOf(slUser, slChan, m0.MessageID, text)) {
+					t.Fatalf("accepted %q", text)
+				}
+			}
+			if s.sl.Count("chat.postMessage") != posts || s.sl.Count("chat.update") != 0 {
+				t.Error("something was posted or edited")
+			}
+			if after := marshalOf(s.pending(t, "abcdef")); after != before {
+				t.Errorf("request changed:\n%s\n%s", before, after)
+			}
+		})
 	}
 }
