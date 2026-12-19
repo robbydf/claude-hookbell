@@ -183,7 +183,7 @@ func (c *TelegramChannel) Lead(ctx context.Context, t Timing, wake chan<- struct
 			off = 0 // the stored offset belongs to another bot
 		}
 		started := time.Now()
-		cbs, next, err := c.TG.GetCallbacks(ctx, off, t.PollTimeout)
+		cbs, msgs, next, err := c.TG.GetReplies(ctx, off, t.PollTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -198,8 +198,16 @@ func (c *TelegramChannel) Lead(ctx context.Context, t Timing, wake chan<- struct
 			sleep(ctx, t.ErrBackoff)
 			continue
 		}
-		for _, cb := range cbs {
-			c.handle(ctx, cb)
+		// Dispatch in update_id order: a reply followed by a tap in one batch
+		// must be handled in that order.
+		for len(cbs) > 0 || len(msgs) > 0 {
+			if len(msgs) == 0 || (len(cbs) > 0 && cbs[0].UpdateID < msgs[0].UpdateID) {
+				c.handle(ctx, cbs[0])
+				cbs = cbs[1:]
+			} else {
+				c.handleText(ctx, msgs[0])
+				msgs = msgs[1:]
+			}
 		}
 		if next > off || snap.TelegramBotID != bot {
 			err := c.Store.Update(func(s *state.State) error {
@@ -214,7 +222,7 @@ func (c *TelegramChannel) Lead(ctx context.Context, t Timing, wake chan<- struct
 				c.Log.Error("persist offset", "err", err)
 			}
 		}
-		if len(cbs) > 0 {
+		if next > off {
 			select {
 			case wake <- struct{}{}:
 			default:
@@ -235,6 +243,16 @@ func (c *TelegramChannel) handle(ctx context.Context, cb telegram.Callback) {
 		}
 	}()
 	c.Disp.Handle(ctx, cb)
+}
+
+// handleText dispatches one message; a panic costs that message only.
+func (c *TelegramChannel) handleText(ctx context.Context, m telegram.ReplyMessage) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.Log.Error("panic handling a message", "panic", fmt.Sprint(r))
+		}
+	}()
+	c.Disp.HandleText(ctx, m)
 }
 
 // SlackChannel is the Slack side of one request.

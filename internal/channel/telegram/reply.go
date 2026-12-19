@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 )
 
@@ -24,15 +25,22 @@ type Callback struct {
 	HasMessage bool
 }
 
-// GetCallbacks long-polls getUpdates for callback_query updates with
+// ReplyMessage is a simplified message update that replies to another message
+// (ReplyTo is 0 for a message that is not a reply).
+type ReplyMessage struct {
+	UpdateID, ChatID, MessageID, FromID, ReplyTo int64
+	Text                                         string
+}
+
+// GetReplies long-polls getUpdates for callback_query and message updates with
 // update_id >= offset. next is the offset to use for the following call
 // (one past the highest update_id seen, or offset when there were none).
-func (n *Notifier) GetCallbacks(ctx context.Context, offset int64, timeoutSec int) (cbs []Callback, next int64, err error) {
+func (n *Notifier) GetReplies(ctx context.Context, offset int64, timeoutSec int) (cbs []Callback, msgs []ReplyMessage, next int64, err error) {
 	res, err := n.call(ctx, "getUpdates", map[string]any{
-		"offset": offset, "timeout": timeoutSec, "allowed_updates": []string{"callback_query"},
+		"offset": offset, "timeout": timeoutSec, "allowed_updates": []string{"callback_query", "message"},
 	})
 	if err != nil {
-		return nil, offset, err
+		return nil, nil, offset, err
 	}
 	var raw []struct {
 		UpdateID      int64 `json:"update_id"`
@@ -49,14 +57,34 @@ func (n *Notifier) GetCallbacks(ctx context.Context, offset int64, timeoutSec in
 				} `json:"chat"`
 			} `json:"message"`
 		} `json:"callback_query"`
+		Message *struct {
+			MessageID int64  `json:"message_id"`
+			Text      string `json:"text"`
+			From      struct {
+				ID int64 `json:"id"`
+			} `json:"from"`
+			Chat struct {
+				ID int64 `json:"id"`
+			} `json:"chat"`
+			ReplyTo *struct {
+				MessageID int64 `json:"message_id"`
+			} `json:"reply_to_message"`
+		} `json:"message"`
 	}
 	if err := json.Unmarshal(res, &raw); err != nil {
-		return nil, offset, errors.New("telegram getUpdates: invalid result")
+		return nil, nil, offset, errors.New("telegram getUpdates: invalid result")
 	}
 	next = offset
 	for _, r := range raw {
 		if r.UpdateID >= next {
 			next = r.UpdateID + 1
+		}
+		if m := r.Message; m != nil {
+			rm := ReplyMessage{UpdateID: r.UpdateID, ChatID: m.Chat.ID, MessageID: m.MessageID, FromID: m.From.ID, Text: m.Text}
+			if m.ReplyTo != nil {
+				rm.ReplyTo = m.ReplyTo.MessageID
+			}
+			msgs = append(msgs, rm)
 		}
 		q := r.CallbackQuery
 		if q == nil {
@@ -68,7 +96,32 @@ func (n *Notifier) GetCallbacks(ctx context.Context, offset int64, timeoutSec in
 		}
 		cbs = append(cbs, cb)
 	}
-	return cbs, next, nil
+	return cbs, msgs, next, nil
+}
+
+// SendForceReply sends plain text to chatID with a force_reply markup, so the
+// client opens a reply to it. It returns the new message's id.
+func (n *Notifier) SendForceReply(ctx context.Context, chatID, text string) (messageID string, err error) {
+	res, err := n.call(ctx, "sendMessage", map[string]any{
+		"chat_id": chatID, "text": text,
+		"reply_markup": map[string]any{"force_reply": true, "input_field_placeholder": "Your answer"},
+	})
+	if err != nil {
+		return "", err
+	}
+	var m struct {
+		MessageID int64 `json:"message_id"`
+	}
+	if err := json.Unmarshal(res, &m); err != nil || m.MessageID == 0 {
+		return "", errors.New("telegram sendMessage: invalid result")
+	}
+	return strconv.FormatInt(m.MessageID, 10), nil
+}
+
+// SendText sends plain text (no parse mode) to chatID.
+func (n *Notifier) SendText(ctx context.Context, chatID, text string) error {
+	_, err := n.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text})
+	return err
 }
 
 // AnswerCallback acknowledges a button tap and shows text as a toast.

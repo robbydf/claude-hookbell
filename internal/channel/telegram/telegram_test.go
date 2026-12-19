@@ -244,13 +244,13 @@ func TestSendWithKeyboardAndFooter(t *testing.T) {
 	}
 }
 
-func TestGetCallbacks(t *testing.T) {
+func TestGetRepliesCallbacks(t *testing.T) {
 	resp := `{"ok":true,"result":[
 	 {"update_id":10,"callback_query":{"id":"c1","data":"hb:abcdef:a","from":{"id":77},"message":{"message_id":3,"chat":{"id":-100}}}},
 	 {"update_id":11,"message":{"text":"hi","chat":{"id":1,"type":"private"}}},
 	 {"update_id":12,"callback_query":{"id":"c2","data":"x","from":{"id":78}}}]}`
 	srv, paths, bodies := recordingServer(t, 200, resp)
-	cbs, next, err := New(tok, "5", WithBaseURL(srv.URL)).GetCallbacks(context.Background(), 10, 7)
+	cbs, _, next, err := New(tok, "5", WithBaseURL(srv.URL)).GetReplies(context.Background(), 10, 7)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,12 +265,12 @@ func TestGetCallbacks(t *testing.T) {
 	}
 	b := (*bodies)[0]
 	au := b["allowed_updates"].([]any)
-	if (*paths)[0] != "/bot"+tok+"/getUpdates" || b["offset"] != float64(10) || b["timeout"] != float64(7) || len(au) != 1 || au[0] != "callback_query" {
+	if (*paths)[0] != "/bot"+tok+"/getUpdates" || b["offset"] != float64(10) || b["timeout"] != float64(7) || len(au) != 2 || au[0] != "callback_query" || au[1] != "message" {
 		t.Errorf("request %v %v", (*paths)[0], b)
 	}
 	// No updates: the offset is returned unchanged.
 	srv2, _, _ := recordingServer(t, 200, `{"ok":true,"result":[]}`)
-	if cbs, next, err := New(tok, "5", WithBaseURL(srv2.URL)).GetCallbacks(context.Background(), 4, 0); err != nil || next != 4 || len(cbs) != 0 {
+	if cbs, _, next, err := New(tok, "5", WithBaseURL(srv2.URL)).GetReplies(context.Background(), 4, 0); err != nil || next != 4 || len(cbs) != 0 {
 		t.Errorf("empty: %v %d %v", cbs, next, err)
 	}
 }
@@ -297,7 +297,7 @@ func TestAnswerCallbackAndEditMessage(t *testing.T) {
 
 func TestAPIErrorStatusAndRedaction(t *testing.T) {
 	srv, _, _ := recordingServer(t, 409, `{"ok":false,"error_code":409,"description":"Conflict: bot `+tok+` busy"}`)
-	_, _, err := New(tok, "5", WithBaseURL(srv.URL)).GetCallbacks(context.Background(), 0, 0)
+	_, _, _, err := New(tok, "5", WithBaseURL(srv.URL)).GetReplies(context.Background(), 0, 0)
 	var ae *APIError
 	if !errors.As(err, &ae) || ae.Status != 409 || ae.Method != "getUpdates" {
 		t.Fatalf("err = %v", err)
@@ -603,5 +603,47 @@ func TestSendHeldLineNeverCostsAStrictMessageItsFit(t *testing.T) {
 	_, text, err = n.SendWith(context.Background(), a, channel.LevelFull, SendOptions{Review: &Review{Content: strings.Repeat("x", 3000)}})
 	if err != nil || !strings.Contains(text, "Held: 3m") {
 		t.Errorf("err=%v text lacks the held line: %q", err, text)
+	}
+}
+
+func TestGetRepliesParsesBoth(t *testing.T) {
+	resp := `{"ok":true,"result":[
+	 {"update_id":10,"callback_query":{"id":"c1","data":"d","from":{"id":77},"message":{"message_id":3,"chat":{"id":-100}}}},
+	 {"update_id":11,"message":{"message_id":9,"text":"Use Redis","from":{"id":77},"chat":{"id":-100},"reply_to_message":{"message_id":8}}},
+	 {"update_id":12,"message":{"message_id":10,"text":"not a reply","from":{"id":77},"chat":{"id":-100}}}]}`
+	srv, _, _ := recordingServer(t, 200, resp)
+	cbs, msgs, next, err := New(tok, "5", WithBaseURL(srv.URL)).GetReplies(context.Background(), 10, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next != 13 || len(cbs) != 1 || len(msgs) != 2 {
+		t.Fatalf("next=%d cbs=%+v msgs=%+v", next, cbs, msgs)
+	}
+	want := ReplyMessage{UpdateID: 11, ChatID: -100, MessageID: 9, FromID: 77, ReplyTo: 8, Text: "Use Redis"}
+	if msgs[0] != want {
+		t.Errorf("msg0 %+v", msgs[0])
+	}
+	if msgs[1].ReplyTo != 0 {
+		t.Errorf("msg1 %+v", msgs[1])
+	}
+}
+
+func TestSendForceReplyAndText(t *testing.T) {
+	srv, _, bodies := recordingServer(t, 200, `{"ok":true,"result":{"message_id":55,"chat":{"id":-100}}}`)
+	n := New(tok, "5", WithBaseURL(srv.URL))
+	id, err := n.SendForceReply(context.Background(), "-100", "type here")
+	if err != nil || id != "55" {
+		t.Fatalf("%q %v", id, err)
+	}
+	b := (*bodies)[0]
+	rm, _ := b["reply_markup"].(map[string]any)
+	if b["chat_id"] != "-100" || b["text"] != "type here" || rm["force_reply"] != true || rm["input_field_placeholder"] != "Your answer" {
+		t.Errorf("body %v", b)
+	}
+	if err := n.SendText(context.Background(), "-100", "hello"); err != nil {
+		t.Fatal(err)
+	}
+	if b := (*bodies)[1]; b["text"] != "hello" || b["parse_mode"] != nil {
+		t.Errorf("body %v", b)
 	}
 }

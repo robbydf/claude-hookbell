@@ -6,7 +6,9 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
@@ -172,6 +174,7 @@ type flowJob struct {
 	blocks                  json.RawMessage     // Slack: the new blocks
 	refresh                 bool                // the edit only redraws the buttons
 	prompt                  bool
+	total                   int // number of questions, for the prompt text
 	answered                bool
 }
 
@@ -190,7 +193,7 @@ func (d *Dispatcher) flowTap(r *state.PendingRequest, id string, cb telegram.Cal
 	if toast != "" {
 		return nil, toast
 	}
-	fj := &flowJob{step: m.Step, chatID: m.ChatID, messageID: m.MessageID}
+	fj := &flowJob{step: m.Step, chatID: m.ChatID, messageID: m.MessageID, total: len(r.Flow.Questions)}
 	switch {
 	case res.Answered:
 		fj.text = telegram.Closing(m.Text, answeredLine(res.Answer, now))
@@ -262,7 +265,7 @@ func (d *Dispatcher) runFlowJob(ctx context.Context, id string, fj *flowJob) {
 	defer cancel()
 	switch {
 	case fj.prompt:
-		d.sendForceReply(ectx, id, fj.step)
+		d.sendForceReply(ectx, id, fj)
 	case fj.refresh:
 		if err := d.TG.EditMessageKeyboard(ectx, fj.chatID, fj.messageID, fj.text, fj.keyboard); err != nil {
 			d.Log.Error("edit message", "id", id, "err", err)
@@ -275,9 +278,150 @@ func (d *Dispatcher) runFlowJob(ctx context.Context, id string, fj *flowJob) {
 	}
 }
 
-// sendForceReply asks for a typed answer to step. Typed answers arrive in a
-// later release; until then the Other tap only marks the step as typing.
-func (d *Dispatcher) sendForceReply(context.Context, string, int) {}
+// MaxTypedRunes is the longest typed answer accepted (after TrimSpace).
+const MaxTypedRunes = 2000
+
+// sendForceReply asks for a typed answer to the step of fj and records the
+// prompt message, but only if the flow is still typing at that step.
+func (d *Dispatcher) sendForceReply(ctx context.Context, id string, fj *flowJob) {
+	text := "✍️ Type your answer to question " + strconv.Itoa(fj.step+1) + "/" + strconv.Itoa(fj.total) + " as a reply to this message."
+	mid, err := d.TG.SendForceReply(ctx, fj.chatID, text)
+	if err != nil {
+		d.Log.Error("send prompt", "id", id, "err", err)
+		return
+	}
+	err = d.Store.Update(func(s *state.State) error {
+		r, ok := s.Pending[id]
+		if !ok || r.Flow == nil || !r.Flow.Typing || r.Flow.TypingVia != state.ChannelTelegram || r.Flow.Step != fj.step {
+			return nil
+		}
+		f := r.Flow.Clone()
+		f.Posted = append(f.Posted, qflow.PostedMsg{Step: fj.step, Channel: state.ChannelTelegram, ChatID: fj.chatID, MessageID: mid, Prompt: true})
+		r.Flow = &f
+		s.Pending[id] = r
+		return nil
+	})
+	if err != nil {
+		d.Log.Error("record prompt", "id", id, "err", err)
+	}
+}
+
+// maxEchoRunes bounds the answer echoed in the closing edit, so the edit fits
+// Telegram's limit. The stored answer is never shortened.
+const maxEchoRunes = 300
+
+func capEcho(s string) string {
+	if r := []rune(s); len(r) > maxEchoRunes {
+		return string(r[:maxEchoRunes]) + "…"
+	}
+	return s
+}
+
+// refusalReason is the phone-facing reason for a rejected typed answer.
+func refusalReason(reason string) string {
+	switch reason {
+	case channel.ReasonHidden:
+		return "contains hidden or unusual characters"
+	case channel.ReasonPadded:
+		return "contains very long or padded lines"
+	}
+	return reason
+}
+
+// HandleText processes a message that replies to a typing prompt. Messages
+// that are not replies to a known prompt, or come from anyone but an allowed
+// user in the configured chat, are ignored silently. It reports whether the
+// text was accepted as an answer. Typed text is never logged.
+func (d *Dispatcher) HandleText(ctx context.Context, m telegram.ReplyMessage) (accepted bool) {
+	ctx = context.WithoutCancel(ctx)
+	if m.ReplyTo == 0 || m.ChatID != d.ChatID || !slices.Contains(d.Allowed, m.FromID) {
+		return false
+	}
+	chat, prompt := strconv.FormatInt(m.ChatID, 10), strconv.FormatInt(m.ReplyTo, 10)
+	var refusal string
+	var job *editJob
+	var id string
+	now := d.now()
+	err := d.Store.Update(func(s *state.State) error {
+		for rid, r := range s.Pending {
+			if r.Flow == nil {
+				continue
+			}
+			pi := slices.IndexFunc(r.Flow.Posted, func(p qflow.PostedMsg) bool {
+				return p.Prompt && p.Channel == state.ChannelTelegram && p.ChatID == chat && p.MessageID == prompt
+			})
+			if pi < 0 {
+				continue
+			}
+			if r.Answer != nil || r.Resolved != "" || !now.Before(r.Expires) ||
+				!slices.Contains(r.AllowedUsers, m.FromID) || r.AuthChatID != m.ChatID {
+				return nil
+			}
+			step := r.Flow.Posted[pi].Step
+			text := strings.TrimSpace(m.Text)
+			if n := utf8.RuneCountInString(text); n > MaxTypedRunes {
+				refusal = "too long (at most " + strconv.Itoa(MaxTypedRunes) + " characters)"
+			} else if n == 0 {
+				refusal = "empty"
+			} else if reason, bad := channel.Suspicious(text); bad {
+				refusal = refusalReason(reason)
+			}
+			if refusal != "" {
+				// Only a live typing prompt is worth a refusal.
+				if r.Flow.Step != step || !r.Flow.Typing || r.Flow.TypingVia != state.ChannelTelegram {
+					refusal = ""
+				}
+				return nil
+			}
+			nf, res, err := qflow.Apply(*r.Flow, qflow.Event{Kind: qflow.EvText, Step: step, Text: text, Via: state.ChannelTelegram})
+			if err != nil || !res.Answered {
+				return nil // stale or invalid: ignored silently
+			}
+			qi := slices.IndexFunc(nf.Posted, func(p qflow.PostedMsg) bool {
+				return p.Step == step && p.Channel == state.ChannelTelegram && !p.Prompt
+			})
+			if qi >= 0 {
+				line := telegram.Closing(nf.Posted[qi].Text, answeredLine(capEcho(res.Answer), now))
+				nf.Posted[qi].Text, nf.Posted[qi].Closed = line, true
+				job = &editJob{nf.Posted[qi].ChatID, nf.Posted[qi].MessageID, line}
+			}
+			if res.Complete {
+				r.Answer = &state.Answer{Choice: ChoiceComplete, By: m.FromID, At: now, Channel: state.ChannelTelegram}
+			}
+			r.Flow = &nf
+			s.Pending[rid] = r
+			id = rid
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		d.Log.Error("record typed reply", "err", err)
+		return false
+	}
+	if refusal != "" {
+		d.Log.Info("typed reply refused", "user", m.FromID, "message", m.MessageID)
+		rctx, cancel := context.WithTimeout(ctx, apiTimeout)
+		defer cancel()
+		if err := d.TG.SendText(rctx, chat, "⚠️ Not accepted: "+refusal+". Reply to the prompt again."); err != nil {
+			d.Log.Error("send refusal", "err", err)
+		}
+		return false
+	}
+	if id == "" {
+		return false
+	}
+	d.Log.Info("typed reply", "id", id, "user", m.FromID, "message", m.MessageID)
+	if job != nil {
+		ectx, cancel := context.WithTimeout(ctx, apiTimeout)
+		defer cancel()
+		if err := d.TG.EditMessage(ectx, job.chatID, job.messageID, job.text); err != nil {
+			d.Log.Error("edit message", "id", id, "err", err)
+			reopen(d.Store, d.Log, id, state.ChannelTelegram, job.chatID, job.messageID)
+		}
+	}
+	return true
+}
 
 // reopen clears Closed on a posted message whose final edit failed, so the
 // waiter's cleanup still closes it.

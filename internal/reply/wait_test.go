@@ -995,6 +995,7 @@ func TestFlowTwoQuestionsTelegram(t *testing.T) {
 	if txt := e.f.sentTexts()[1]; !strings.Contains(txt, "Question 2/2") || !strings.Contains(txt, "Second question?") {
 		t.Errorf("step 1 text: %s", txt)
 	}
+	eventually(t, "step 0 edit", func() bool { return len(e.f.editsOf(msgID(t, m0))) == 1 })
 	if ed := e.f.editsOf(msgID(t, m0)); len(ed) != 1 || !strings.Contains(ed[0], "✅ B") || !strings.Contains(ed[0], "First question?") {
 		t.Errorf("step 0 edits: %v", ed)
 	}
@@ -1022,6 +1023,7 @@ func TestFlowTwoQuestionsTelegram(t *testing.T) {
 	if e.f.count("sendMessage") != 2 {
 		t.Errorf("sent %d messages", e.f.count("sendMessage"))
 	}
+	eventually(t, "step 1 edit", func() bool { return len(e.f.editsOf(msgID(t, m1))) > 0 })
 	if ed := e.f.editsOf(msgID(t, m1)); len(ed) == 0 || !strings.Contains(ed[len(ed)-1], "✅ A, C") {
 		t.Errorf("step 1 edits: %v", ed)
 	}
@@ -1167,6 +1169,7 @@ func flowTerminalOrTimeout(t *testing.T, ttl time.Duration, end func(e *env), li
 	eventually(t, "question 2", func() bool { return e.f.count("sendMessage") == 2 })
 	eventually(t, "posted step", func() bool { p := e.pending(t, "abcdef"); return p.Flow != nil && p.Flow.PostedStep == 1 })
 	m1 := postedOf(t, e.store, "abcdef", 1, "telegram")
+	eventually(t, "step 0 edit", func() bool { return len(e.f.editsOf(msgID(t, m0))) == 1 })
 	end(e)
 	var out Outcome
 	select {
@@ -1250,5 +1253,277 @@ func TestFlowPhoneAnswerWithoutCompleteFlowClosesAsTerminal(t *testing.T) {
 	}
 	if ed := e.f.editsOf(msgID(t, m0)); len(ed) != 1 || !strings.Contains(ed[0], LineTerminal) {
 		t.Errorf("edits: %v", ed)
+	}
+}
+
+// --- typed answers (Telegram) ---
+
+// reply queues a text message replying to message replyTo.
+func (f *fakeTG) reply(from, chat, replyTo int64, text string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := int64(len(f.updates) + 1)
+	m := map[string]any{"message_id": 5000 + id, "text": text, "from": map[string]any{"id": from}, "chat": map[string]any{"id": chat}}
+	if replyTo != 0 {
+		m["reply_to_message"] = map[string]any{"message_id": replyTo}
+	}
+	u, _ := json.Marshal(map[string]any{"update_id": id, "message": m})
+	f.updates = append(f.updates, u)
+	return id
+}
+
+func promptID(t *testing.T, e *env, id string, step int) int64 {
+	t.Helper()
+	for _, m := range e.pending(t, id).Flow.Posted {
+		if m.Prompt && m.Step == step {
+			n, _ := strconv.ParseInt(m.MessageID, 10, 64)
+			return n
+		}
+	}
+	t.Fatalf("no prompt recorded for step %d", step)
+	return 0
+}
+
+func tapOther(t *testing.T, e *env, m qflow.PostedMsg) {
+	t.Helper()
+	e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m), HasMessage: true, Data: "hb:abcdef:" + strconv.Itoa(m.Step) + "x"})
+}
+
+// typedSetup posts step 0 of f, taps Other on it and returns the prompt's id.
+func typedSetup(t *testing.T, e *env, f qflow.Flow) (m0 qflow.PostedMsg, prompt int64) {
+	t.Helper()
+	addFlow(t, e.store, "abcdef", f, time.Hour, e.flowChan("abcdef"))
+	m0 = postedOf(t, e.store, "abcdef", 0, "telegram")
+	tapOther(t, e, m0)
+	return m0, promptID(t, e, "abcdef", 0)
+}
+
+func oneQ() qflow.Flow {
+	f := twoQ()
+	f.Questions = f.Questions[:1]
+	return f
+}
+
+func textMsg(from, chat, replyTo int64, text string) telegram.ReplyMessage {
+	return telegram.ReplyMessage{FromID: from, ChatID: chat, MessageID: 7, ReplyTo: replyTo, Text: text}
+}
+
+func TestTypedAnswerTelegram(t *testing.T) {
+	e := newEnv(t)
+	m0, prompt := typedSetup(t, e, oneQ())
+	sent := e.f.last("sendMessage")
+	rm, _ := sent["reply_markup"].(map[string]any)
+	if sent["text"] != "✍️ Type your answer to question 1/1 as a reply to this message." || rm["force_reply"] != true {
+		t.Errorf("prompt: %v", sent)
+	}
+	if !e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "Use Redis")) {
+		t.Fatal("reply refused")
+	}
+	p := e.pending(t, "abcdef")
+	if len(p.Flow.Answers) != 1 || p.Flow.Answers[0] != "Use Redis" || p.Answer == nil || p.Answer.Choice != ChoiceComplete {
+		t.Errorf("state: %+v", p)
+	}
+	if ed := e.f.editsOf(msgID(t, m0)); len(ed) == 0 || !strings.Contains(ed[len(ed)-1], "✅ Use Redis (from phone") {
+		t.Errorf("edits: %v", ed)
+	}
+}
+
+func TestTypedAnswerViaLeader(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", oneQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	e.f.tap(testUser, testChat, msgID(t, m0), "hb:abcdef:0x")
+	done := runWait(flowWaiter(e.store, e.dir, e.log, r, ch), context.Background())
+	eventually(t, "prompt", func() bool { return e.f.count("sendMessage") == 2 })
+	eventually(t, "prompt recorded", func() bool {
+		for _, m := range e.pending(t, "abcdef").Flow.Posted {
+			if m.Prompt {
+				return true
+			}
+		}
+		return false
+	})
+	e.f.reply(testUser, testChat, 0, "not a reply")
+	e.f.reply(testUser, testChat, promptID(t, e, "abcdef", 0), "typed")
+	select {
+	case out := <-done:
+		if out.Flow == nil || len(out.Flow.Answers) != 1 || out.Flow.Answers[0] != "typed" {
+			t.Fatalf("outcome: %+v", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not end")
+	}
+}
+
+func TestTypedAnswerRejected(t *testing.T) {
+	e := newEnv(t)
+	_, prompt := typedSetup(t, e, oneQ())
+	ctx := context.Background()
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(ctx, textMsg(77, testChat, prompt, "evil")) || e.disp.HandleText(ctx, textMsg(testUser, 99, prompt, "evil")) {
+		t.Fatal("stranger accepted")
+	}
+	if e.f.count("sendMessage") != sends || len(e.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("stranger changed something")
+	}
+	if e.disp.HandleText(ctx, textMsg(testUser, testChat, prompt, "a\u202eb")) {
+		t.Fatal("U+202E accepted")
+	}
+	if got := e.f.sentTexts(); len(got) != sends+1 || !strings.HasPrefix(got[sends], "⚠️ Not accepted: ") || !strings.HasSuffix(got[sends], ". Reply to the prompt again.") {
+		t.Errorf("refusal: %q", got)
+	}
+	if e.disp.HandleText(ctx, textMsg(testUser, testChat, prompt, strings.Repeat("x", 2001))) {
+		t.Fatal("2001 runes accepted")
+	}
+	if e.disp.HandleText(ctx, textMsg(testUser, testChat, prompt, "   ")) {
+		t.Fatal("blank accepted")
+	}
+	if e.f.count("sendMessage") != sends+3 {
+		t.Errorf("sends %d", e.f.count("sendMessage"))
+	}
+	if p := e.pending(t, "abcdef"); len(p.Flow.Answers) != 0 || !p.Flow.Typing || p.Answer != nil {
+		t.Errorf("state changed: %+v", p)
+	}
+	if !e.disp.HandleText(ctx, textMsg(testUser, testChat, prompt, strings.Repeat("é", 2000))) {
+		t.Fatal("retry (2000 runes) refused")
+	}
+}
+
+func TestTypedReplyToNonPrompt(t *testing.T) {
+	e := newEnv(t)
+	m0, _ := typedSetup(t, e, oneQ())
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, msgID(t, m0), "hi")) ||
+		e.disp.HandleText(context.Background(), textMsg(testUser, testChat, 0, "hi")) {
+		t.Fatal("accepted")
+	}
+	if e.f.count("sendMessage") != sends || len(e.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("something changed")
+	}
+}
+
+func TestTypedReplyToOldPrompt(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	tapOther(t, e, m0)
+	old := promptID(t, e, "abcdef", 0)
+	// The user picks an option instead, moving on to step 1, which is then typing.
+	e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m0), HasMessage: true, Data: "hb:abcdef:0o0"})
+	flowWaiter(e.store, e.dir, e.log, r, ch).advance(context.Background())
+	tapOther(t, e, postedOf(t, e.store, "abcdef", 1, "telegram"))
+	promptID(t, e, "abcdef", 1)
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, old, "late")) {
+		t.Fatal("old prompt accepted")
+	}
+	p := e.pending(t, "abcdef")
+	if e.f.count("sendMessage") != sends || len(p.Flow.Answers) != 1 || p.Flow.Step != 1 || !p.Flow.Typing {
+		t.Errorf("state: %+v", p.Flow)
+	}
+}
+
+func TestTypedAnswerEscaped(t *testing.T) {
+	e := newEnv(t)
+	m0, prompt := typedSetup(t, e, oneQ())
+	if !e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "a<b & c")) {
+		t.Fatal("refused")
+	}
+	if p := e.pending(t, "abcdef"); p.Flow.Answers[0] != "a<b & c" {
+		t.Errorf("answers: %q", p.Flow.Answers)
+	}
+	if ed := e.f.editsOf(msgID(t, m0)); len(ed) == 0 || !strings.Contains(ed[len(ed)-1], "a&lt;b &amp; c") {
+		t.Errorf("edits: %v", ed)
+	}
+}
+
+func TestTypedAnswerProcessAllowed(t *testing.T) {
+	e := newEnv(t)
+	_, prompt := typedSetup(t, e, oneQ())
+	// Allowed by the request, but not by this process's configuration.
+	e.disp.Allowed = []int64{999}
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "hi")) || e.f.count("sendMessage") != sends ||
+		len(e.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("user outside d.Allowed was handled")
+	}
+}
+
+func TestTypedNoRefusalForStalePrompt(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	tapOther(t, e, m0)
+	old := promptID(t, e, "abcdef", 0)
+	e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m0), HasMessage: true, Data: "hb:abcdef:0o0"})
+	flowWaiter(e.store, e.dir, e.log, r, ch).advance(context.Background())
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, old, "a\u202eb")) || e.f.count("sendMessage") != sends {
+		t.Error("refusal for a stale prompt")
+	}
+}
+
+func TestTypedNoRefusalAfterTypingMovedToSlack(t *testing.T) {
+	e := newEnv(t)
+	_, prompt := typedSetup(t, e, oneQ())
+	if err := e.store.Update(func(s *state.State) error {
+		r := s.Pending["abcdef"]
+		f := r.Flow.Clone()
+		f.TypingVia = state.ChannelSlack
+		r.Flow = &f
+		s.Pending["abcdef"] = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "a\u202eb")) || e.f.count("sendMessage") != sends {
+		t.Error("refusal although typing moved to Slack")
+	}
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "fine")) || len(e.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("accepted although typing moved to Slack")
+	}
+}
+
+func TestTypedLongAnswerEchoBounded(t *testing.T) {
+	e := newEnv(t)
+	m0, prompt := typedSetup(t, e, oneQ())
+	long := strings.Repeat("x", 2000)
+	if !e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, long)) {
+		t.Fatal("refused")
+	}
+	if p := e.pending(t, "abcdef"); p.Flow.Answers[0] != long {
+		t.Error("stored answer was shortened")
+	}
+	ed := e.f.editsOf(msgID(t, m0))
+	if len(ed) == 0 || strings.Contains(ed[len(ed)-1], strings.Repeat("x", 400)) || !strings.Contains(ed[len(ed)-1], "…") {
+		t.Errorf("edit not bounded: %d", len(ed))
+	}
+}
+
+func TestLeadDispatchesInUpdateOrder(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", oneQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	tapOther(t, e, m0)
+	prompt := promptID(t, e, "abcdef", 0)
+	// One batch: the typed reply, then a tap on option A. The reply wins.
+	e.f.reply(testUser, testChat, prompt, "typed first")
+	e.f.tap(testUser, testChat, msgID(t, m0), "hb:abcdef:0o0")
+	out := runWait(flowWaiter(e.store, e.dir, e.log, r, ch), context.Background())
+	select {
+	case o := <-out:
+		if o.Flow == nil || o.Flow.Answers[0] != "typed first" {
+			t.Fatalf("outcome: %+v", o.Flow)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not end")
 	}
 }
