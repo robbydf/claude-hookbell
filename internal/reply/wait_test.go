@@ -14,8 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
+	"github.com/robbydf/claude-hookbell/internal/event"
 	"github.com/robbydf/claude-hookbell/internal/logx"
+	"github.com/robbydf/claude-hookbell/internal/reply/qflow"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
 
@@ -37,6 +40,9 @@ type fakeTG struct {
 	offsets   []int64
 	conflicts int           // answer the next N getUpdates with 409
 	editDelay time.Duration // stall editMessageText (set before use)
+	failSend  int           // fail the next N sendMessage calls
+	failEdit  int           // fail the next N editMessageText calls
+	nextMsg   int64         // message_id of the last sendMessage
 }
 
 func newFakeTG(t *testing.T) *fakeTG {
@@ -82,6 +88,26 @@ func (f *fakeTG) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		res, _ := json.Marshal(out)
 		_, _ = io.WriteString(w, `{"ok":true,"result":`+string(res)+`}`)
+	case "editMessageText":
+		if f.failEdit > 0 {
+			f.failEdit--
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":500,"description":"Internal Server Error"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
+	case "sendMessage":
+		if f.failSend > 0 {
+			f.failSend--
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"ok":false,"error_code":500,"description":"Internal Server Error"}`)
+			return
+		}
+		if f.nextMsg == 0 {
+			f.nextMsg = 1000
+		}
+		f.nextMsg++
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":`+strconv.FormatInt(f.nextMsg, 10)+`,"chat":{"id":42}}}`)
 	default:
 		_, _ = io.WriteString(w, `{"ok":true,"result":true}`)
 	}
@@ -838,5 +864,666 @@ func TestHoldPlaceholderIsInertAndResolvable(t *testing.T) {
 		return nil
 	}); err != nil || len(ids) != 1 {
 		t.Fatalf("ResolveSession: %v %v", ids, err)
+	}
+}
+
+// --- question flows ---
+
+var flowAlert = event.Alert{Kind: event.KindQuestion, Project: "proj", Message: "Claude has a question for you", Tool: "AskUserQuestion"}
+
+// twoQ is a flow with a single-select and a multi-select question.
+func twoQ() qflow.Flow {
+	return qflow.Flow{Questions: []qflow.Question{
+		{Text: "First question?", Labels: []string{"A", "B", "C"}, Descs: []string{"", "", ""}},
+		{Text: "Second question?", Labels: []string{"A", "B", "C"}, Descs: []string{"", "", ""}, Multi: true},
+	}}
+}
+
+func (e *env) flowChan(id string) *TelegramChannel {
+	return &TelegramChannel{Store: e.store, TG: e.f.notifier(), Disp: e.disp, Log: e.log, ReqID: id, Level: channel.LevelFull}
+}
+
+// addFlow posts step 0 of f on every channel (as respond does) and stores the request.
+func addFlow(t *testing.T, store *state.Store, id string, f qflow.Flow, ttl time.Duration, chans ...Channel) state.PendingRequest {
+	t.Helper()
+	r := state.PendingRequest{ID: id, SessionID: "sess-" + id, Kind: string(event.KindQuestion), Tool: ToolAskUserQuestion,
+		InputHash: "h", Created: time.Now(), Expires: time.Now().Add(ttl)}
+	for _, ch := range chans {
+		m, err := ch.Post(context.Background(), flowAlert, f, 0)
+		if err != nil {
+			t.Fatalf("post step 0 on %s: %v", ch.Name(), err)
+		}
+		f.Posted = append(f.Posted, m)
+		switch ch.Name() {
+		case state.ChannelTelegram:
+			r.AllowedUsers, r.AuthChatID = []int64{testUser}, testChat
+		case state.ChannelSlack:
+			r.Slack = &state.SlackMessage{AuthChannel: slChan, AllowedUsers: []string{slUser}}
+		}
+	}
+	r.Flow = &f
+	if err := store.Update(func(s *state.State) error { s.Pending[id] = r; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func flowWaiter(store *state.Store, dir string, log *logx.Logger, r state.PendingRequest, chans ...Channel) *Waiter {
+	return &Waiter{ID: r.ID, Expires: r.Expires, Store: store, Channels: chans, LockDir: dir, Log: log,
+		Timing: slackFast, Alert: flowAlert, FlowMode: true}
+}
+
+// posted returns the flow's posted message for (step, channel).
+func postedOf(t *testing.T, store *state.Store, id string, step int, ch string) qflow.PostedMsg {
+	t.Helper()
+	s, err := store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := s.Pending[id]
+	if r.Flow != nil {
+		for _, m := range r.Flow.Posted {
+			if m.Step == step && m.Channel == ch && !m.Prompt {
+				return m
+			}
+		}
+	}
+	t.Fatalf("no posted message for step %d on %s", step, ch)
+	return qflow.PostedMsg{}
+}
+
+func msgID(t *testing.T, m qflow.PostedMsg) int64 {
+	t.Helper()
+	n, err := strconv.ParseInt(m.MessageID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// editsOf returns the texts of the editMessageText calls for message id.
+func (f *fakeTG) editsOf(id int64) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls["editMessageText"] {
+		if c["message_id"] == float64(id) {
+			out = append(out, c["text"].(string))
+		}
+	}
+	return out
+}
+
+func (f *fakeTG) sentTexts() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls["sendMessage"] {
+		out = append(out, c["text"].(string))
+	}
+	return out
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func runWait(w *Waiter, ctx context.Context) <-chan Outcome {
+	done := make(chan Outcome, 1)
+	go func() { done <- w.Wait(ctx) }()
+	return done
+}
+
+func TestFlowTwoQuestionsTelegram(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	if !strings.Contains(m0.Text, "Question 1/2") || !strings.Contains(m0.Text, "First question?") {
+		t.Errorf("step 0 text: %s", m0.Text)
+	}
+	e.f.tap(testUser, testChat, msgID(t, m0), "hb:abcdef:0o1")
+	done := runWait(flowWaiter(e.store, e.dir, e.log, r, ch), context.Background())
+	eventually(t, "question 2", func() bool { return e.f.count("sendMessage") == 2 })
+	if txt := e.f.sentTexts()[1]; !strings.Contains(txt, "Question 2/2") || !strings.Contains(txt, "Second question?") {
+		t.Errorf("step 1 text: %s", txt)
+	}
+	eventually(t, "step 0 edit", func() bool { return len(e.f.editsOf(msgID(t, m0))) == 1 })
+	if ed := e.f.editsOf(msgID(t, m0)); len(ed) != 1 || !strings.Contains(ed[0], "✅ B") || !strings.Contains(ed[0], "First question?") {
+		t.Errorf("step 0 edits: %v", ed)
+	}
+	select {
+	case out := <-done:
+		t.Fatalf("returned early: %+v", out)
+	case <-time.After(50 * time.Millisecond):
+	}
+	m1 := postedOf(t, e.store, "abcdef", 1, "telegram")
+	for _, c := range []string{"1t0", "1t2", "1k"} {
+		e.f.tap(testUser, testChat, msgID(t, m1), "hb:abcdef:"+c)
+	}
+	var out Outcome
+	select {
+	case out = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not end")
+	}
+	if out.Resolved != state.ResolvedPhone || out.Answer == nil || out.Answer.Choice != ChoiceComplete || out.Flow == nil {
+		t.Fatalf("outcome: %+v", out)
+	}
+	if got := out.Flow.Answers; len(got) != 2 || got[0] != "B" || got[1] != "A, C" {
+		t.Errorf("answers: %q", got)
+	}
+	if e.f.count("sendMessage") != 2 {
+		t.Errorf("sent %d messages", e.f.count("sendMessage"))
+	}
+	eventually(t, "step 1 edit", func() bool { return len(e.f.editsOf(msgID(t, m1))) > 0 })
+	if ed := e.f.editsOf(msgID(t, m1)); len(ed) == 0 || !strings.Contains(ed[len(ed)-1], "✅ A, C") {
+		t.Errorf("step 1 edits: %v", ed)
+	}
+	if p := e.pending(t, "abcdef"); p.HasText() || p.Resolved != state.ResolvedPhone {
+		t.Errorf("state: %+v", p)
+	}
+}
+
+func TestFlowCompleteResolvesPhone(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	cb := func(msg int64, data string) telegram.Callback {
+		return telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat, MessageID: msg, HasMessage: true, Data: data}
+	}
+	if !e.disp.Handle(context.Background(), cb(msgID(t, m0), "hb:abcdef:0o0")) {
+		t.Fatal("step 0 refused")
+	}
+	// Step 1 has not been posted yet: its message id is unknown, so post it as advance would.
+	w := flowWaiter(e.store, e.dir, e.log, r, ch)
+	w.advance(context.Background())
+	m1 := postedOf(t, e.store, "abcdef", 1, "telegram")
+	for _, c := range []string{"1t1", "1t0", "1k"} {
+		if got := e.disp.Handle(context.Background(), cb(msgID(t, m1), "hb:abcdef:"+c)); got != (c == "1k") {
+			t.Fatalf("%s: answered = %v", c, got)
+		}
+	}
+	if ts := e.f.toasts(); len(ts) != 4 || ts[0] != "Answer sent" || ts[1] != "" || ts[3] != "✅ Sent" {
+		t.Errorf("toasts: %q", ts)
+	}
+	out := w.Wait(context.Background())
+	if out.Resolved != state.ResolvedPhone || out.Answer == nil || out.Answer.Choice != ChoiceComplete || out.Answer.By != testUser {
+		t.Fatalf("outcome: %+v", out)
+	}
+	if out.Flow == nil || len(out.Flow.Answers) != 2 || out.Flow.Answers[0] != "A" || out.Flow.Answers[1] != "A, B" {
+		t.Fatalf("flow: %+v", out.Flow)
+	}
+}
+
+func TestFlowToggleRefreshKeyboard(t *testing.T) {
+	e := newEnv(t)
+	f := twoQ()
+	f.Questions = f.Questions[1:]
+	ch := e.flowChan("abcdef")
+	addFlow(t, e.store, "abcdef", f, time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	if e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m0), HasMessage: true, Data: "hb:abcdef:0t1"}) {
+		t.Error("a toggle reported as an answer")
+	}
+	ed := e.f.last("editMessageText")
+	if ed == nil {
+		t.Fatal("no refresh")
+	}
+	kb := marshalOf(ed["reply_markup"])
+	if !strings.Contains(kb, "☑ B") || !strings.Contains(kb, "☐ A") || !strings.Contains(kb, "hb:abcdef:0k") {
+		t.Errorf("keyboard: %s", kb)
+	}
+	if ed["text"] != m0.Text {
+		t.Errorf("text changed on refresh: %v", ed["text"])
+	}
+	if p := e.pending(t, "abcdef"); len(p.Flow.Picks) != 1 || p.Flow.Picks[0] != 1 || p.Answer != nil {
+		t.Errorf("flow: %+v", p.Flow)
+	}
+}
+
+func TestFlowEscapesAnswerEcho(t *testing.T) {
+	e := newEnv(t)
+	f := qflow.Flow{Questions: []qflow.Question{{Text: "Q?", Labels: []string{"a<b & c", "x"}, Descs: []string{"", ""}}}}
+	ch := e.flowChan("abcdef")
+	addFlow(t, e.store, "abcdef", f, time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	if !e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m0), HasMessage: true, Data: "hb:abcdef:0o0"}) {
+		t.Fatal("refused")
+	}
+	ed := e.f.last("editMessageText")
+	if ed == nil || !strings.Contains(ed["text"].(string), "✅ a&lt;b &amp; c") {
+		t.Errorf("edit: %v", ed)
+	}
+	if p := e.pending(t, "abcdef"); p.Flow.Answers[0] != "a<b & c" || p.Answer == nil || p.Answer.Choice != ChoiceComplete {
+		t.Errorf("state: %+v", p)
+	}
+	if toasts := e.f.toasts(); len(toasts) != 1 || toasts[0] != "✅ Sent" {
+		t.Errorf("toasts: %v", toasts)
+	}
+}
+
+func TestFlowTapChecks(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	cb := func(from, msg int64, data string) telegram.Callback {
+		return telegram.Callback{ID: "x", FromID: from, ChatID: testChat, MessageID: msg, HasMessage: true, Data: data}
+	}
+	for _, tc := range []struct {
+		name string
+		cb   telegram.Callback
+		want string
+	}{
+		{"other message", cb(testUser, 999, "hb:abcdef:0o0"), toastExpired},
+		{"stranger", cb(77, msgID(t, m0), "hb:abcdef:0o0"), toastDenied},
+		{"legacy choice", cb(testUser, msgID(t, m0), "hb:abcdef:o0"), toastExpired},
+		{"step mismatch", cb(testUser, msgID(t, m0), "hb:abcdef:1o0"), toastInvalid},
+		{"toggle on single", cb(testUser, msgID(t, m0), "hb:abcdef:0t0"), toastInvalid},
+		{"option out of range", cb(testUser, msgID(t, m0), "hb:abcdef:0o5"), toastInvalid},
+	} {
+		if e.disp.Handle(context.Background(), tc.cb) {
+			t.Errorf("%s: accepted", tc.name)
+		}
+		if ts := e.f.toasts(); ts[len(ts)-1] != tc.want {
+			t.Errorf("%s: toast %q, want %q", tc.name, ts[len(ts)-1], tc.want)
+		}
+	}
+	if p := e.pending(t, "abcdef"); p.Flow.Step != 0 || len(p.Flow.Answers) != 0 || p.Answer != nil {
+		t.Errorf("state changed: %+v", p.Flow)
+	}
+	if e.f.count("editMessageText") != 0 {
+		t.Error("message edited for a refused tap")
+	}
+	if !e.disp.Handle(context.Background(), cb(testUser, msgID(t, m0), "hb:abcdef:0o2")) {
+		t.Fatal("valid tap refused")
+	}
+	if e.disp.Handle(context.Background(), cb(testUser, msgID(t, m0), "hb:abcdef:0o1")) {
+		t.Error("second tap on an answered step accepted")
+	}
+	if ts := e.f.toasts(); ts[len(ts)-1] != toastAnswered {
+		t.Errorf("toasts: %v", ts)
+	}
+}
+
+// flowTerminalOrTimeout answers Q1 on Telegram, waits for Q2, then ends the
+// call with end and checks that only Q2's message is closed with line.
+func flowTerminalOrTimeout(t *testing.T, ttl time.Duration, end func(e *env), line, resolved string) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), ttl, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	e.f.tap(testUser, testChat, msgID(t, m0), "hb:abcdef:0o1")
+	done := runWait(flowWaiter(e.store, e.dir, e.log, r, ch), context.Background())
+	eventually(t, "question 2", func() bool { return e.f.count("sendMessage") == 2 })
+	eventually(t, "posted step", func() bool { p := e.pending(t, "abcdef"); return p.Flow != nil && p.Flow.PostedStep == 1 })
+	m1 := postedOf(t, e.store, "abcdef", 1, "telegram")
+	eventually(t, "step 0 edit", func() bool { return len(e.f.editsOf(msgID(t, m0))) == 1 })
+	end(e)
+	var out Outcome
+	select {
+	case out = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not end")
+	}
+	if out.Resolved != resolved || out.Answer != nil {
+		t.Fatalf("outcome: %+v", out)
+	}
+	if ed := e.f.editsOf(msgID(t, m0)); len(ed) != 1 || !strings.Contains(ed[0], "✅ B") {
+		t.Errorf("closed Q1 message edited again: %v", ed)
+	}
+	ed := e.f.editsOf(msgID(t, m1))
+	if len(ed) != 1 || !strings.Contains(ed[0], line) || !strings.Contains(ed[0], "Second question?") {
+		t.Errorf("Q2 edits: %v", ed)
+	}
+	p := e.pending(t, "abcdef")
+	if p.Answer != nil || p.Resolved != resolved || p.HasText() {
+		t.Errorf("state: %+v", p)
+	}
+}
+
+func TestFlowTerminalDiscards(t *testing.T) {
+	flowTerminalOrTimeout(t, time.Hour, func(e *env) {
+		err := e.store.Update(func(s *state.State) error {
+			if _, ok := MarkTerminal(s, "sess-abcdef", ToolAskUserQuestion, "", time.Now()); !ok {
+				t.Error("nothing to mark")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}, LineTerminal, state.ResolvedTerminal)
+}
+
+func TestFlowTimeoutDiscards(t *testing.T) {
+	flowTerminalOrTimeout(t, 1500*time.Millisecond, func(*env) {}, LineExpired, state.ResolvedExpired)
+}
+
+func TestFlowNotLeaderStillAdvances(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	// Another process holds the poller lock: this waiter never leads.
+	other := state.NewLock(filepath.Join(e.dir, PollerLockName))
+	if ok, err := other.TryLock(); !ok || err != nil {
+		t.Skip("cannot hold the lock in this process")
+	}
+	defer func() { _ = other.Unlock() }()
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	if !e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m0), HasMessage: true, Data: "hb:abcdef:0o0"}) {
+		t.Fatal("refused")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := runWait(flowWaiter(e.store, e.dir, e.log, r, ch), ctx)
+	eventually(t, "question 2", func() bool { return e.f.count("sendMessage") == 2 })
+	cancel()
+	<-done
+}
+
+func TestFlowPhoneAnswerWithoutCompleteFlowClosesAsTerminal(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	// An answer that does not come with a completed flow (written by hand).
+	if err := e.store.Update(func(s *state.State) error {
+		p := s.Pending["abcdef"]
+		p.Answer = &state.Answer{Choice: ChoiceComplete, By: testUser, At: time.Now(), Channel: state.ChannelTelegram}
+		s.Pending["abcdef"] = p
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := flowWaiter(e.store, e.dir, e.log, r, ch).Wait(context.Background())
+	if out.Resolved != state.ResolvedPhone || out.Flow == nil || out.Flow.Complete() {
+		t.Fatalf("outcome: %+v", out)
+	}
+	if ed := e.f.editsOf(msgID(t, m0)); len(ed) != 1 || !strings.Contains(ed[0], LineTerminal) {
+		t.Errorf("edits: %v", ed)
+	}
+}
+
+// --- typed answers (Telegram) ---
+
+// reply queues a text message replying to message replyTo.
+func (f *fakeTG) reply(from, chat, replyTo int64, text string) int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := int64(len(f.updates) + 1)
+	m := map[string]any{"message_id": 5000 + id, "text": text, "from": map[string]any{"id": from}, "chat": map[string]any{"id": chat}}
+	if replyTo != 0 {
+		m["reply_to_message"] = map[string]any{"message_id": replyTo}
+	}
+	u, _ := json.Marshal(map[string]any{"update_id": id, "message": m})
+	f.updates = append(f.updates, u)
+	return id
+}
+
+func promptID(t *testing.T, e *env, id string, step int) int64 {
+	t.Helper()
+	for _, m := range e.pending(t, id).Flow.Posted {
+		if m.Prompt && m.Step == step {
+			n, _ := strconv.ParseInt(m.MessageID, 10, 64)
+			return n
+		}
+	}
+	t.Fatalf("no prompt recorded for step %d", step)
+	return 0
+}
+
+func tapOther(t *testing.T, e *env, m qflow.PostedMsg) {
+	t.Helper()
+	e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m), HasMessage: true, Data: "hb:abcdef:" + strconv.Itoa(m.Step) + "x"})
+}
+
+// typedSetup posts step 0 of f, taps Other on it and returns the prompt's id.
+func typedSetup(t *testing.T, e *env, f qflow.Flow) (m0 qflow.PostedMsg, prompt int64) {
+	t.Helper()
+	addFlow(t, e.store, "abcdef", f, time.Hour, e.flowChan("abcdef"))
+	m0 = postedOf(t, e.store, "abcdef", 0, "telegram")
+	tapOther(t, e, m0)
+	return m0, promptID(t, e, "abcdef", 0)
+}
+
+func oneQ() qflow.Flow {
+	f := twoQ()
+	f.Questions = f.Questions[:1]
+	return f
+}
+
+func textMsg(from, chat, replyTo int64, text string) telegram.ReplyMessage {
+	return telegram.ReplyMessage{FromID: from, ChatID: chat, MessageID: 7, ReplyTo: replyTo, Text: text}
+}
+
+func TestTypedAnswerTelegram(t *testing.T) {
+	e := newEnv(t)
+	m0, prompt := typedSetup(t, e, oneQ())
+	sent := e.f.last("sendMessage")
+	rm, _ := sent["reply_markup"].(map[string]any)
+	if sent["text"] != "✍️ Type your answer to question 1/1 as a reply to this message." || rm["force_reply"] != true {
+		t.Errorf("prompt: %v", sent)
+	}
+	if !e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "Use Redis")) {
+		t.Fatal("reply refused")
+	}
+	p := e.pending(t, "abcdef")
+	if len(p.Flow.Answers) != 1 || p.Flow.Answers[0] != "Use Redis" || p.Answer == nil || p.Answer.Choice != ChoiceComplete {
+		t.Errorf("state: %+v", p)
+	}
+	if ed := e.f.editsOf(msgID(t, m0)); len(ed) == 0 || !strings.Contains(ed[len(ed)-1], "✅ Use Redis (from phone") {
+		t.Errorf("edits: %v", ed)
+	}
+}
+
+func TestTypedAnswerViaLeader(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", oneQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	e.f.tap(testUser, testChat, msgID(t, m0), "hb:abcdef:0x")
+	done := runWait(flowWaiter(e.store, e.dir, e.log, r, ch), context.Background())
+	eventually(t, "prompt", func() bool { return e.f.count("sendMessage") == 2 })
+	eventually(t, "prompt recorded", func() bool {
+		for _, m := range e.pending(t, "abcdef").Flow.Posted {
+			if m.Prompt {
+				return true
+			}
+		}
+		return false
+	})
+	e.f.reply(testUser, testChat, 0, "not a reply")
+	e.f.reply(testUser, testChat, promptID(t, e, "abcdef", 0), "typed")
+	select {
+	case out := <-done:
+		if out.Flow == nil || len(out.Flow.Answers) != 1 || out.Flow.Answers[0] != "typed" {
+			t.Fatalf("outcome: %+v", out)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not end")
+	}
+}
+
+func TestTypedAnswerRejected(t *testing.T) {
+	e := newEnv(t)
+	_, prompt := typedSetup(t, e, oneQ())
+	ctx := context.Background()
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(ctx, textMsg(77, testChat, prompt, "evil")) || e.disp.HandleText(ctx, textMsg(testUser, 99, prompt, "evil")) {
+		t.Fatal("stranger accepted")
+	}
+	if e.f.count("sendMessage") != sends || len(e.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("stranger changed something")
+	}
+	if e.disp.HandleText(ctx, textMsg(testUser, testChat, prompt, "a\u202eb")) {
+		t.Fatal("U+202E accepted")
+	}
+	if got := e.f.sentTexts(); len(got) != sends+1 || !strings.HasPrefix(got[sends], "⚠️ Not accepted: ") || !strings.HasSuffix(got[sends], ". Reply to the prompt again.") {
+		t.Errorf("refusal: %q", got)
+	}
+	if e.disp.HandleText(ctx, textMsg(testUser, testChat, prompt, strings.Repeat("x", 2001))) {
+		t.Fatal("2001 runes accepted")
+	}
+	if e.disp.HandleText(ctx, textMsg(testUser, testChat, prompt, "   ")) {
+		t.Fatal("blank accepted")
+	}
+	if e.f.count("sendMessage") != sends+3 {
+		t.Errorf("sends %d", e.f.count("sendMessage"))
+	}
+	if p := e.pending(t, "abcdef"); len(p.Flow.Answers) != 0 || !p.Flow.Typing || p.Answer != nil {
+		t.Errorf("state changed: %+v", p)
+	}
+	if !e.disp.HandleText(ctx, textMsg(testUser, testChat, prompt, strings.Repeat("é", 2000))) {
+		t.Fatal("retry (2000 runes) refused")
+	}
+}
+
+func TestTypedReplyToNonPrompt(t *testing.T) {
+	e := newEnv(t)
+	m0, _ := typedSetup(t, e, oneQ())
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, msgID(t, m0), "hi")) ||
+		e.disp.HandleText(context.Background(), textMsg(testUser, testChat, 0, "hi")) {
+		t.Fatal("accepted")
+	}
+	if e.f.count("sendMessage") != sends || len(e.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("something changed")
+	}
+}
+
+func TestTypedReplyToOldPrompt(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	tapOther(t, e, m0)
+	old := promptID(t, e, "abcdef", 0)
+	// The user picks an option instead, moving on to step 1, which is then typing.
+	e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m0), HasMessage: true, Data: "hb:abcdef:0o0"})
+	flowWaiter(e.store, e.dir, e.log, r, ch).advance(context.Background())
+	tapOther(t, e, postedOf(t, e.store, "abcdef", 1, "telegram"))
+	promptID(t, e, "abcdef", 1)
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, old, "late")) {
+		t.Fatal("old prompt accepted")
+	}
+	p := e.pending(t, "abcdef")
+	if e.f.count("sendMessage") != sends || len(p.Flow.Answers) != 1 || p.Flow.Step != 1 || !p.Flow.Typing {
+		t.Errorf("state: %+v", p.Flow)
+	}
+}
+
+func TestTypedAnswerEscaped(t *testing.T) {
+	e := newEnv(t)
+	m0, prompt := typedSetup(t, e, oneQ())
+	if !e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "a<b & c")) {
+		t.Fatal("refused")
+	}
+	if p := e.pending(t, "abcdef"); p.Flow.Answers[0] != "a<b & c" {
+		t.Errorf("answers: %q", p.Flow.Answers)
+	}
+	if ed := e.f.editsOf(msgID(t, m0)); len(ed) == 0 || !strings.Contains(ed[len(ed)-1], "a&lt;b &amp; c") {
+		t.Errorf("edits: %v", ed)
+	}
+}
+
+func TestTypedAnswerProcessAllowed(t *testing.T) {
+	e := newEnv(t)
+	_, prompt := typedSetup(t, e, oneQ())
+	// Allowed by the request, but not by this process's configuration.
+	e.disp.Allowed = []int64{999}
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "hi")) || e.f.count("sendMessage") != sends ||
+		len(e.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("user outside d.Allowed was handled")
+	}
+}
+
+func TestTypedNoRefusalForStalePrompt(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", twoQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	tapOther(t, e, m0)
+	old := promptID(t, e, "abcdef", 0)
+	e.disp.Handle(context.Background(), telegram.Callback{ID: "x", FromID: testUser, ChatID: testChat,
+		MessageID: msgID(t, m0), HasMessage: true, Data: "hb:abcdef:0o0"})
+	flowWaiter(e.store, e.dir, e.log, r, ch).advance(context.Background())
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, old, "a\u202eb")) || e.f.count("sendMessage") != sends {
+		t.Error("refusal for a stale prompt")
+	}
+}
+
+func TestTypedNoRefusalAfterTypingMovedToSlack(t *testing.T) {
+	e := newEnv(t)
+	_, prompt := typedSetup(t, e, oneQ())
+	if err := e.store.Update(func(s *state.State) error {
+		r := s.Pending["abcdef"]
+		f := r.Flow.Clone()
+		f.TypingVia = state.ChannelSlack
+		r.Flow = &f
+		s.Pending["abcdef"] = r
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sends := e.f.count("sendMessage")
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "a\u202eb")) || e.f.count("sendMessage") != sends {
+		t.Error("refusal although typing moved to Slack")
+	}
+	if e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, "fine")) || len(e.pending(t, "abcdef").Flow.Answers) != 0 {
+		t.Error("accepted although typing moved to Slack")
+	}
+}
+
+func TestTypedLongAnswerEchoBounded(t *testing.T) {
+	e := newEnv(t)
+	m0, prompt := typedSetup(t, e, oneQ())
+	long := strings.Repeat("x", 2000)
+	if !e.disp.HandleText(context.Background(), textMsg(testUser, testChat, prompt, long)) {
+		t.Fatal("refused")
+	}
+	if p := e.pending(t, "abcdef"); p.Flow.Answers[0] != long {
+		t.Error("stored answer was shortened")
+	}
+	ed := e.f.editsOf(msgID(t, m0))
+	if len(ed) == 0 || strings.Contains(ed[len(ed)-1], strings.Repeat("x", 400)) || !strings.Contains(ed[len(ed)-1], "…") {
+		t.Errorf("edit not bounded: %d", len(ed))
+	}
+}
+
+func TestLeadDispatchesInUpdateOrder(t *testing.T) {
+	e := newEnv(t)
+	ch := e.flowChan("abcdef")
+	r := addFlow(t, e.store, "abcdef", oneQ(), time.Hour, ch)
+	m0 := postedOf(t, e.store, "abcdef", 0, "telegram")
+	tapOther(t, e, m0)
+	prompt := promptID(t, e, "abcdef", 0)
+	// One batch: the typed reply, then a tap on option A. The reply wins.
+	e.f.reply(testUser, testChat, prompt, "typed first")
+	e.f.tap(testUser, testChat, msgID(t, m0), "hb:abcdef:0o0")
+	out := runWait(flowWaiter(e.store, e.dir, e.log, r, ch), context.Background())
+	select {
+	case o := <-out:
+		if o.Flow == nil || o.Flow.Answers[0] != "typed first" {
+			t.Fatalf("outcome: %+v", o.Flow)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("wait did not end")
 	}
 }

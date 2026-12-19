@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
@@ -241,39 +242,69 @@ func TestQuestionListsFullOptionLabelsInBody(t *testing.T) {
 	if !strings.Contains(text, "1. "+long) || !strings.Contains(text, "2. B") || !strings.Contains(text, "Pick&lt;1&gt;?") {
 		t.Errorf("text: %s", text)
 	}
-	if len(tg.buttons(body)) != 2 {
-		t.Errorf("buttons: %v", tg.buttons(body))
+	if got := strings.Join(buttonSuffixes(tg, body), " "); got != "0o0 0o1 0x" {
+		t.Errorf("buttons: %v", got)
 	}
 }
 
-func TestQuestionWithAmbiguousOrCutTextGetsNoButtons(t *testing.T) {
+// A question whose labels would be ambiguous as buttons, or whose text would be
+// cut, is offered only "Other" (D17); one that does not fit a message at all
+// goes to the terminal.
+func TestQuestionWithAmbiguousOrCutTextGetsOnlyOther(t *testing.T) {
 	prefix := strings.Repeat("a", 50)
-	for _, tc := range []struct{ name, in string }{
-		{"truncated labels collide", `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `1"},{"label":"` + prefix + `2"}]}]}`},
-		{"truncated label equals a short one", `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `"},{"label":"` + strings.Repeat("a", 39) + `…"}]}]}`},
-		{"question text too long", `{"questions":[{"question":` + jsonStr(strings.Repeat("q", 1001)) + `,"options":[{"label":"x"},{"label":"y"}]}]}`},
-		{"options do not fit one message", `{"questions":[{"question":"Q?","options":[` + strings.TrimSuffix(strings.Repeat(`{"label":"`+strings.Repeat("z", 300)+`"},`, 14), ",") + `]}]}`},
+	for _, tc := range []struct{ name, in, want string }{
+		{"truncated labels collide", `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `1"},{"label":"` + prefix + `2"}]}]}`, "1. " + prefix + "1"},
+		{"truncated label equals a short one", `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `"},{"label":"` + strings.Repeat("a", 39) + `…"}]}]}`, "2. " + strings.Repeat("a", 39) + "…"},
+		{"question text too long", `{"questions":[{"question":` + jsonStr(strings.Repeat("q", 1001)) + `,"options":[{"label":"x"},{"label":"y"}]}]}`, "(question cut — full text in the terminal)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup(t, repliesOn)
 			tg := newReplyTG(t)
 			fastReplies(t)
-			code, out := respondRun(t, permReq("AskUserQuestion", tc.in))
-			if code != 0 || out != "" {
-				t.Fatalf("code=%d out=%q", code, out)
-			}
+			done := make(chan string, 1)
+			go func() { _, out := respondRun(t, permReq("AskUserQuestion", tc.in)); done <- out }()
+			tg.waitSent(t, 1)
 			body := sentBody(t, tg)
-			if _, has := body["reply_markup"]; has {
-				t.Error("buttons offered")
+			if got := buttonSuffixes(tg, body); len(got) != 1 || got[0] != "0x" {
+				t.Errorf("buttons: %v", got)
 			}
-			if !strings.Contains(body["text"].(string), "Answer in the terminal") {
+			if !strings.Contains(body["text"].(string), tc.want) {
 				t.Errorf("text: %s", body["text"])
 			}
-			if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {
-				t.Errorf("pending: %+v", st.Pending)
+			hook(t, "tool-done", `{"session_id":"sess-1","hook_event_name":"PostToolUse","tool_name":"AskUserQuestion","tool_input":{},"tool_response":{}}`)
+			select {
+			case out := <-done:
+				if out != "" {
+					t.Errorf("printed %q", out)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("respond did not end")
+			}
+			if e := tg.editTexts(); len(e) != 1 || !strings.Contains(e[0], "Answered in terminal") {
+				t.Errorf("edits: %v", e)
 			}
 		})
 	}
+	t.Run("options do not fit one message", func(t *testing.T) {
+		setup(t, repliesOn)
+		tg := newReplyTG(t)
+		fastReplies(t)
+		in := `{"questions":[{"question":"Q?","options":[` + strings.TrimSuffix(strings.Repeat(`{"label":"`+strings.Repeat("z", 300)+`"},`, 14), ",") + `]}]}`
+		code, out := respondRun(t, permReq("AskUserQuestion", in))
+		if code != 0 || out != "" {
+			t.Fatalf("code=%d out=%q", code, out)
+		}
+		body := sentBody(t, tg)
+		if _, has := body["reply_markup"]; has {
+			t.Error("buttons offered")
+		}
+		if !strings.Contains(body["text"].(string), "Answer in the terminal") {
+			t.Errorf("text: %s", body["text"])
+		}
+		if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {
+			t.Errorf("pending: %+v", st.Pending)
+		}
+	})
 }
 
 func TestQuestionTruncatedButDistinctLabelsStillAnswerable(t *testing.T) {

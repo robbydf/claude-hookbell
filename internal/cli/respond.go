@@ -7,10 +7,8 @@ import (
 	"fmt"
 	"io"
 	"os/signal"
-	"strconv"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/telegram"
@@ -21,6 +19,7 @@ import (
 	"github.com/robbydf/claude-hookbell/internal/install"
 	"github.com/robbydf/claude-hookbell/internal/logx"
 	"github.com/robbydf/claude-hookbell/internal/reply"
+	"github.com/robbydf/claude-hookbell/internal/reply/qflow"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
 
@@ -234,6 +233,36 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		return nil
 	}
 
+	// A question is answered one step at a time on every reply channel above
+	// content level minimal (a flow); the others, and a question that cannot
+	// be shown, get the plain "answer in the terminal" message.
+	var tgCh *reply.TelegramChannel
+	var slCh *reply.SlackChannel
+	if tg != nil {
+		tgCh = &reply.TelegramChannel{Store: st, TG: tg, Log: log, ReqID: id, Level: levelOf(cfg, "telegram"),
+			Disp: &reply.Dispatcher{Store: st, TG: tg, ChatID: chatID, Allowed: cfg.AllowedTelegramUsers(), Log: log}}
+	}
+	if sl != nil {
+		slCh = sl.flowChannel(log, cfg, id, levelOf(cfg, "slack"))
+	}
+	var flow *qflow.Flow
+	if kind == event.KindQuestion {
+		// Other is never offered at minimal, so no scopes are needed there.
+		if slCh != nil && slCh.Level != channel.LevelMinimal {
+			sl.probeScopes(sctx, cfg.General.HTTPTimeout.D(), log)
+		}
+		flow = questionFlow(in, tgCh, slCh)
+	}
+
+	// A channel that could not show every step as sent would drop the answers
+	// given so far at the later step, so it takes no part in the flow.
+	tgFlow := flow != nil && tgCh != nil && tgCh.Level != channel.LevelMinimal && flowFits(tgCh, a, *flow)
+	slFlow := flow != nil && slCh != nil && slCh.Level != channel.LevelMinimal && flowFits(slCh, a, *flow)
+	if flow != nil && tgCh != nil && tgCh.Level != channel.LevelMinimal && !tgFlow ||
+		flow != nil && slCh != nil && slCh.Level != channel.LevelMinimal && !slFlow {
+		log.Info("a question step does not fit; sending the plain alert there")
+	}
+
 	// The interactive messages go out concurrently.
 	var tgSent, slSent replySent
 	var sendWG sync.WaitGroup
@@ -247,6 +276,12 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 					tgSent = replySent{err: errors.New("panic")}
 				}
 			}()
+			if tgFlow {
+				var tooLong bool
+				if tgSent, tooLong = postStep0(sctx, cfg, log, tgCh, a, *flow); !tooLong {
+					return
+				}
+			}
 			tgSent = sendTelegramReply(sctx, cfg, log, tg, a, in, kind, id)
 		}()
 	}
@@ -260,6 +295,12 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 					slSent = replySent{err: errors.New("panic")}
 				}
 			}()
+			if slFlow {
+				var tooLong bool
+				if slSent, tooLong = postStep0(sctx, cfg, log, slCh, a, *flow); !tooLong {
+					return
+				}
+			}
 			slSent = sl.send(sctx, cfg, log, a, in, kind, id)
 		}()
 	}
@@ -277,7 +318,24 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		InputHash: reply.InputHash(in.ToolInput), Created: now, Expires: respondExpires(cfg, hookStart, now),
 	}
 	var channels []reply.Channel
-	if tgSent.waiting() {
+	if flow != nil {
+		f := flow.Clone()
+		if tgSent.posted != nil {
+			f.Posted = append(f.Posted, *tgSent.posted)
+			req.AllowedUsers, req.AuthChatID = cfg.AllowedTelegramUsers(), chatID
+			channels = append(channels, tgCh)
+		}
+		if slSent.posted != nil {
+			f.Posted = append(f.Posted, *slSent.posted)
+			// Only the authorization: Channel and TS stay empty so the legacy
+			// (pre-flow) tap path, of this or an older binary, never matches.
+			req.Slack = &state.SlackMessage{AuthChannel: cfg.Channels.Slack.Channel, AllowedUsers: cfg.AllowedSlackUsers()}
+			channels = append(channels, slCh)
+		}
+		if len(channels) > 0 {
+			req.Flow = &f
+		}
+	} else if tgSent.waiting() {
 		req.ChatID, req.MessageID, req.Text = tgSent.ref.ChatID, tgSent.ref.MessageID, tgSent.text
 		req.AllowedUsers, req.AuthChatID = cfg.AllowedTelegramUsers(), chatID
 		req.Options = tgSent.options
@@ -286,7 +344,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 			Disp: &reply.Dispatcher{Store: st, TG: tg, ChatID: chatID, Allowed: cfg.AllowedTelegramUsers(), Log: log},
 		})
 	}
-	if slSent.waiting() {
+	if flow == nil && slSent.waiting() {
 		req.Slack = &state.SlackMessage{Channel: slSent.ref.ChatID, TS: slSent.ref.MessageID,
 			Blocks: slSent.blocks, Fallback: slSent.text, AuthChannel: cfg.Channels.Slack.Channel,
 			AllowedUsers: cfg.AllowedSlackUsers()}
@@ -329,13 +387,23 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 		return nil
 	}
 
-	w := &reply.Waiter{ID: id, Expires: req.Expires, Channels: channels, Store: st, LockDir: st.Path(), Log: log, Timing: replyTiming}
+	w := &reply.Waiter{ID: id, Expires: req.Expires, Channels: channels, Store: st, LockDir: st.Path(), Log: log, Timing: replyTiming,
+		FlowMode: req.Flow != nil, Alert: a}
 	out := w.Wait(ctx)
 	log.Debug("reply wait ended", "id", id, "resolved", out.Resolved)
 	if out.Resolved != state.ResolvedPhone || out.Answer == nil {
 		return nil
 	}
-	dec, err := reply.Decision(kind, in.ToolInput, out.Answer.Choice)
+	var dec []byte
+	if req.Flow != nil {
+		// Built only from the flow as settled in state, never from req.
+		if out.Answer.Choice != reply.ChoiceComplete || out.Flow == nil {
+			return nil
+		}
+		dec, err = reply.DecisionAnswers(in.ToolInput, *out.Flow)
+	} else {
+		dec, err = reply.Decision(kind, in.ToolInput, out.Answer.Choice)
+	}
 	if err != nil {
 		log.Error("build decision", "id", id, "err", err)
 		return nil
@@ -344,8 +412,71 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 	return dec
 }
 
+// levelOf is a channel's configured content level (minimal when unreadable).
+func levelOf(cfg config.Config, name string) channel.Level {
+	lvl, err := channel.ParseLevel(cfg.LevelFor(name))
+	if err != nil {
+		return channel.LevelMinimal
+	}
+	return lvl
+}
+
+// questionFlow builds the question flow of an AskUserQuestion request for the
+// reply channels above content level minimal, or returns nil when there is
+// none or a question cannot be shown on them (D17): the call then goes to the
+// terminal.
+func questionFlow(in event.HookInput, tgCh *reply.TelegramChannel, slCh *reply.SlackChannel) *qflow.Flow {
+	f, ok := reply.FlowOf(in.ToolInput)
+	if !ok {
+		return nil
+	}
+	otherOK, some := false, false
+	maxLabel := reply.SlackMaxLabel
+	if tgCh != nil && tgCh.Level != channel.LevelMinimal {
+		some, otherOK = true, otherOK || tgCh.OtherOK()
+		maxLabel = min(maxLabel, reply.TelegramMaxLabel)
+	}
+	if slCh != nil && slCh.Level != channel.LevelMinimal {
+		some, otherOK = true, otherOK || slCh.OtherOK()
+	}
+	if !some || !qflow.MarkFit(&f, channel.MessageLimit, maxLabel, otherOK) {
+		return nil
+	}
+	return &f
+}
+
+// flowFits reports whether every step of f fits ch as it would be sent.
+func flowFits(ch reply.Channel, a event.Alert, f qflow.Flow) bool {
+	for i := range f.Questions {
+		if !ch.Fits(a, f, i) {
+			return false
+		}
+	}
+	return true
+}
+
+// postStep0 posts the first question of a flow. tooLong reports a step that
+// does not fit the channel's limits: the caller then sends the plain message.
+func postStep0(ctx context.Context, cfg config.Config, log *logx.Logger, ch reply.Channel, a event.Alert, f qflow.Flow) (sent replySent, tooLong bool) {
+	pctx, cancel := context.WithTimeout(ctx, cfg.General.HTTPTimeout.D())
+	defer cancel()
+	m, err := ch.Post(pctx, a, f, 0)
+	if err != nil {
+		if errors.Is(err, telegram.ErrTooLong) || telegram.IsTooLong(err) || slackRejected(err) {
+			log.Info("question does not fit; sending the plain alert", "channel", ch.Name())
+			return replySent{}, true
+		}
+		log.Error("send failed", "channel", ch.Name(), "kind", string(event.KindQuestion), "err", err)
+		return replySent{err: err}, false
+	}
+	m.Step, m.Channel = 0, ch.Name()
+	return replySent{ref: channel.MessageRef{Channel: m.Channel, ChatID: m.ChatID, MessageID: m.MessageID},
+		posted: &m, interactive: true, sent: true}, false
+}
+
 // replySent is the outcome of sending a request's message to one channel.
 type replySent struct {
+	posted      *qflow.PostedMsg // the first step of a question flow
 	ref         channel.MessageRef
 	text        string          // the sent text (Telegram HTML) or fallback text (Slack)
 	blocks      json.RawMessage // Slack only
@@ -398,17 +529,14 @@ func footerNeedFull(channelName string) string {
 	return `Set content_level = "full" for ` + channelName + ` to approve from your phone`
 }
 
-// maxButtonLabel is how many runes of an option label fit on its button.
-const maxButtonLabel = 40
-
 // telegramMessage prepares how a request is sent. primary is tried first;
 // fallback is used when primary turns out not to fit one message untruncated.
 //
 // Permissions and plans offer Allow/Approve only at content level full and
 // only when the whole command, plan or tool input is shown without cutting;
 // otherwise the only button is the safe one (Deny / Keep planning). Questions
-// get buttons only when exactly one single-select question can be shown whole
-// and the buttons cannot be confused with each other.
+// go out as a flow (questionFlow, reply.Channel.Post); here they only get the
+// "answer in the terminal" message.
 func telegramMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl channel.Level, id string) (primary, fallback replyPlan) {
 	data := func(choice string) string { return reply.CallbackData(id, choice) }
 	switch kind {
@@ -444,44 +572,10 @@ func telegramMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl cha
 		}, true}, fallback
 	}
 
+	// Questions are sent as a flow (see questionFlow); this is the message
+	// for a question that cannot be answered here.
 	terminal := replyPlan{a, telegram.SendOptions{Footer: footerTerminal}, false}
-	q, ok := reply.SingleQuestion(in.ToolInput)
-	if !ok || lvl == channel.LevelMinimal {
-		return terminal, terminal
-	}
-	text := channel.Sanitize(q.Text)
-	if utf8.RuneCountInString(text) > channel.MessageLimit {
-		return terminal, terminal
-	}
-	labels := make([]string, len(q.Options))
-	btns := make([]string, len(q.Options))
-	cut := make([]bool, len(q.Options))
-	for i, l := range q.Options {
-		labels[i] = channel.Sanitize(l)
-		if labels[i] == "" {
-			return terminal, terminal
-		}
-		btns[i] = channel.Truncate(labels[i], maxButtonLabel)
-		cut[i] = utf8.RuneCountInString(labels[i]) > maxButtonLabel
-	}
-	for i := range btns {
-		for j := range btns {
-			if i != j && (cut[i] || cut[j]) && btns[i] == btns[j] {
-				return terminal, terminal // buttons that look the same cannot be told apart
-			}
-		}
-	}
-	// The question itself is the message; the buttons are its options, which
-	// are also listed in full in the body.
-	qa := a
-	qa.Message, qa.Preview = text, ""
-	var kb [][]telegram.Button
-	lines := []string{"", "Options:"}
-	for i := range labels {
-		kb = append(kb, []telegram.Button{{Text: btns[i], Data: data("o" + strconv.Itoa(i))}})
-		lines = append(lines, strconv.Itoa(i+1)+". "+labels[i])
-	}
-	return replyPlan{qa, telegram.SendOptions{Keyboard: kb, Lines: lines, Strict: true}, true}, terminal
+	return terminal, terminal
 }
 
 // replyStore opens the state directory for replies, or returns nil (and logs

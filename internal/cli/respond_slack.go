@@ -5,8 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
-	"unicode/utf8"
+	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/channel/slack"
@@ -56,6 +55,33 @@ func (s *slackReply) channel(log *logx.Logger, m *state.SlackMessage, cfg config
 		Sock: s.sock, Log: log, Channel: m.Channel, TS: m.TS, Fallback: m.Fallback, Blocks: m.Blocks,
 		Disp: &reply.SlackDispatcher{Store: s.store, API: s.api, Channel: cfg.Channels.Slack.Channel,
 			Allowed: cfg.AllowedSlackUsers(), Log: log},
+	}
+}
+
+// flowChannel builds the reply.Channel that posts a question flow's steps for
+// request id.
+func (s *slackReply) flowChannel(log *logx.Logger, cfg config.Config, id string, lvl channel.Level) *reply.SlackChannel {
+	return &reply.SlackChannel{
+		Sock: s.sock, Log: log, Bot: s.bot, ReqID: id, Level: lvl,
+		Disp: &reply.SlackDispatcher{Store: s.store, API: s.api, Channel: cfg.Channels.Slack.Channel,
+			Allowed: cfg.AllowedSlackUsers(), Log: log},
+	}
+}
+
+// probeScopes learns the bot's granted scopes (the X-OAuth-Scopes header of an
+// auth.test call) unless they are known already, so SlackChannel.OtherOK can
+// tell whether typed answers work. On error the scopes stay unknown and Other
+// is not offered on Slack.
+func (s *slackReply) probeScopes(ctx context.Context, timeout time.Duration, log *logx.Logger) {
+	// Only a guard: every respond process builds a new api, so the scopes are
+	// never known here in practice.
+	if _, known := s.api.Scopes(); known {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if _, _, err := s.api.AuthTest(pctx); err != nil {
+		log.Error("slack scope probe failed; typed answers are not offered on slack", "err", err)
 	}
 }
 
@@ -115,15 +141,11 @@ func slackRejected(err error) bool {
 	return false
 }
 
-// maxSlackButtonLabel is Slack's limit on a button label.
-const maxSlackButtonLabel = slack.ButtonLimit
-
 // slackMessage prepares how a request is sent to Slack, with the same policy
 // as telegramMessage: Allow and Approve only at content level full and only
 // when the whole command, plan or tool input is shown without cutting;
-// otherwise the only button is the safe one. Questions get buttons only when
-// exactly one single-select question can be shown whole and the buttons
-// cannot be confused with each other.
+// otherwise the only button is the safe one. Questions go out as a flow;
+// here they only get the "answer in the terminal" message.
 func slackMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl channel.Level, id string) (primary, fallback slackPlan) {
 	data := func(choice string) string { return reply.CallbackData(id, choice) }
 	switch kind {
@@ -160,40 +182,8 @@ func slackMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl channe
 		}, true}, fallback
 	}
 
+	// Questions are sent as a flow (see questionFlow); this is the message
+	// for a question that cannot be answered here.
 	terminal := slackPlan{a, slack.SendOptions{Footer: footerTerminal}, false}
-	q, ok := reply.SingleQuestion(in.ToolInput)
-	if !ok || lvl == channel.LevelMinimal {
-		return terminal, terminal
-	}
-	text := channel.Sanitize(q.Text)
-	if utf8.RuneCountInString(text) > channel.MessageLimit {
-		return terminal, terminal
-	}
-	labels := make([]string, len(q.Options))
-	btns := make([]string, len(q.Options))
-	cut := make([]bool, len(q.Options))
-	for i, l := range q.Options {
-		labels[i] = channel.Sanitize(l)
-		if labels[i] == "" {
-			return terminal, terminal
-		}
-		btns[i] = channel.Truncate(labels[i], maxSlackButtonLabel)
-		cut[i] = utf8.RuneCountInString(labels[i]) > maxSlackButtonLabel
-	}
-	for i := range btns {
-		for j := range btns {
-			if i != j && (cut[i] || cut[j]) && btns[i] == btns[j] {
-				return terminal, terminal // buttons that look the same cannot be told apart
-			}
-		}
-	}
-	qa := a
-	qa.Message, qa.Preview = text, ""
-	var kb []slack.Button
-	lines := []string{"Options:"}
-	for i := range labels {
-		kb = append(kb, slack.Button{Text: btns[i], ID: data("o" + strconv.Itoa(i))})
-		lines = append(lines, strconv.Itoa(i+1)+". "+labels[i])
-	}
-	return slackPlan{qa, slack.SendOptions{Buttons: kb, Lines: lines, Strict: true}, true}, terminal
+	return terminal, terminal
 }

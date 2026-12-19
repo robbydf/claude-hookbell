@@ -28,6 +28,9 @@ const (
 	ackTimeout = 2500 * time.Millisecond
 	// maxHandlers bounds the taps being processed at once.
 	maxHandlers = 32
+	// maxReplyHandlers bounds the thread replies being processed at once, so
+	// thread chatter cannot crowd out taps.
+	maxReplyHandlers = 8
 )
 
 // ValidateSocketURL checks the URL apps.connections.open returned before
@@ -131,6 +134,87 @@ func parseTap(raw json.RawMessage) (Tap, bool) {
 		ActionID: p.Actions[0].ActionID, Value: p.Actions[0].Value}, true
 }
 
+// ThreadReply is a message posted in a thread, delivered over Socket Mode.
+// Text is decoded from Slack's wire format (see decodeText).
+type ThreadReply struct {
+	UserID, ChannelID, ThreadTS, TS, Text string
+}
+
+type messageEvent struct {
+	Event struct {
+		Type     string `json:"type"`
+		User     string `json:"user"`
+		Channel  string `json:"channel"`
+		Text     string `json:"text"`
+		TS       string `json:"ts"`
+		ThreadTS string `json:"thread_ts"`
+		Subtype  string `json:"subtype"`
+		BotID    string `json:"bot_id"`
+	} `json:"event"`
+}
+
+// parseThreadReply extracts a human thread message from an events_api
+// payload; ok is false for anything else (other events, bot messages, edits
+// and other subtypes, messages outside a thread).
+func parseThreadReply(raw json.RawMessage) (ThreadReply, bool) {
+	var p messageEvent
+	if json.Unmarshal(raw, &p) != nil {
+		return ThreadReply{}, false
+	}
+	e := p.Event
+	if e.Type != "message" || (e.Subtype != "" && e.Subtype != "thread_broadcast") || e.BotID != "" || e.ThreadTS == "" {
+		return ThreadReply{}, false
+	}
+	return ThreadReply{UserID: e.User, ChannelID: e.Channel, ThreadTS: e.ThreadTS, TS: e.TS, Text: decodeText(e.Text)}, true
+}
+
+// decodeText undoes Slack's wire encoding of untrusted message text and
+// nothing more: &amp; &lt; &gt; are unescaped, <@U…> becomes @U…, <url|label>
+// becomes label and <url> becomes url. Any other <...> token is kept as is.
+func decodeText(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '<':
+			if end := strings.IndexByte(s[i:], '>'); end > 0 {
+				if rep, ok := decodeToken(s[i+1 : i+end]); ok {
+					b.WriteString(rep)
+					i += end + 1
+					continue
+				}
+			}
+		case '&':
+			for _, e := range [...][2]string{{"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}} {
+				if strings.HasPrefix(s[i:], e[0]) {
+					b.WriteString(e[1])
+					i += len(e[0])
+					goto next
+				}
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	next:
+	}
+	return b.String()
+}
+
+var entityDecoder = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
+
+func decodeToken(inner string) (string, bool) {
+	target, label, hasLabel := strings.Cut(inner, "|")
+	switch {
+	case strings.HasPrefix(target, "@U") || strings.HasPrefix(target, "@W"):
+		return target, true
+	case strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "mailto:"):
+		if hasLabel && label != "" {
+			return entityDecoder.Replace(label), true
+		}
+		return entityDecoder.Replace(target), true
+	}
+	return "", false
+}
+
 // Socket keeps a Socket Mode connection open and delivers button presses.
 type Socket struct {
 	API  *API         // authenticated with the app-level token
@@ -142,6 +226,9 @@ type Socket struct {
 	HelloTimeout time.Duration // wait for the hello message (default 15s)
 	PingEvery    time.Duration // keep-alive ping interval (default 30s; 0 = default)
 	PingTimeout  time.Duration // default 10s
+	// OnReply, when set, receives each human message posted in a thread
+	// (events_api message events). It runs concurrently, like the tap handler.
+	OnReply func(ctx context.Context, r ThreadReply)
 	// OnConnect, when set, is called after each hello (tests).
 	OnConnect func()
 }
@@ -165,9 +252,10 @@ func (s *Socket) Run(ctx context.Context, handle func(ctx context.Context, t Tap
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	sem := make(chan struct{}, maxHandlers)
+	rsem := make(chan struct{}, maxReplyHandlers)
 	delay := minB
 	for ctx.Err() == nil {
-		hello, wait, err := s.session(ctx, &wg, sem, handle)
+		hello, wait, err := s.session(ctx, &wg, sem, rsem, handle)
 		if ctx.Err() != nil {
 			return
 		}
@@ -211,7 +299,7 @@ func cleanSocketErr(err error, secrets ...string) string {
 // session opens one connection and serves it until it ends. hello reports
 // whether the connection was established; wait overrides the reconnect delay
 // (a requested refresh reconnects at once).
-func (s *Socket) session(ctx context.Context, wg *sync.WaitGroup, sem chan struct{}, handle func(context.Context, Tap)) (hello bool, wait time.Duration, err error) {
+func (s *Socket) session(ctx context.Context, wg *sync.WaitGroup, sem, rsem chan struct{}, handle func(context.Context, Tap)) (hello bool, wait time.Duration, err error) {
 	_, _, helloTO, pingEvery, pingTO := s.durations()
 	octx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	wsURL, err := s.API.OpenConnection(octx)
@@ -314,21 +402,36 @@ func (s *Socket) session(ctx context.Context, wg *sync.WaitGroup, sem chan struc
 				continue
 			}
 			tap.Retry = env.RetryAttempt > 0
-			select {
-			case sem <- struct{}{}:
-			default:
-				s.Log.Error("slack socket: too many taps in flight; dropping one", "user", tap.UserID)
+			s.dispatch(wg, sem, "handling a tap", "slack socket: too many taps in flight; dropping one", tap.UserID, func() { handle(ctx, tap) })
+		case "events_api":
+			if env.RetryAttempt > 0 || s.OnReply == nil {
 				continue
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer func() { <-sem }()
-				defer s.recoverLog("handling a tap")
-				handle(ctx, tap)
-			}()
+			rep, ok := parseThreadReply(env.Payload)
+			if !ok {
+				continue
+			}
+			s.dispatch(wg, rsem, "handling a thread reply", "slack socket: too many thread replies in flight; dropping one", rep.UserID, func() { s.OnReply(ctx, rep) })
 		}
 	}
+}
+
+// dispatch runs f in a bounded goroutine, dropping it when maxHandlers are
+// already busy.
+func (s *Socket) dispatch(wg *sync.WaitGroup, sem chan struct{}, what, dropMsg, user string, f func()) {
+	select {
+	case sem <- struct{}{}:
+	default:
+		s.Log.Error(dropMsg, "user", user)
+		return
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() { <-sem }()
+		defer s.recoverLog(what)
+		f()
+	}()
 }
 
 // recoverLog is deferred at the top of every goroutine: a panic is logged and

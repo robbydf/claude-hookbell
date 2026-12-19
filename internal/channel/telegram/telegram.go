@@ -173,9 +173,9 @@ type SendOptions struct {
 	Strict bool     // fail with ErrTooLong rather than shrink the header fields
 }
 
-// SendWith is Send with an optional inline keyboard and footer line. It also
-// returns the exact HTML text that was sent, so the message can be edited later.
-func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Level, o SendOptions) (channel.MessageRef, string, error) {
+// Build renders the message of an alert exactly as SendWith would send it,
+// without any network access. It returns ErrTooLong where SendWith would.
+func Build(a event.Alert, lvl channel.Level, o SendOptions) (string, error) {
 	r := channel.Fields(a, lvl)
 	strict := o.Strict || o.Review != nil || len(o.Lines) > 0
 	if o.Review != nil {
@@ -215,7 +215,17 @@ func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Leve
 		}
 	}
 	if strict && Len(text) > textLimit {
-		return channel.MessageRef{}, "", ErrTooLong
+		return "", ErrTooLong
+	}
+	return text, nil
+}
+
+// SendWith is Send with an optional inline keyboard and footer line. It also
+// returns the exact HTML text that was sent, so the message can be edited later.
+func (n *Notifier) SendWith(ctx context.Context, a event.Alert, lvl channel.Level, o SendOptions) (channel.MessageRef, string, error) {
+	text, err := Build(a, lvl, o)
+	if err != nil {
+		return channel.MessageRef{}, "", err
 	}
 	payload := map[string]any{
 		"chat_id":                  n.chatID,

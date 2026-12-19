@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/fsutil"
+	"github.com/robbydf/claude-hookbell/internal/reply/qflow"
 )
 
 // MaxAge is how long entries are kept before Prune removes them.
@@ -156,6 +157,9 @@ type PendingRequest struct {
 	// Slack is the request's Slack message; nil when it was not sent there.
 	// The Telegram fields above are empty when it was not sent to Telegram.
 	Slack *SlackMessage `json:"slack,omitempty"`
+
+	// Flow is the AskUserQuestion flow of this request, when it has one.
+	Flow *qflow.Flow `json:"flow,omitempty"`
 }
 
 // DropText forgets the stored message bodies, which are kept only while a tap
@@ -165,10 +169,25 @@ func (r *PendingRequest) DropText() {
 	if r.Slack != nil {
 		r.Slack.Blocks, r.Slack.Fallback = nil, ""
 	}
+	if r.Flow != nil {
+		// Copy first: a flow read from state may share its slice with a clone.
+		posted := slices.Clone(r.Flow.Posted)
+		for i := range posted {
+			posted[i].Text, posted[i].Blocks = "", nil
+		}
+		r.Flow.Posted = posted
+	}
 }
 
 // HasText reports whether any message body is still stored.
 func (r PendingRequest) HasText() bool {
+	if r.Flow != nil {
+		for _, p := range r.Flow.Posted {
+			if p.Text != "" || len(p.Blocks) > 0 {
+				return true
+			}
+		}
+	}
 	return r.Text != "" || (r.Slack != nil && (len(r.Slack.Blocks) > 0 || r.Slack.Fallback != ""))
 }
 

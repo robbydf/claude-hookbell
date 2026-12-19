@@ -20,6 +20,7 @@ import (
 
 	"github.com/robbydf/claude-hookbell/internal/channel"
 	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/reply/qflow"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
 
@@ -33,6 +34,9 @@ const (
 const (
 	ChoiceAllow = "a" // allow a tool / approve a plan
 	ChoiceDeny  = "d" // deny a tool / keep planning
+
+	// ChoiceComplete is the Answer.Choice written when a question flow completes.
+	ChoiceComplete = "q"
 )
 
 // MaxOptions caps the question options offered as buttons.
@@ -147,7 +151,10 @@ func ValidChoice(kind, choice string) bool {
 	case event.KindPermission, event.KindPlan:
 		return choice == ChoiceAllow || choice == ChoiceDeny
 	case event.KindQuestion:
-		_, ok := OptionIndex(choice)
+		if _, ok := OptionIndex(choice); ok {
+			return true
+		}
+		_, ok := qflow.DecodeChoice(choice)
 		return ok
 	}
 	return false
@@ -297,40 +304,91 @@ func reviewPlan(input json.RawMessage) Review {
 	return rv
 }
 
-// Question is the single, single-select question hookbell can answer.
-type Question struct {
-	Text    string
-	Options []string // labels
-}
+// maxFlowQuestions is the most questions AskUserQuestion allows.
+const maxFlowQuestions = 4
 
-// SingleQuestion extracts the question of an AskUserQuestion tool_input. It
-// reports false unless there is exactly one question, it is not multi-select
-// and it has between 1 and MaxOptions options.
-func SingleQuestion(raw json.RawMessage) (Question, bool) {
+// FlowOf extracts a question flow from an AskUserQuestion tool_input. It
+// reports false unless there are 1 to 4 questions with distinct non-empty
+// texts (they key the answers map), each with 1 to MaxOptions options that all
+// have a label.
+func FlowOf(raw json.RawMessage) (qflow.Flow, bool) {
 	var ti struct {
 		Questions []struct {
 			Question    string `json:"question"`
+			Header      string `json:"header"`
 			MultiSelect bool   `json:"multiSelect"`
 			Options     []struct {
-				Label string `json:"label"`
+				Label       string `json:"label"`
+				Description string `json:"description"`
 			} `json:"options"`
 		} `json:"questions"`
 	}
-	if json.Unmarshal(raw, &ti) != nil || len(ti.Questions) != 1 {
-		return Question{}, false
+	if json.Unmarshal(raw, &ti) != nil || len(ti.Questions) == 0 || len(ti.Questions) > maxFlowQuestions {
+		return qflow.Flow{}, false
 	}
-	q := ti.Questions[0]
-	if q.MultiSelect || q.Question == "" || len(q.Options) == 0 || len(q.Options) > MaxOptions {
-		return Question{}, false
-	}
-	out := Question{Text: q.Question}
-	for _, o := range q.Options {
-		if o.Label == "" {
-			return Question{}, false
+	var f qflow.Flow
+	seen := map[string]bool{}
+	for _, q := range ti.Questions {
+		if q.Question == "" || seen[q.Question] || len(q.Options) == 0 || len(q.Options) > MaxOptions {
+			return qflow.Flow{}, false
 		}
-		out.Options = append(out.Options, o.Label)
+		seen[q.Question] = true
+		out := qflow.Question{Text: q.Question, Header: q.Header, Multi: q.MultiSelect}
+		for _, o := range q.Options {
+			if o.Label == "" {
+				return qflow.Flow{}, false
+			}
+			out.Labels = append(out.Labels, o.Label)
+			out.Descs = append(out.Descs, o.Description)
+		}
+		f.Questions = append(f.Questions, out)
 	}
-	return out, true
+	return f, true
+}
+
+// sameQuestions reports whether f was built from input: the same question
+// texts in the same order.
+func sameQuestions(input json.RawMessage, f qflow.Flow) bool {
+	in, ok := FlowOf(input)
+	if !ok || len(in.Questions) != len(f.Questions) {
+		return false
+	}
+	for i := range in.Questions {
+		if in.Questions[i].Text != f.Questions[i].Text {
+			return false
+		}
+	}
+	return true
+}
+
+// DecisionAnswers renders the PermissionRequest hook output that answers every
+// question of a completed flow. It returns an error, and nil bytes, unless the
+// flow is complete.
+func DecisionAnswers(input json.RawMessage, f qflow.Flow) ([]byte, error) {
+	if !f.Complete() {
+		return nil, errors.New("question flow is not complete")
+	}
+	if !sameQuestions(input, f) {
+		return nil, errors.New("question flow does not match the tool input")
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(input, &m); err != nil {
+		return nil, err
+	}
+	answers := make(map[string]string, len(f.Questions))
+	for i, q := range f.Questions {
+		answers[q.Text] = f.Answers[i]
+	}
+	raw, err := json.Marshal(answers)
+	if err != nil {
+		return nil, err
+	}
+	m["answers"] = raw
+	merged, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	return marshalDecision(decision{Behavior: "allow", UpdatedInput: merged})
 }
 
 type permissionUpdate struct {
@@ -376,16 +434,19 @@ func Decision(kind event.Kind, input json.RawMessage, choice string) ([]byte, er
 			return nil, fmt.Errorf("invalid plan choice %q", choice)
 		}
 	case event.KindQuestion:
-		q, ok := SingleQuestion(input)
+		// The legacy single-question answer ("o<n>"); question flows are
+		// answered with DecisionAnswers.
+		f, ok := FlowOf(input)
 		n, okc := OptionIndex(choice)
-		if !ok || !okc || n >= len(q.Options) {
+		if !ok || !okc || len(f.Questions) != 1 || f.Questions[0].Multi || n >= len(f.Questions[0].Labels) {
 			return nil, fmt.Errorf("invalid question choice %q", choice)
 		}
+		q := f.Questions[0]
 		var m map[string]json.RawMessage
 		if err := json.Unmarshal(input, &m); err != nil {
 			return nil, err
 		}
-		answers, _ := json.Marshal(map[string]string{q.Text: q.Options[n]})
+		answers, _ := json.Marshal(map[string]string{q.Text: q.Labels[n]})
 		m["answers"] = answers
 		merged, err := json.Marshal(m)
 		if err != nil {
@@ -395,6 +456,10 @@ func Decision(kind event.Kind, input json.RawMessage, choice string) ([]byte, er
 	default:
 		return nil, fmt.Errorf("unsupported kind %q", kind)
 	}
+	return marshalDecision(d)
+}
+
+func marshalDecision(d decision) ([]byte, error) {
 	out := struct {
 		Hook struct {
 			EventName string   `json:"hookEventName"`
@@ -410,6 +475,9 @@ func Decision(kind event.Kind, input json.RawMessage, choice string) ([]byte, er
 // answer (plain text; the caller escapes it).
 func ResultLine(kind, choice string, at time.Time) string {
 	hm := at.Format("15:04")
+	if choice == ChoiceComplete && event.Kind(kind) == event.KindQuestion {
+		return "✅ Answered from phone " + hm
+	}
 	switch event.Kind(kind) {
 	case event.KindPermission:
 		if choice == ChoiceAllow {
@@ -427,6 +495,9 @@ func ResultLine(kind, choice string, at time.Time) string {
 
 // Toast is the short popup shown to the user after a tap.
 func Toast(kind, choice string) string {
+	if choice == ChoiceComplete && event.Kind(kind) == event.KindQuestion {
+		return "✅ Sent"
+	}
 	switch event.Kind(kind) {
 	case event.KindPermission:
 		if choice == ChoiceAllow {

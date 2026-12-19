@@ -68,7 +68,8 @@ func TestRespondSurvivesPanicInOtherChannels(t *testing.T) {
 		panic("boom")
 	}
 	t.Cleanup(func() { sendOthers = old })
-	single := `{"questions":[{"question":"A?","options":[{"label":"x"}],"multiSelect":true}]}`
+	// Not answerable on the phone (repeated question text), so nothing waits.
+	single := `{"questions":[{"question":"A?","options":[{"label":"x"}]},{"question":"A?","options":[{"label":"x"}]}]}`
 	code, out := respondRun(t, permReq("AskUserQuestion", single))
 	if code != 0 || out != "" {
 		t.Fatalf("code=%d out=%q", code, out)

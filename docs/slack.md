@@ -24,7 +24,7 @@ Bot mode (recommended; the only Slack mode that supports [replies](replies.md#sl
      token_rotation_enabled: false
    ```
 
-   There are no event subscriptions. For phone replies use the manifest under [Slack replies](replies.md#slack-replies) instead.
+   There are no event subscriptions. For phone replies use the manifest under [Slack replies](replies.md#slack-replies) instead; it also adds the history scopes and events that typed "Other" answers need.
 2. Install the app to your workspace and copy the Bot User OAuth Token (`xoxb-...`). Your workspace may require admin approval for the app.
 3. Run `hookbell init`, choose Slack, paste the token. Then choose where alerts go:
    - **DM to yourself:** enter your Slack member ID (Profile, then "...", then "Copy member ID"). `init` opens the DM through `conversations.open`, which is why `im:write` is needed, and stores the resulting DM ID.

@@ -237,3 +237,26 @@ func Closing(blocks json.RawMessage, fallback, line string) (json.RawMessage, st
 	}
 	return out, fb
 }
+
+// WithButtons returns the blocks of a sent message with its buttons replaced
+// by btns (removed when btns is empty), keeping every other block.
+func WithButtons(blocks json.RawMessage, btns []Button) (json.RawMessage, error) {
+	var all []map[string]any
+	if err := json.Unmarshal(blocks, &all); err != nil {
+		return nil, err
+	}
+	var kept []map[string]any
+	for _, bl := range all {
+		if bl["type"] != "actions" {
+			kept = append(kept, bl)
+		}
+	}
+	if len(btns) > 0 {
+		ab, err := actions(btns)
+		if err != nil {
+			return nil, err
+		}
+		kept = append(kept, ab)
+	}
+	return json.Marshal(kept)
+}

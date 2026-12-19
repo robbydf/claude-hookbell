@@ -9,6 +9,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -160,17 +161,44 @@ func toolPreview(in HookInput) string {
 		var ti struct {
 			Questions []struct {
 				Question string `json:"question"`
+				Header   string `json:"header"`
+				Options  []struct {
+					Label string `json:"label"`
+				} `json:"options"`
 			} `json:"questions"`
 		}
 		if json.Unmarshal(in.ToolInput, &ti) == nil {
-			qs := make([]string, 0, len(ti.Questions))
+			// Each question is one block: "[<header>: ]<question>", then an
+			// options line "   <label> · <label>" when it has options.
+			blocks := make([]string, 0, len(ti.Questions))
 			for _, q := range ti.Questions {
-				if q.Question != "" {
-					qs = append(qs, q.Question)
+				text, header := strings.TrimSpace(q.Question), strings.TrimSpace(q.Header)
+				if text == "" {
+					continue
 				}
+				block := text
+				if header != "" {
+					block = header + ": " + block
+				}
+				labels := make([]string, 0, len(q.Options))
+				for _, o := range q.Options {
+					if l := strings.TrimSpace(o.Label); l != "" {
+						labels = append(labels, l)
+					}
+				}
+				if len(labels) > 0 {
+					block += "\n   " + strings.Join(labels, " · ")
+				}
+				blocks = append(blocks, block)
 			}
-			if len(qs) > 0 {
-				return strings.Join(qs, " / ")
+			if len(blocks) == 1 {
+				return blocks[0]
+			}
+			if len(blocks) > 1 {
+				for i := range blocks {
+					blocks[i] = strconv.Itoa(i+1) + ". " + blocks[i]
+				}
+				return strings.Join(blocks, "\n")
 			}
 			// No question text in a shape we know: fall through to the raw
 			// input so the alert still shows what was asked.

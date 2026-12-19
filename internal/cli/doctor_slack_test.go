@@ -49,7 +49,9 @@ func TestDoctorSlackReplies(t *testing.T) {
 		{name: "only invalid allowed users", env: with("HOOKBELL_SLACK_ALLOWED_USER_IDS", "alice,123"), wantExit: 1,
 			want: []string{`✗ config`, `channels.slack.allowed_user_ids: "alice" is not a Slack member ID`}},
 		{name: "allowed users but no app token", env: with("HOOKBELL_SLACK_APP_TOKEN", ""), wantExit: 1,
-			want: []string{"✗ slack app-level token: not set", "HOOKBELL_SLACK_APP_TOKEN", "Slack replies are off"}},
+			fake:    func(s *slacktest.Server) { s.Scopes = "chat:write" },
+			want:    []string{"✗ slack app-level token: not set", "HOOKBELL_SLACK_APP_TOKEN", "Slack replies are off"},
+			notWant: []string{"free-text answers"}},
 		{name: "channel name instead of ID", env: with("HOOKBELL_SLACK_CHANNEL", "#general"), wantExit: 1,
 			want: []string{"✗ replies: channels.slack.channel \"#general\" is not a channel ID"}},
 		{name: "bot token used as app token", env: with("HOOKBELL_SLACK_APP_TOKEN", slacktest.BotToken), wantExit: 1,
@@ -120,4 +122,33 @@ func TestDoctorBothChannelsReplies(t *testing.T) {
 	if code != 0 {
 		t.Errorf("exit %d\n%s", code, out)
 	}
+}
+
+func TestDoctorSlackFreeTextScopes(t *testing.T) {
+	env := func(sl *slacktest.Server) map[string]string {
+		return map[string]string{
+			"HOOKBELL_SLACK_API_URL":          sl.URL(),
+			"HOOKBELL_SLACK_BOT_TOKEN":        slacktest.BotToken,
+			"HOOKBELL_SLACK_APP_TOKEN":        slacktest.AppToken,
+			"HOOKBELL_SLACK_ALLOWED_USER_IDS": "U1",
+			"HOOKBELL_TELEGRAM_ENABLED":       "false",
+		}
+	}
+	const wantMsg = "replies: Slack free-text answers need scopes channels:history and bot events message.channels, message.groups, message.im, message.mpim; update the app manifest (docs/replies.md#slack-replies) and reinstall"
+	t.Run("missing", func(t *testing.T) {
+		sl := slacktest.New(t)
+		sl.Scopes = "chat:write,im:write"
+		_, out := doctorReplyRun(t, repliesOn, installedSettings(t), env(sl))
+		if !strings.Contains(out, "! "+wantMsg) {
+			t.Errorf("warning missing in\n%s", out)
+		}
+	})
+	t.Run("present", func(t *testing.T) {
+		sl := slacktest.New(t)
+		sl.Scopes = "chat:write,channels:history"
+		_, out := doctorReplyRun(t, repliesOn, installedSettings(t), env(sl))
+		if strings.Contains(out, "free-text answers") {
+			t.Errorf("unexpected warning in\n%s", out)
+		}
+	})
 }

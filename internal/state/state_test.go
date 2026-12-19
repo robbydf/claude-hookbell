@@ -3,9 +3,12 @@ package state
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/robbydf/claude-hookbell/internal/reply/qflow"
 )
 
 func TestRoundTripAndMissing(t *testing.T) {
@@ -287,5 +290,53 @@ func TestPruneHoldSignals(t *testing.T) {
 	}
 	if _, ok := s.Holding["dead"]; ok || len(s.Holding) != 1 {
 		t.Errorf("Holding: %+v", s.Holding)
+	}
+}
+
+func flowFixture() *qflow.Flow {
+	return &qflow.Flow{
+		Questions: []qflow.Question{{Text: "Q1", Labels: []string{"A", "B"}, Descs: []string{"", ""}}},
+		Step:      1,
+		Answers:   []string{"B"},
+		Posted: []qflow.PostedMsg{
+			{Step: 0, Channel: "telegram", ChatID: "5", MessageID: "9", Text: "body", Blocks: []byte(`[{"x":1}]`)},
+		},
+	}
+}
+
+func TestStateFlowRoundTrip(t *testing.T) {
+	s := Open(t.TempDir())
+	want := PendingRequest{ID: "flow01", Created: time.Now().UTC().Truncate(time.Second),
+		Expires: time.Now().Add(time.Hour).UTC().Truncate(time.Second), Flow: flowFixture()}
+	if err := s.Update(func(st *State) error { st.Pending["flow01"] = want; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	st, err := s.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := st.Pending["flow01"]
+	if !reflect.DeepEqual(got.Flow, want.Flow) {
+		t.Fatalf("flow = %+v, want %+v", got.Flow, want.Flow)
+	}
+
+	got.DropText()
+	p := got.Flow.Posted[0]
+	if p.Text != "" || len(p.Blocks) != 0 {
+		t.Errorf("DropText kept posted body: %+v", p)
+	}
+	if !reflect.DeepEqual(got.Flow.Answers, []string{"B"}) {
+		t.Errorf("DropText lost answers: %v", got.Flow.Answers)
+	}
+}
+
+func TestHasTextFlow(t *testing.T) {
+	r := PendingRequest{ID: "flow02", Flow: flowFixture()}
+	if !r.HasText() {
+		t.Fatal("HasText false with text only in Flow.Posted")
+	}
+	r.DropText()
+	if r.HasText() {
+		t.Fatal("HasText true after DropText")
 	}
 }

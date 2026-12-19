@@ -2,6 +2,7 @@ package reply
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/robbydf/claude-hookbell/internal/event"
+	"github.com/robbydf/claude-hookbell/internal/reply/qflow"
 	"github.com/robbydf/claude-hookbell/internal/state"
 )
 
@@ -96,25 +98,6 @@ func TestDecision(t *testing.T) {
 				t.Errorf("unexpected updatedPermissions: %s", out)
 			}
 		})
-	}
-}
-
-func TestSingleQuestion(t *testing.T) {
-	tests := []struct {
-		name, in string
-		ok       bool
-	}{
-		{"single", qInput, true},
-		{"two questions", `{"questions":[{"question":"a","options":[{"label":"x"}]},{"question":"b","options":[{"label":"y"}]}]}`, false},
-		{"multiselect", `{"questions":[{"question":"a","multiSelect":true,"options":[{"label":"x"}]}]}`, false},
-		{"no options", `{"questions":[{"question":"a","options":[]}]}`, false},
-		{"empty label", `{"questions":[{"question":"a","options":[{"label":""}]}]}`, false},
-		{"garbage", `nope`, false},
-	}
-	for _, tc := range tests {
-		if _, ok := SingleQuestion(json.RawMessage(tc.in)); ok != tc.ok {
-			t.Errorf("%s: ok = %v", tc.name, ok)
-		}
 	}
 }
 
@@ -357,5 +340,123 @@ func TestReviewMisleading(t *testing.T) {
 				t.Errorf("Misleading = %q, want bad=%v", got, tc.bad)
 			}
 		})
+	}
+}
+
+func flowInput(qs ...string) json.RawMessage {
+	return json.RawMessage(`{"questions":[` + strings.Join(qs, ",") + `],"unknown":{"keep":[1]}}`)
+}
+
+func fq(text string, multi bool, labels ...string) string {
+	var opts []string
+	for _, l := range labels {
+		opts = append(opts, `{"label":"`+l+`","description":"d-`+l+`"}`)
+	}
+	m := "false"
+	if multi {
+		m = "true"
+	}
+	return `{"question":"` + text + `","header":"H-` + text + `","multiSelect":` + m + `,"options":[` + strings.Join(opts, ",") + `]}`
+}
+
+func TestFlowOf(t *testing.T) {
+	f, ok := FlowOf(flowInput(fq("Q1", false, "A", "B"), fq("Q2", true, "X", "Y", "Z")))
+	if !ok || len(f.Questions) != 2 || !f.Questions[1].Multi || f.Questions[0].Multi {
+		t.Fatalf("FlowOf = %+v, %v", f, ok)
+	}
+	q := f.Questions[1]
+	if q.Header != "H-Q2" || !slices.Equal(q.Labels, []string{"X", "Y", "Z"}) || !slices.Equal(q.Descs, []string{"d-X", "d-Y", "d-Z"}) || q.OtherOnly {
+		t.Errorf("question 2 = %+v", q)
+	}
+
+	many := make([]string, 21)
+	for i := range many {
+		many[i] = "L" + strings.Repeat("x", i)
+	}
+	five := []string{fq("1", false, "A"), fq("2", false, "A"), fq("3", false, "A"), fq("4", false, "A"), fq("5", false, "A")}
+	for name, in := range map[string]json.RawMessage{
+		"five":      flowInput(five...),
+		"none":      flowInput(),
+		"empty":     flowInput(fq("", false, "A")),
+		"duplicate": flowInput(fq("Q", false, "A"), fq("Q", false, "B")),
+		"0 options": flowInput(fq("Q", false)),
+		"21":        flowInput(fq("Q", false, many...)),
+		"empty lbl": flowInput(fq("Q", false, "A", "")),
+		"garbage":   json.RawMessage(`{`),
+	} {
+		if _, ok := FlowOf(in); ok {
+			t.Errorf("%s: FlowOf accepted", name)
+		}
+	}
+	if _, ok := FlowOf(flowInput(fq("Q", false, many[:20]...))); !ok {
+		t.Error("20 options rejected")
+	}
+}
+
+func TestDecisionAnswers(t *testing.T) {
+	in := flowInput(fq("Q1", false, "A", "B"), fq("Q2", true, "A", "B", "C"))
+	f, ok := FlowOf(in)
+	if !ok {
+		t.Fatal("FlowOf")
+	}
+	if b, err := DecisionAnswers(in, f); err == nil || b != nil {
+		t.Fatalf("incomplete flow: %s, %v", b, err)
+	}
+	f.Step, f.Answers = 1, []string{"B"}
+	if b, err := DecisionAnswers(in, f); err == nil || b != nil {
+		t.Fatalf("half flow: %s, %v", b, err)
+	}
+	f.Step, f.Answers = 2, []string{"B", "A, C"}
+	b, err := DecisionAnswers(in, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	for _, want := range []string{`"behavior":"allow"`, `"answers":{"Q1":"B","Q2":"A, C"}`, `"hookEventName":"PermissionRequest"`, `"unknown":{"keep":[1]}`, `"header":"H-Q1"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %s in %s", want, s)
+		}
+	}
+	if _, err := DecisionAnswers(json.RawMessage(`[1]`), f); err == nil {
+		t.Error("non-object input accepted")
+	}
+	other := flowInput(fq("Q1", false, "A", "B"), fq("Other Q2", true, "A", "B", "C"))
+	if b, err := DecisionAnswers(other, f); err == nil || b != nil {
+		t.Errorf("flow from another input accepted: %s", b)
+	}
+}
+
+func TestValidChoiceFlow(t *testing.T) {
+	for _, c := range []string{"0o1", "1t3", "2k", "3x", "o1"} {
+		if !ValidChoice(string(event.KindQuestion), c) {
+			t.Errorf("%q invalid", c)
+		}
+	}
+	for _, c := range []string{"4o1", "", "0z", "0k1"} {
+		if ValidChoice(string(event.KindQuestion), c) {
+			t.Errorf("%q valid", c)
+		}
+	}
+	if ValidChoice(string(event.KindPermission), "0o1") {
+		t.Error("flow choice valid for permission")
+	}
+}
+
+func TestResultLineToastComplete(t *testing.T) {
+	at := time.Date(2026, 1, 2, 9, 5, 0, 0, time.UTC)
+	if got := ResultLine(string(event.KindQuestion), ChoiceComplete, at); got != "✅ Answered from phone 09:05" {
+		t.Errorf("ResultLine = %q", got)
+	}
+	if got := Toast(string(event.KindQuestion), ChoiceComplete); got != "✅ Sent" {
+		t.Errorf("Toast = %q", got)
+	}
+}
+
+func TestQflowLimitMatchesMaxOptions(t *testing.T) {
+	if _, ok := qflow.DecodeChoice("0o19"); !ok {
+		t.Error("0o19 rejected")
+	}
+	if _, ok := qflow.DecodeChoice(fmt.Sprintf("0o%d", MaxOptions)); ok {
+		t.Errorf("0o%d accepted", MaxOptions)
 	}
 }
