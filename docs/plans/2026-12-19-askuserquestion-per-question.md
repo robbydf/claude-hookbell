@@ -1,5 +1,5 @@
 ---
-plan-work-status: reviewed
+plan-work-status: approved
 ---
 
 # AskUserQuestion: one question per message, answerable from Slack/Telegram: Implementation Plan
