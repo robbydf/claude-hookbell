@@ -29,6 +29,7 @@ Set `HOOKBELL_CONFIG` to use another path; a path inside the project directory i
 | `noise.dedupe_window` | `HOOKBELL_DEDUPE_WINDOW` | `60s` | Collapse identical alerts (same session and kind) |
 | `noise.rate_limit` | `HOOKBELL_RATE_LIMIT` | `10/5m` | Max alerts per window, all channels |
 | `noise.hold_finished_while_background` | `HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND` | `true` | Skip `finished` while background subagents or shells are still running; the Done comes when the agent finishes after they complete |
+| `noise.skip_finished_automated` | `HOOKBELL_SKIP_FINISHED_AUTOMATED` | `true` | Skip `finished` for runs nobody is waiting on. Claude Code: `CLAUDE_CODE_ENTRYPOINT` is `sdk-cli`, `sdk-ts`, `sdk-py` or `claude-code-github-action`, or `CLAUDE_CODE_SESSION_ATTENDED=0`, or the Stop comes from a subagent. Copilot: the Stop comes from a subagent (a session hookbell never saw start), or `COPILOT_AGENT_JOB_ID` is set (cloud coding agent) |
 | `noise.only_when_away` | `HOOKBELL_ONLY_WHEN_AWAY` | `true` | Send only if you are idle |
 | `noise.away_idle_threshold` | `HOOKBELL_AWAY_IDLE_THRESHOLD` | `2m` | Idle time required |
 | `noise.lock_counts_as_away` | `HOOKBELL_LOCK_COUNTS_AS_AWAY` | `true` | Treat a locked screen as away at once, without waiting for `away_idle_threshold`. See [Locked screen](#locked-screen) |
