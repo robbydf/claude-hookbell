@@ -38,7 +38,7 @@ What you can do from the phone:
 How the race with the terminal works:
 
 - The terminal dialog stays fully live. The `respond` hook runs at the same time, and whichever answer comes first wins.
-- Answer in the terminal: pressing No or Esc terminates the hook, which edits the Telegram message to "↩️ Answered in terminal" and removes the buttons. Pressing Yes lets the tool run; the `PostToolUse` hook (`tool-done`), or `PostToolUseFailure` if the tool fails, then tells the waiting hook, which does the same cleanup. As a fallback, the `finished` and `turn-start` hooks resolve every open request of their session, so a stale request never outlives the turn.
+- Answer in the terminal: pressing No or Esc terminates the hook, which edits the Telegram message to "↩️ Answered in app/terminal" and removes the buttons. Pressing Yes lets the tool run; the `PostToolUse` hook (`tool-done`), or `PostToolUseFailure` if the tool fails, then tells the waiting hook, which does the same cleanup. As a fallback, the `finished` and `turn-start` hooks resolve every open request of their session, so a stale request never outlives the turn.
 - Answer on the phone: the message is edited ("✅ Allowed from phone 14:02"), the buttons disappear and the dialog in the terminal is dismissed.
 - Nobody answers within `replies.timeout`: the message is edited ("⌛ Timed out — answer in terminal") and hookbell makes no decision, so the terminal dialog keeps waiting. **hookbell never allows anything on a timeout.**
 - Nothing is printed on any error (Telegram down, bad config, rate limit, you are at the keyboard with `only_when_away`), so the terminal dialog is simply the only way to answer.

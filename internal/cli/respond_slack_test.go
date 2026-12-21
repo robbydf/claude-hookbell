@@ -520,7 +520,7 @@ func TestSlackTerminalWinsAndTimeoutCloseTheMessage(t *testing.T) {
 			t.Fatal("respond ignored cancellation")
 		}
 		ups := sl.Calls("chat.update")
-		if len(ups) != 1 || !strings.Contains(blocksText(slackBlocksOf(ups[0].Body)), "Answered in terminal") {
+		if len(ups) != 1 || !strings.Contains(blocksText(slackBlocksOf(ups[0].Body)), "Answered in app/terminal") {
 			t.Errorf("updates: %+v", ups)
 		}
 		st, _ := state.OpenDefault().Read()
@@ -560,7 +560,7 @@ func TestSlackTerminalWinsAndTimeoutCloseTheMessage(t *testing.T) {
 			t.Fatal("respond did not notice tool-done")
 		}
 		ups := sl.Calls("chat.update")
-		if len(ups) != 1 || !strings.Contains(blocksText(slackBlocksOf(ups[0].Body)), "Answered in terminal") {
+		if len(ups) != 1 || !strings.Contains(blocksText(slackBlocksOf(ups[0].Body)), "Answered in app/terminal") {
 			t.Errorf("updates: %+v", ups)
 		}
 		waitCond(t, "socket closed", func() bool { return !sl.Connected() })
@@ -728,10 +728,10 @@ func TestSlackAndTelegramBothGetInteractiveMessages(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("respond did not end")
 		}
-		if e := tg.editTexts(); len(e) != 1 || !strings.Contains(e[0], "Answered in terminal") {
+		if e := tg.editTexts(); len(e) != 1 || !strings.Contains(e[0], "Answered in app/terminal") {
 			t.Errorf("telegram edits: %v", e)
 		}
-		if ups := sl.Calls("chat.update"); len(ups) != 1 || !strings.Contains(blocksText(slackBlocksOf(ups[0].Body)), "Answered in terminal") {
+		if ups := sl.Calls("chat.update"); len(ups) != 1 || !strings.Contains(blocksText(slackBlocksOf(ups[0].Body)), "Answered in app/terminal") {
 			t.Errorf("slack updates: %+v", ups)
 		}
 	})

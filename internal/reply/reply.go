@@ -515,7 +515,7 @@ func Toast(kind, choice string) string {
 
 // Lines appended to the message when the terminal or the clock wins.
 const (
-	LineTerminal = "↩️ Answered in terminal"
+	LineTerminal = "↩️ Answered in app/terminal"
 	LineExpired  = "⌛ Timed out — answer in terminal"
 )
 

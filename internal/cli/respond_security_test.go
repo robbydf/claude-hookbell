@@ -280,7 +280,7 @@ func TestQuestionWithAmbiguousOrCutTextGetsOnlyOther(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("respond did not end")
 			}
-			if e := tg.editTexts(); len(e) != 1 || !strings.Contains(e[0], "Answered in terminal") {
+			if e := tg.editTexts(); len(e) != 1 || !strings.Contains(e[0], "Answered in app/terminal") {
 				t.Errorf("edits: %v", e)
 			}
 		})
