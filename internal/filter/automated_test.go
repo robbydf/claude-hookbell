@@ -15,6 +15,8 @@ func TestAutomated(t *testing.T) {
 	}
 	fresh := mk(now.Add(-time.Hour))
 	stale := mk(now.Add(-8 * 24 * time.Hour))
+	edgeIn := mk(now.Add(-state.CopilotStartFresh + time.Nanosecond))
+	edgeOut := mk(now.Add(-state.CopilotStartFresh))
 	var empty state.State
 	C, P := event.HostClaude, event.HostCopilot
 	tests := []struct {
@@ -41,6 +43,8 @@ func TestAutomated(t *testing.T) {
 		{"copilot child", P, event.HookInput{SessionID: "child"}, nil, fresh, "copilot-subagent"},
 		{"copilot empty id", P, event.HookInput{SessionID: ""}, nil, fresh, ""},
 		{"copilot stale", P, event.HookInput{SessionID: "child"}, nil, stale, ""},
+		{"copilot just inside 7d", P, event.HookInput{SessionID: "child"}, nil, edgeIn, "copilot-subagent"},
+		{"copilot exactly 7d", P, event.HookInput{SessionID: "child"}, nil, edgeOut, ""},
 		{"copilot empty state", P, event.HookInput{SessionID: "child"}, nil, empty, ""},
 		{"copilot cloud agent", P, event.HookInput{SessionID: "top"}, map[string]string{"COPILOT_AGENT_JOB_ID": "j1"}, fresh, "copilot-cloud-agent"},
 		{"copilot blank job id", P, event.HookInput{SessionID: "top"}, map[string]string{"COPILOT_AGENT_JOB_ID": "  "}, fresh, ""},
