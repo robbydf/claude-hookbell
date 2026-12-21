@@ -23,8 +23,9 @@ const MaxAge = 24 * time.Hour
 // maxMessages is how many MessageRecords Prune keeps.
 const maxMessages = 200
 
-// maxEntries caps Pending, Dedupe, TurnStarts and Sends so a flood of distinct
-// keys cannot grow the state file without bound; the oldest entries go first.
+// maxEntries caps Pending, Dedupe, TurnStarts, CopilotSessions and Sends so a
+// flood of distinct keys cannot grow the state file without bound; the oldest
+// entries go first.
 const maxEntries = 1000
 
 // maxToolDone is how many ToolDone records are kept per session.
@@ -232,6 +233,48 @@ type State struct {
 	// the legacy permission, question and plan alerts may be suppressed. It
 	// is not pruned.
 	RespondSeen time.Time `json:"respond_seen"`
+
+	// CopilotSessions holds the ids of real top-level Copilot sessions: added
+	// by a Copilot SessionStart, refreshed by a UserPromptSubmit for a known
+	// id, and pruned after CopilotSessionMaxAge.
+	CopilotSessions map[string]time.Time `json:"copilot_sessions"`
+
+	// CopilotSessionStartSeen is when a Copilot SessionStart was last
+	// recorded. It proves the hook is wired up, which decides whether a Stop
+	// from an unknown id is a subagent. Like RespondSeen it is not pruned.
+	CopilotSessionStartSeen time.Time `json:"copilot_session_start_seen"`
+}
+
+// CopilotSessionMaxAge is how long an idle Copilot session id is remembered.
+const CopilotSessionMaxAge = 48 * time.Hour
+
+// CopilotStartFresh is how recently a Copilot SessionStart must have been
+// recorded for an unknown session id to count as a subagent.
+const CopilotStartFresh = 7 * 24 * time.Hour
+
+// RecordCopilotSessionStart remembers a top-level Copilot session. An empty
+// id is ignored.
+func (s *State) RecordCopilotSessionStart(id string, now time.Time) {
+	s.init()
+	if id == "" {
+		return
+	}
+	s.CopilotSessions[id] = now
+	s.CopilotSessionStartSeen = now
+}
+
+// TouchCopilotSession refreshes a Copilot session only if it is already known.
+func (s *State) TouchCopilotSession(id string, now time.Time) {
+	s.init()
+	if _, ok := s.CopilotSessions[id]; ok {
+		s.CopilotSessions[id] = now
+	}
+}
+
+// CopilotSessionKnown reports whether id is a recorded top-level session.
+func (s State) CopilotSessionKnown(id string) bool {
+	_, ok := s.CopilotSessions[id]
+	return ok
 }
 
 // RespondFresh is how recently the respond hook must have run for the legacy
@@ -267,6 +310,9 @@ func (s *State) init() {
 	}
 	if s.Holding == nil {
 		s.Holding = map[string]HoldRecord{}
+	}
+	if s.CopilotSessions == nil {
+		s.CopilotSessions = map[string]time.Time{}
 	}
 }
 
@@ -366,6 +412,12 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 			delete(s.Holding, k)
 		}
 	}
+	copilotCutoff := now.Add(-CopilotSessionMaxAge)
+	for k, t := range s.CopilotSessions {
+		if t.Before(copilotCutoff) {
+			delete(s.CopilotSessions, k)
+		}
+	}
 	s.Sends = filterTimes(s.Sends, cutoff)
 	if len(s.Sends) > maxEntries {
 		s.Sends = s.Sends[len(s.Sends)-maxEntries:]
@@ -376,6 +428,7 @@ func (s *State) Prune(now time.Time, maxAge time.Duration) {
 	capMap(s.LastAlert, maxEntries, func(a AlertRecord) time.Time { return a.Time })
 	capMap(s.ToolDone, maxEntries, func(l []ToolDoneRecord) time.Time { return l[len(l)-1].Time })
 	capMap(s.Holding, maxEntries, func(h HoldRecord) time.Time { return h.Start })
+	capMap(s.CopilotSessions, maxEntries, func(t time.Time) time.Time { return t })
 	capMap(s.Pending, maxEntries, func(p PendingRequest) time.Time { return p.Created })
 	var msgs []MessageRecord
 	for _, m := range s.Messages {
