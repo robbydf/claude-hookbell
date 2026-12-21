@@ -351,7 +351,7 @@ func TestRespondQuestionNotAnswerable(t *testing.T) {
 			if _, has := body["reply_markup"]; has {
 				t.Error("buttons on an unanswerable question")
 			}
-			if !strings.Contains(body["text"].(string), "Answer in the terminal") {
+			if !strings.Contains(body["text"].(string), "Answer in the app/terminal") {
 				t.Errorf("text: %s", body["text"])
 			}
 			if len(f.slack) != 1 {
@@ -914,7 +914,7 @@ func TestRespondLaterStepTooLongGetsPlainAlert(t *testing.T) {
 		t.Fatalf("sent %d", tg.sentCount())
 	}
 	body := tg.sent[0]
-	if _, has := body["reply_markup"]; has || !strings.Contains(body["text"].(string), "Answer in the terminal") {
+	if _, has := body["reply_markup"]; has || !strings.Contains(body["text"].(string), "Answer in the app/terminal") {
 		t.Errorf("not the plain alert: %v", body)
 	}
 	if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {

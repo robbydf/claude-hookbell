@@ -145,7 +145,7 @@ func slackRejected(err error) bool {
 // as telegramMessage: Allow and Approve only at content level full and only
 // when the whole command, plan or tool input is shown without cutting;
 // otherwise the only button is the safe one. Questions go out as a flow;
-// here they only get the "answer in the terminal" message.
+// here they only get the "answer in the app/terminal" message.
 func slackMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl channel.Level, id string) (primary, fallback slackPlan) {
 	data := func(choice string) string { return reply.CallbackData(id, choice) }
 	switch kind {

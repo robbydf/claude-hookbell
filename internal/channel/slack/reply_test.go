@@ -184,11 +184,11 @@ func TestBlocksLimits(t *testing.T) {
 }
 
 func TestBlocksNonStrictFooterOnly(t *testing.T) {
-	bl, _, err := Blocks(alert(), channel.LevelFull, SendOptions{Footer: "Answer in the terminal"})
+	bl, _, err := Blocks(alert(), channel.LevelFull, SendOptions{Footer: "Answer in the app/terminal"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bl) != 1 || !strings.HasSuffix(sectionText(bl[0]), "\n\nAnswer in the terminal") {
+	if len(bl) != 1 || !strings.HasSuffix(sectionText(bl[0]), "\n\nAnswer in the app/terminal") {
 		t.Errorf("%v", bl)
 	}
 	// The ordinary alert keeps its short code-fenced preview.

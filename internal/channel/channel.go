@@ -197,8 +197,8 @@ func OneLine(s string, max int) string {
 // Reasons Suspicious and PaddedLines give; they double as the line shown on
 // the phone in place of the Allow/Approve buttons.
 const (
-	ReasonHidden = "Contains hidden or unusual characters — approve in the terminal"
-	ReasonPadded = "Contains very long or padded lines — approve in the terminal"
+	ReasonHidden = "Contains hidden or unusual characters — approve in the app/terminal"
+	ReasonPadded = "Contains very long or padded lines — approve in the app/terminal"
 )
 
 // MaxReviewLine is the longest line (in runes) a reviewed command or plan may

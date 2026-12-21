@@ -318,7 +318,7 @@ func TestSlackFullLevelTooLongOffersOnlyDeny(t *testing.T) {
 				t.Fatalf("buttons: %v", got)
 			}
 			text := blocksText(blocks)
-			if !strings.Contains(text, tc.deny) || !strings.Contains(text, "Too long to review here — approve in the terminal") {
+			if !strings.Contains(text, tc.deny) || !strings.Contains(text, "Too long to review here — approve in the app/terminal") {
 				t.Errorf("blocks: %s", text)
 			}
 			if strings.Contains(text, "rich_text") || strings.Contains(text, strings.Repeat("a", channel.PreviewLimit+500)) ||
@@ -413,7 +413,7 @@ func TestSlackQuestionWithoutButtons(t *testing.T) {
 			if len(actionIDs(blocks)) != 0 {
 				t.Error("buttons on an unanswerable question")
 			}
-			if !strings.Contains(sectionsText(blocks), "Answer in the terminal") {
+			if !strings.Contains(sectionsText(blocks), "Answer in the app/terminal") {
 				t.Errorf("sections: %s", sectionsText(blocks))
 			}
 			if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {
@@ -872,7 +872,7 @@ func TestRespondQuestionNotFitTerminal(t *testing.T) {
 		t.Fatalf("code=%d out=%q after %v", code, out, time.Since(start))
 	}
 	blocks := slackBlocksOf(lastPost(t, sl))
-	if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the terminal") {
+	if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the app/terminal") {
 		t.Errorf("blocks: %s", blocksText(blocks))
 	}
 	if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {
@@ -898,7 +898,7 @@ func TestFlowMinimalChannel(t *testing.T) {
 		t.Errorf("telegram text (full level shows descriptions): %s", body["text"])
 	}
 	blocks := slackBlocksOf(lastPost(t, sl))
-	if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the terminal") {
+	if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the app/terminal") {
 		t.Errorf("slack: %s", blocksText(blocks))
 	}
 	if n := sl.Count("chat.update"); n != 0 {
@@ -1065,7 +1065,7 @@ func TestSlackScopeProbeFailureOffersNoOther(t *testing.T) {
 			t.Fatalf("code=%d out=%q after %v", code, out, time.Since(start))
 		}
 		blocks := slackBlocksOf(lastPost(t, sl))
-		if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the terminal") {
+		if len(actionIDs(blocks)) != 0 || !strings.Contains(sectionsText(blocks), "Answer in the app/terminal") {
 			t.Errorf("blocks: %s", blocksText(blocks))
 		}
 	})

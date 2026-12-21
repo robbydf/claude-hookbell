@@ -235,7 +235,7 @@ func respond(ctx context.Context, cfg config.Config, log *logx.Logger, stdin io.
 
 	// A question is answered one step at a time on every reply channel above
 	// content level minimal (a flow); the others, and a question that cannot
-	// be shown, get the plain "answer in the terminal" message.
+	// be shown, get the plain "answer in the app/terminal" message.
 	var tgCh *reply.TelegramChannel
 	var slCh *reply.SlackChannel
 	if tg != nil {
@@ -521,8 +521,8 @@ type replyPlan struct {
 
 // Footers of messages that offer no approval.
 const (
-	footerTooLong  = "Too long to review here — approve in the terminal"
-	footerTerminal = "Answer in the terminal"
+	footerTooLong  = "Too long to review here — approve in the app/terminal"
+	footerTerminal = "Answer in the app/terminal"
 )
 
 func footerNeedFull(channelName string) string {
@@ -536,7 +536,7 @@ func footerNeedFull(channelName string) string {
 // only when the whole command, plan or tool input is shown without cutting;
 // otherwise the only button is the safe one (Deny / Keep planning). Questions
 // go out as a flow (questionFlow, reply.Channel.Post); here they only get the
-// "answer in the terminal" message.
+// "answer in the app/terminal" message.
 func telegramMessage(a event.Alert, in event.HookInput, kind event.Kind, lvl channel.Level, id string) (primary, fallback replyPlan) {
 	data := func(choice string) string { return reply.CallbackData(id, choice) }
 	switch kind {
