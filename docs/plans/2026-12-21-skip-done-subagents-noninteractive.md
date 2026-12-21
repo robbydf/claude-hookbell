@@ -1,5 +1,5 @@
 ---
-plan-work-status: reviewed
+plan-work-status: approved
 ---
 
 # Skip ✅ Done for subagents and non-interactive runs: Implementation Plan
