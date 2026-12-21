@@ -1,5 +1,5 @@
 ---
-plan-work-status: reviewing
+plan-work-status: reviewed
 ---
 
 # Skip ✅ Done for subagents and non-interactive runs: Implementation Plan
@@ -306,7 +306,7 @@ Who does each task, under orchestrate-with-subagents routing. Opus orchestrates 
 - [ ] **Step 2: `docs/configuration.md`** row: `| \`noise.skip_finished_automated\` | \`HOOKBELL_SKIP_FINISHED_AUTOMATED\` | \`true\` | Skip \`finished\` for runs nobody is waiting on. Claude Code: \`CLAUDE_CODE_ENTRYPOINT\` is \`sdk-cli\`, \`sdk-ts\`, \`sdk-py\` or \`claude-code-github-action\`, or \`CLAUDE_CODE_SESSION_ATTENDED=0\`, or the Stop comes from a subagent. Copilot: the Stop comes from a subagent (a session hookbell never saw start), or \`COPILOT_AGENT_JOB_ID\` is set (cloud coding agent) |`
 - [ ] **Step 3: `README.md:25`** Done row meaning becomes: `The turn completed (held back while background subagents or shells are still running, see \`noise.hold_finished_while_background\`; skipped for non-interactive runs and subagents, see \`noise.skip_finished_automated\`)`.
 - [ ] **Step 4: `docs/copilot.md`** add a bullet to the limitations list: `**✅ Done for subagents and automated runs.** hookbell skips Done when a Copilot subagent finishes (Copilot runs each subagent as its own session, which never fires SessionStart) and for the cloud coding agent (\`COPILOT_AGENT_JOB_ID\`). This needs hookbell 0.9.0 or newer (no hook reinstall: the SessionStart hook is already wired) and works only once a Copilot session has started with it. Copilot sessions already open when you upgrade stop sending ✅ Done once any new Copilot session starts: restart them. A Copilot session idle for more than 48 hours also stops sending ✅ Done until it is restarted or resumed. \`copilot -p\`, the SDK, ACP and desktop-app automations cannot be told apart from an interactive session, so their Done is still sent. Turn the whole filter off with \`noise.skip_finished_automated = false\`.`
-- [ ] **Step 5: `docs/limitations.md`** extend the `claude -p` bullet: `With \`noise.skip_finished_automated\` (default on) \`claude -p\`, Agent SDK and GitHub Action runs send no ✅ Done; other alerts still arrive.` Add a bullet: `**Long-idle Copilot sessions.** hookbell forgets a Copilot session after 48 hours without a prompt; after that the session sends no ✅ Done until it is restarted or resumed (Copilot runs SessionStart only once per session).` Add a bullet: `**Undocumented signals.** Detecting non-interactive Claude Code runs relies on \`CLAUDE_CODE_ENTRYPOINT\` and \`CLAUDE_CODE_SESSION_ATTENDED\`, and Copilot subagents on Copilot not firing SessionStart for them. None of these are documented; if a release changes them, Done may be sent again (never lost for an interactive session).`
+- [ ] **Step 5: `docs/limitations.md`** extend the `claude -p` bullet: `With \`noise.skip_finished_automated\` (default on) \`claude -p\`, Agent SDK and GitHub Action runs send no ✅ Done; other alerts still arrive.` Add a bullet: `**Long-idle Copilot sessions.** hookbell forgets a Copilot session after 48 hours without a prompt; after that the session sends no ✅ Done until it is restarted or resumed (Copilot runs SessionStart only once per session).` Add a bullet: `**Undocumented signals.** Detecting non-interactive Claude Code runs relies on \`CLAUDE_CODE_ENTRYPOINT\` and \`CLAUDE_CODE_SESSION_ATTENDED\`, and Copilot subagents on Copilot not firing SessionStart for them. None of these are documented; if a release changes them, Done may be sent again. For Claude Code a change can only make Done arrive again; for Copilot, a change in how it reports session ids could suppress Done for interactive sessions too: run \`hookbell doctor\` and set \`noise.skip_finished_automated = false\` if Done stops arriving.`
 - [ ] **Step 6:** Bump `0.8.0` → `0.9.0` in the three files.
 - [ ] **Step 7: Run** `go test ./internal/install/` → ok.
 - [ ] **Step 8: Commit** `docs: document skip_finished_automated; release 0.9.0`.
@@ -331,7 +331,7 @@ Who does each task, under orchestrate-with-subagents routing. Opus orchestrates 
 
 ## Risks and open questions
 
-- **Undocumented signals** (`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ATTENDED`, Copilot skipping SessionStart for subagents) may change. Mitigation: every rule fails open (Done sent); documented in `docs/limitations.md`.
+- **Undocumented signals** (`CLAUDE_CODE_ENTRYPOINT`, `CLAUDE_CODE_SESSION_ATTENDED`, Copilot skipping SessionStart for subagents) may change. Mitigation: the Claude Code rules and the Copilot cloud-agent rule fail open (Done sent); the Copilot subagent rule can fail closed (see the bullets below and the desktop-app manual check); documented in `docs/limitations.md`.
 - **Copilot rule verified only statically** against CLI 1.0.63 (current releases are packed binaries) and not against the desktop app. Mitigation: D17 guard + doctor line + the user's manual check above. If the app's main session ids differ between SessionStart and Stop, all app Done would be skipped: the manual check catches that before release.
 - **Sessions open at upgrade** lose every Copilot ✅ Done (main turn included) once any new Copilot session records a SessionStart, until restarted (D12; documented).
 - **Copilot sessions idle >48h** lose every ✅ Done until restarted or resumed: the record is pruned (every `Store.Update`, Claude's included, prunes with the wall clock), `TouchCopilotSession` refreshes only ids still present, and Copilot fires `sessionStart` once per Session object (`_sessionStartHooksFired` in CLI 1.0.63), not per prompt. This follows from the user's 48h choice (D16); documented in `docs/copilot.md` and `docs/limitations.md`, pinned by `TestCopilotSessionPrunedNotRevived`.
@@ -346,11 +346,21 @@ Who does each task, under orchestrate-with-subagents routing. Opus orchestrates 
 
 ### Run 1
 
-- **Rounds:** <N>/5 · **Reviewer:** `<opus / sonnet>`, agent ID `<id>` · **Verdict:** <APPROVED / CHANGES_REQUIRED>
-- **Unresolved Critical/Important findings and disagreements:** <list, or "none">
+- **Rounds:** 2/5 · **Reviewer:** `opus`, agent ID `a4d8bd28158e029ee` · **Verdict:** APPROVED
+- **Unresolved Critical/Important findings and disagreements:** none
 
 | ID | Severity | Summary | Action |
 | --- | --- | --- | --- |
-| R1-1 | Important | <...> | Fixed / Rebutted: <why> / Deferred |
+| R1-1 | Important | Upgrade-time doc said open sessions only lose subagent filtering; they lose every Copilot Done once a new session starts | Fixed (docs/copilot.md, Risks) |
+| R1-2 | Important | Risks claimed 48h-idle loss cannot happen; pruned ids are never revived and sessionStart fires once per Session | Fixed (Risks, docs, `TestCopilotSessionPrunedNotRevived`) |
+| R1-3 | Important | `CLAUDE_CODE_SESSION_ATTENDED` unprobed on VS Code / desktop surfaces | Fixed (Verification release gate, Risks) |
+| R1-4 | Minor | doctor warned for Copilot homes without hookbell hooks | Fixed (gate on InspectCopilot / plugin, test case) |
+| R1-5 | Minor | "0.9.0 hooks" wording; SessionStart wired since 356b442 | Fixed |
+| R1-6 | Minor | nil-map panic risk; round-trip test pruned by wall clock | Fixed (`s.init()`, zero-state test, `time.Now()`) |
+| R1-7 | Minor | Extra state read on Claude Done hot path | Fixed (read only for Copilot) |
+| R1-8 | Minor | SessionStart write failure fails closed | Fixed (Risks, Error log with hint) |
+| R1-9 | Minor | Docs and version bump landed before feature code | Fixed (Task 5 to wave 4) |
+| R1-10 | Minor | Ambiguous send-count assertions | Fixed (both channels) |
+| R1-11 | Minor | "Never lost / every rule fails open" contradicted Copilot fail-closed cases | Fixed (limitations doc text, Risks) |
 
-**Deferred Minor findings:** <list, or "none">
+**Deferred Minor findings:** none
