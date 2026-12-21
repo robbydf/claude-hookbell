@@ -144,6 +144,35 @@ func TestHoldFinishedWhileBackgroundOverrides(t *testing.T) {
 	}
 }
 
+func TestSkipFinishedAutomatedOverrides(t *testing.T) {
+	cfg, err := LoadFrom(filepath.Join(t.TempDir(), "none.toml"), envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Noise.SkipFinishedAutomated {
+		t.Error("skip_finished_automated should default to true")
+	}
+	p := filepath.Join(t.TempDir(), "c.toml")
+	if err := os.WriteFile(p, []byte("[noise]\nskip_finished_automated = false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trust(t, p)
+	cfg, err = LoadFrom(p, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Noise.SkipFinishedAutomated {
+		t.Error("toml false ignored")
+	}
+	cfg, err = LoadFrom(p, envMap(map[string]string{"HOOKBELL_SKIP_FINISHED_AUTOMATED": "true"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Noise.SkipFinishedAutomated {
+		t.Error("env override ignored")
+	}
+}
+
 func TestInvalid(t *testing.T) {
 	for name, env := range map[string]map[string]string{
 		"level":    {"HOOKBELL_CONTENT_LEVEL": "loud"},

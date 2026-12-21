@@ -89,6 +89,10 @@ rate_limit = "10/5m"
 # Claude Code wakes the agent when they complete, and that later turn sends the alert.
 hold_finished_while_background = true
 
+# Skip "finished" for turns nobody is waiting on: Claude Code `claude -p`, Agent SDK and
+# GitHub Action runs and subagents; Copilot subagents and cloud coding agent runs.
+skip_finished_automated = true
+
 # Send alerts only while you appear to be away from the machine.
 only_when_away = true
 

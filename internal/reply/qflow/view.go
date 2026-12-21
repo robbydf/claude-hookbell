@@ -11,8 +11,8 @@ import (
 const (
 	otherLabel = "✍️ Other"
 	doneLabel  = "✅ Done"
-	cutNote    = " (question cut — full text in the terminal)"
-	noOtherMsg = "Answer this one on another channel or in the terminal."
+	cutNote    = " (question cut — full text in the app/terminal)"
+	noOtherMsg = "Answer this one on another channel or in the app/terminal."
 )
 
 // Button is one inline button: its caption and callback choice.

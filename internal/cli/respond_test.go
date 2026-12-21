@@ -351,7 +351,7 @@ func TestRespondQuestionNotAnswerable(t *testing.T) {
 			if _, has := body["reply_markup"]; has {
 				t.Error("buttons on an unanswerable question")
 			}
-			if !strings.Contains(body["text"].(string), "Answer in the terminal") {
+			if !strings.Contains(body["text"].(string), "Answer in the app/terminal") {
 				t.Errorf("text: %s", body["text"])
 			}
 			if len(f.slack) != 1 {
@@ -478,7 +478,7 @@ func TestRespondCancelIsTerminal(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("respond ignored cancellation")
 	}
-	if edits := tg.editTexts(); len(edits) != 1 || !strings.Contains(edits[0], "Answered in terminal") {
+	if edits := tg.editTexts(); len(edits) != 1 || !strings.Contains(edits[0], "Answered in app/terminal") {
 		t.Errorf("edits: %v", edits)
 	}
 	st, _ := state.OpenDefault().Read()
@@ -535,7 +535,7 @@ func TestRespondEndsWhenToolDoneArrives(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("respond did not notice tool-done")
 	}
-	if edits := tg.editTexts(); len(edits) != 1 || !strings.Contains(edits[0], "Answered in terminal") {
+	if edits := tg.editTexts(); len(edits) != 1 || !strings.Contains(edits[0], "Answered in app/terminal") {
 		t.Errorf("edits: %v", edits)
 	}
 }
@@ -559,7 +559,7 @@ func TestToolDoneFromPostToolUseFailure(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("respond did not notice the failed tool")
 	}
-	if edits := tg.editTexts(); len(edits) != 1 || !strings.Contains(edits[0], "Answered in terminal") {
+	if edits := tg.editTexts(); len(edits) != 1 || !strings.Contains(edits[0], "Answered in app/terminal") {
 		t.Errorf("edits: %v", edits)
 	}
 }
@@ -914,7 +914,7 @@ func TestRespondLaterStepTooLongGetsPlainAlert(t *testing.T) {
 		t.Fatalf("sent %d", tg.sentCount())
 	}
 	body := tg.sent[0]
-	if _, has := body["reply_markup"]; has || !strings.Contains(body["text"].(string), "Answer in the terminal") {
+	if _, has := body["reply_markup"]; has || !strings.Contains(body["text"].(string), "Answer in the app/terminal") {
 		t.Errorf("not the plain alert: %v", body)
 	}
 	if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {

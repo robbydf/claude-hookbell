@@ -104,7 +104,7 @@ func TestViewCutQuestion(t *testing.T) {
 		t.Fatalf("flags = %+v", q)
 	}
 	l := View(f, 0, false, true, 100, 40).Lines[0]
-	if !strings.HasSuffix(l, " (question cut — full text in the terminal)") || utf8.RuneCountInString(l) > 100 {
+	if !strings.HasSuffix(l, " (question cut — full text in the app/terminal)") || utf8.RuneCountInString(l) > 100 {
 		t.Fatalf("line = %q", l)
 	}
 }
@@ -115,7 +115,7 @@ func TestViewOtherOnlyNoOther(t *testing.T) {
 	if len(v.Rows) != 0 || v.Fits {
 		t.Fatalf("rows = %v fits %v", v.Rows, v.Fits)
 	}
-	if got := v.Lines[len(v.Lines)-1]; got != "Answer this one on another channel or in the terminal." {
+	if got := v.Lines[len(v.Lines)-1]; got != "Answer this one on another channel or in the app/terminal." {
 		t.Fatalf("last = %q", got)
 	}
 }

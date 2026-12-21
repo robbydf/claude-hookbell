@@ -48,6 +48,11 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	doctorIdle(r, cfg)
 	doctorHooks(r)
 	doctorCopilot(r)
+	var snap state.State
+	if s, err := state.OpenDefault().Read(); err == nil {
+		snap = s
+	}
+	doctorAutomated(r, cfg, snap, time.Now())
 	doctorReplies(r, cfg)
 	doctorOverrides(r)
 	logPath := cfg.General.LogFile
@@ -337,6 +342,37 @@ func doctorCopilot(r *report) {
 	default:
 		r.warn("copilot: no hookbell hooks found (run `hookbell install --host copilot` or install the plugin)")
 	}
+}
+
+// doctorAutomated reports whether the Copilot subagent Done filter is active.
+// It stays silent unless the option is on and hookbell's Copilot hooks are
+// installed.
+func doctorAutomated(r *report, cfg config.Config, snap state.State, now time.Time) {
+	if !cfg.Noise.SkipFinishedAutomated {
+		return
+	}
+	home, err := install.CopilotHome()
+	if err != nil {
+		return
+	}
+	if fi, err := os.Stat(home); err != nil || !fi.IsDir() {
+		return
+	}
+	active := install.CopilotPluginInstalled()
+	if path, err := install.CopilotPath(); err == nil {
+		if st, err := install.InspectCopilot(path); err == nil && st == install.CopilotCurrent {
+			active = true
+		}
+	}
+	if !active {
+		return
+	}
+	seen := snap.CopilotSessionStartSeen
+	if !seen.IsZero() && now.Sub(seen) < state.CopilotStartFresh {
+		r.ok("copilot: subagent Done filter active (last SessionStart %s)", seen.Local().Format(time.RFC3339))
+		return
+	}
+	r.warn("copilot: no Copilot SessionStart recorded in the last 7 days: subagent Done filter inactive until a Copilot session starts with hookbell 0.9.0 or newer")
 }
 
 // doctorOverrides reports API URL overrides that hookbell refuses to use.

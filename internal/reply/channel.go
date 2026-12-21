@@ -100,7 +100,7 @@ func answeredLine(answer string, at time.Time) string {
 
 // LineNoNext is appended to the open messages when no channel could post the
 // next question.
-const LineNoNext = "⚠️ Could not send the next question — answer in the terminal"
+const LineNoNext = "⚠️ Could not send the next question — answer in the app/terminal"
 
 // Label is the display name of a channel.
 func Label(name string) string {

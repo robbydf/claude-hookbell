@@ -128,7 +128,7 @@ func TestFullLevelTooLongOffersOnlyDeny(t *testing.T) {
 				t.Errorf("keyboard: %v", body["reply_markup"])
 			}
 			text := body["text"].(string)
-			if !strings.Contains(text, "Too long to review here — approve in the terminal") {
+			if !strings.Contains(text, "Too long to review here — approve in the app/terminal") {
 				t.Errorf("text: %s", text)
 			}
 			if strings.Contains(text, "<pre>"+strings.Repeat("a", 50)) || strings.Contains(text, "Set content_level") {
@@ -182,7 +182,7 @@ func TestReplyMessageStripsControlAndBidi(t *testing.T) {
 	if got := buttonSuffixes(tg, body); len(got) != 1 || got[0] != "d" {
 		t.Errorf("buttons: %v", got)
 	}
-	if !strings.Contains(text, "Contains hidden or unusual characters — approve in the terminal") {
+	if !strings.Contains(text, "Contains hidden or unusual characters — approve in the app/terminal") {
 		t.Errorf("text: %q", text)
 	}
 }
@@ -255,7 +255,7 @@ func TestQuestionWithAmbiguousOrCutTextGetsOnlyOther(t *testing.T) {
 	for _, tc := range []struct{ name, in, want string }{
 		{"truncated labels collide", `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `1"},{"label":"` + prefix + `2"}]}]}`, "1. " + prefix + "1"},
 		{"truncated label equals a short one", `{"questions":[{"question":"Q?","options":[{"label":"` + prefix + `"},{"label":"` + strings.Repeat("a", 39) + `…"}]}]}`, "2. " + strings.Repeat("a", 39) + "…"},
-		{"question text too long", `{"questions":[{"question":` + jsonStr(strings.Repeat("q", 1001)) + `,"options":[{"label":"x"},{"label":"y"}]}]}`, "(question cut — full text in the terminal)"},
+		{"question text too long", `{"questions":[{"question":` + jsonStr(strings.Repeat("q", 1001)) + `,"options":[{"label":"x"},{"label":"y"}]}]}`, "(question cut — full text in the app/terminal)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setup(t, repliesOn)
@@ -280,7 +280,7 @@ func TestQuestionWithAmbiguousOrCutTextGetsOnlyOther(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("respond did not end")
 			}
-			if e := tg.editTexts(); len(e) != 1 || !strings.Contains(e[0], "Answered in terminal") {
+			if e := tg.editTexts(); len(e) != 1 || !strings.Contains(e[0], "Answered in app/terminal") {
 				t.Errorf("edits: %v", e)
 			}
 		})
@@ -298,7 +298,7 @@ func TestQuestionWithAmbiguousOrCutTextGetsOnlyOther(t *testing.T) {
 		if _, has := body["reply_markup"]; has {
 			t.Error("buttons offered")
 		}
-		if !strings.Contains(body["text"].(string), "Answer in the terminal") {
+		if !strings.Contains(body["text"].(string), "Answer in the app/terminal") {
 			t.Errorf("text: %s", body["text"])
 		}
 		if st, _ := state.OpenDefault().Read(); len(st.Pending) != 0 {

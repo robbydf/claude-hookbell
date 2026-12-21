@@ -62,6 +62,8 @@ type HookInput struct {
 	Cwd            string `json:"cwd"`
 	HookEventName  string `json:"hook_event_name"`
 	PermissionMode string `json:"permission_mode"`
+	// AgentID is set by Claude Code when the hook fires inside a subagent.
+	AgentID string `json:"agent_id"`
 
 	// Notification.
 	Message          string `json:"message"`

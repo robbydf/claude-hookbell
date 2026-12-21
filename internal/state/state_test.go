@@ -1,6 +1,7 @@
 package state
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -338,5 +339,110 @@ func TestHasTextFlow(t *testing.T) {
 	r.DropText()
 	if r.HasText() {
 		t.Fatal("HasText true after DropText")
+	}
+}
+
+func TestCopilotSessionRecords(t *testing.T) {
+	now := time.Now()
+	var s State
+	s.Prune(now, MaxAge)
+	s.RecordCopilotSessionStart("", now)
+	if len(s.CopilotSessions) != 0 || !s.CopilotSessionStartSeen.IsZero() {
+		t.Fatalf("empty id recorded: %+v", s)
+	}
+	s.RecordCopilotSessionStart("c1", now)
+	if !s.CopilotSessionKnown("c1") || !s.CopilotSessionStartSeen.Equal(now) {
+		t.Fatalf("c1 not recorded: %+v", s)
+	}
+	s.TouchCopilotSession("sub", now)
+	if s.CopilotSessionKnown("sub") {
+		t.Fatal("touch added unknown id")
+	}
+	s.TouchCopilotSession("c1", now.Add(time.Hour))
+	if !s.CopilotSessions["c1"].Equal(now.Add(time.Hour)) {
+		t.Fatalf("touch did not refresh: %v", s.CopilotSessions["c1"])
+	}
+}
+
+func TestCopilotSessionsPrune(t *testing.T) {
+	now := time.Now()
+	var s State
+	s.RecordCopilotSessionStart("fresh", now.Add(-47*time.Hour))
+	s.RecordCopilotSessionStart("old", now.Add(-49*time.Hour))
+	s.CopilotSessionStartSeen = now.Add(-30 * 24 * time.Hour)
+	s.Prune(now, MaxAge)
+	if !s.CopilotSessionKnown("fresh") || s.CopilotSessionKnown("old") {
+		t.Fatalf("prune wrong: %+v", s.CopilotSessions)
+	}
+	if !s.CopilotSessionStartSeen.Equal(now.Add(-30 * 24 * time.Hour)) {
+		t.Fatalf("start-seen pruned: %v", s.CopilotSessionStartSeen)
+	}
+	var c State
+	for i := 0; i < 1005; i++ {
+		c.RecordCopilotSessionStart(fmt.Sprintf("s%04d", i), now.Add(-time.Duration(1005-i)*time.Second))
+	}
+	c.Prune(now, MaxAge)
+	if len(c.CopilotSessions) != 1000 {
+		t.Fatalf("cap: got %d", len(c.CopilotSessions))
+	}
+	if c.CopilotSessionKnown("s0004") || !c.CopilotSessionKnown("s0005") || !c.CopilotSessionKnown("s1004") {
+		t.Fatal("cap did not keep the newest")
+	}
+}
+
+func TestCopilotSessionRecordsZeroState(t *testing.T) {
+	now := time.Now()
+	var s State
+	s.RecordCopilotSessionStart("c1", now)
+	if !s.CopilotSessionKnown("c1") {
+		t.Fatal("c1 unknown")
+	}
+	var z State
+	z.TouchCopilotSession("c1", now)
+	if z.CopilotSessionKnown("c1") || len(z.CopilotSessions) != 0 {
+		t.Fatalf("touch on zero state added: %+v", z.CopilotSessions)
+	}
+}
+
+func TestCopilotSessionPrunedNotRevived(t *testing.T) {
+	now := time.Now()
+	var s State
+	s.RecordCopilotSessionStart("c1", now.Add(-49*time.Hour))
+	s.Prune(now, MaxAge)
+	s.TouchCopilotSession("c1", now)
+	if s.CopilotSessionKnown("c1") {
+		t.Fatal("pruned session revived by touch")
+	}
+}
+
+func TestCopilotSessionsRoundTrip(t *testing.T) {
+	st := Open(t.TempDir())
+	now := time.Now().Truncate(time.Second)
+	if err := st.Update(func(s *State) error {
+		s.RecordCopilotSessionStart("c1", now)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.CopilotSessionKnown("c1") || !got.CopilotSessions["c1"].Equal(now) || !got.CopilotSessionStartSeen.Equal(now) {
+		t.Fatalf("round trip lost data: %+v", got)
+	}
+}
+
+func TestCopilotSessionsLegacyState(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Open(dir).Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CopilotSessions == nil || len(got.CopilotSessions) != 0 || !got.CopilotSessionStartSeen.IsZero() {
+		t.Fatalf("legacy state: %+v", got)
 	}
 }

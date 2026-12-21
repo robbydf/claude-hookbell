@@ -26,6 +26,7 @@
 //	HOOKBELL_ONLY_WHEN_AWAY         true/false
 //	HOOKBELL_AWAY_IDLE_THRESHOLD    duration
 //	HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND  true/false
+//	HOOKBELL_SKIP_FINISHED_AUTOMATED  true/false
 //	HOOKBELL_EVENTS_<KIND>          true/false; KIND is PERMISSION, QUESTION,
 //	                                PLAN, IDLE or FINISHED
 //	HOOKBELL_SLACK_ENABLED          true/false
@@ -205,6 +206,10 @@ type Noise struct {
 	// HoldFinishedWhileBackground skips "finished" when the turn ended with
 	// background subagents or shells still running.
 	HoldFinishedWhileBackground bool `toml:"hold_finished_while_background"`
+	// SkipFinishedAutomated skips "finished" for turns nobody is waiting on:
+	// Claude Code non-interactive runs and subagents, Copilot subagents and
+	// cloud-agent runs.
+	SkipFinishedAutomated bool `toml:"skip_finished_automated"`
 	// HoldWhileActiveTimeout is how long an alert that was suppressed only
 	// because the user was active is held, waiting for the user to go away.
 	// 0 disables holding.
@@ -386,6 +391,7 @@ func Defaults() Config {
 			LockCountsAsAway:  true,
 
 			HoldFinishedWhileBackground: true,
+			SkipFinishedAutomated:       true,
 			HoldWhileActiveTimeout:      Duration(DefaultHoldWhileActive),
 		},
 		Channels: Channels{
@@ -795,6 +801,7 @@ func applyEnv(c *Config, env func(string) string) (ignored []string, _ error) {
 	boolean("HOOKBELL_ONLY_WHEN_AWAY", &c.Noise.OnlyWhenAway)
 	boolean("HOOKBELL_LOCK_COUNTS_AS_AWAY", &c.Noise.LockCountsAsAway)
 	boolean("HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND", &c.Noise.HoldFinishedWhileBackground)
+	boolean("HOOKBELL_SKIP_FINISHED_AUTOMATED", &c.Noise.SkipFinishedAutomated)
 	if v := env("HOOKBELL_RATE_LIMIT"); v != "" {
 		if err := c.Noise.RateLimit.UnmarshalText([]byte(v)); err != nil {
 			errs = append(errs, fmt.Errorf("HOOKBELL_RATE_LIMIT: %w", err))

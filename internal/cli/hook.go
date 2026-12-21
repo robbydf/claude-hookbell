@@ -235,13 +235,24 @@ func hookParent(cfg config.Config, log *logx.Logger, h event.Host, kind string, 
 			if kind == "turn-start" && in.SessionID != "" {
 				filter.RecordTurnStart(s, in.SessionID, now)
 			}
+			if h == event.HostCopilot && in.SessionID != "" {
+				if kind == kindSessionStart {
+					s.RecordCopilotSessionStart(in.SessionID, now)
+				} else {
+					s.TouchCopilotSession(in.SessionID, now)
+				}
+			}
 			if in.SessionTitle != "" && in.SessionID != "" {
 				s.SessionTitles[in.SessionID] = state.SessionTitle{Title: in.SessionTitle, Seen: now}
 			}
 			return nil
 		})
 		if err != nil {
-			log.Error("update state", "kind", kind, "err", err)
+			if h == event.HostCopilot {
+				log.Error("update state", "kind", kind, "err", err, "hint", "Copilot ✅ Done may be skipped for this session")
+			} else {
+				log.Error("update state", "kind", kind, "err", err)
+			}
 		}
 		return
 	}
@@ -252,6 +263,22 @@ func hookParent(cfg config.Config, log *logx.Logger, h event.Host, kind string, 
 		// that one is neither deduped nor treated as a short turn.
 		if n := in.PendingBackground(); n > 0 {
 			log.Debug("suppressed", "kind", kind, "reason", "background-pending", "pending", n)
+			return
+		}
+	}
+	if kind == "finished" && cfg.Noise.SkipFinishedAutomated {
+		// Only the Copilot rule reads state; Claude's rules need none, which
+		// keeps the Claude Done path free of the extra read. Touch no state.
+		var snap state.State
+		if h == event.HostCopilot {
+			if s, err := st.Read(); err != nil {
+				log.Debug("read state", "err", err)
+			} else {
+				snap = s
+			}
+		}
+		if r := filter.Automated(h, in, os.Getenv, snap, now); r != "" {
+			log.Debug("suppressed", "kind", kind, "reason", "automated", "detail", r)
 			return
 		}
 	}
