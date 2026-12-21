@@ -261,3 +261,16 @@ func TestToolPreviewAskUserQuestion(t *testing.T) {
 		})
 	}
 }
+
+func TestParseAgentID(t *testing.T) {
+	in, err := ParseInput(strings.NewReader(`{"session_id":"s","hook_event_name":"Stop","agent_id":"a2c4","agent_type":"general-purpose"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.AgentID != "a2c4" {
+		t.Errorf("AgentID = %q, want a2c4", in.AgentID)
+	}
+	if got := load(t, "stop.json").AgentID; got != "" {
+		t.Errorf("stop.json AgentID = %q, want empty", got)
+	}
+}
