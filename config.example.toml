@@ -7,7 +7,8 @@
 #
 # Precedence: HOOKBELL_* environment variables > this file > built-in defaults.
 # HOOKBELL_CONFIG is the one variable that sets the path of this file instead of
-# overriding a setting. Every key below has a HOOKBELL_* override, for example
+# overriding a setting. Every key below except `general.env_overrides` and
+# `noise.mute_finished` has a HOOKBELL_* override, for example
 # HOOKBELL_CONTENT_LEVEL, HOOKBELL_EVENTS_IDLE, HOOKBELL_SLACK_CHANNEL.
 #
 # !!! NEVER PUT SECRETS IN THIS FILE !!!
@@ -92,6 +93,14 @@ hold_finished_while_background = true
 # Skip "finished" for turns nobody is waiting on: Claude Code `claude -p`, Agent SDK and
 # GitHub Action runs and subagents; Copilot subagents and cloud coding agent runs.
 skip_finished_automated = true
+
+# Skip ✅ Done for the sessions these rules match. Both fields are required, and the
+# names are matched as whole names, ignoring case; `*` matches any text. Only Done is
+# muted. See "Muting Done for some sessions" in docs/configuration.md.
+# mute_finished = [
+#   { project = "claude-hookbell", session = "nightly-*" },
+#   { project = "scratch", session = "*" },
+# ]
 
 # Send alerts only while you appear to be away from the machine.
 only_when_away = true

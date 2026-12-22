@@ -30,6 +30,7 @@ Set `HOOKBELL_CONFIG` to use another path; a path inside the project directory i
 | `noise.rate_limit` | `HOOKBELL_RATE_LIMIT` | `10/5m` | Max alerts per window, all channels |
 | `noise.hold_finished_while_background` | `HOOKBELL_HOLD_FINISHED_WHILE_BACKGROUND` | `true` | Skip `finished` while background subagents or shells are still running; the Done comes when the agent finishes after they complete |
 | `noise.skip_finished_automated` | `HOOKBELL_SKIP_FINISHED_AUTOMATED` | `true` | Skip `finished` for runs nobody is waiting on. Claude Code: `CLAUDE_CODE_ENTRYPOINT` is `sdk-cli`, `sdk-ts`, `sdk-py` or `claude-code-github-action`, or `CLAUDE_CODE_SESSION_ATTENDED=0`, or the Stop comes from a subagent. Copilot: the Stop comes from a subagent (a session hookbell never saw start), or `COPILOT_AGENT_JOB_ID` is set (cloud coding agent) |
+| `noise.mute_finished` | none (file only) | `none` | Skip ✅ Done for the project and session names of each rule; see [Muting Done for some sessions](#muting-done-for-some-sessions) |
 | `noise.only_when_away` | `HOOKBELL_ONLY_WHEN_AWAY` | `true` | Send only if you are idle |
 | `noise.away_idle_threshold` | `HOOKBELL_AWAY_IDLE_THRESHOLD` | `2m` | Idle time required |
 | `noise.lock_counts_as_away` | `HOOKBELL_LOCK_COUNTS_AS_AWAY` | `true` | Treat a locked screen as away at once, without waiting for `away_idle_threshold`. See [Locked screen](#locked-screen) |
@@ -50,7 +51,7 @@ Set `HOOKBELL_CONFIG` to use another path; a path inside the project directory i
 
 Path environment variables (`HOOKBELL_CONFIG`, `HOOKBELL_STATE_DIR`, `HOOKBELL_LOG_FILE`) accept `~` and absolute paths. A relative value resolves against the directory Claude Code runs the hook in (the project). `HOOKBELL_CONFIG` and `HOOKBELL_STATE_DIR` are ignored when they point inside the project (`$CLAUDE_PROJECT_DIR`, or the working directory unless that is your home folder), so use absolute paths. `HOOKBELL_STATE_DIR` sets where the dedupe and rate-limit state lives (default `os.UserCacheDir()/hookbell/state`). Relative paths inside `config.toml` resolve against the config file's folder.
 
-Every enabled channel receives every alert that passes the filters (event enabled, min duration, dedupe, rate limit, away check, in that order). Delivery to each channel is independent.
+Every enabled channel receives every alert that passes the filters (event enabled, min duration, dedupe, rate limit, mute rules (Done only), away check, in that order). Delivery to each channel is independent.
 
 ## Content levels
 
@@ -116,6 +117,28 @@ A held alert is dropped instead of sent when it has gone stale:
 Dedupe and the rate limit are applied when the alert is actually sent, not while it is held. A late alert shows `Held: 3m (you were active)` when it was held longer than `away_idle_threshold`. Set the timeout to `0` for the old behaviour: one check when the alert fires.
 
 With [Replies](replies.md) on, the `respond` hook holds in the same way, with Allow/Deny buttons sent when you go away. The hold is limited so that at least `min(replies.timeout, 5m)` of the hook's own one-hour timeout is left for the reply.
+
+## Muting Done for some sessions
+
+`noise.mute_finished` skips ✅ Done for the sessions it names, for example:
+
+```toml
+[noise]
+mute_finished = [
+  { project = "claude-hookbell", session = "nightly-*" },
+  { project = "scratch", session = "*" },
+]
+```
+
+- A Done is muted when both names match a rule; both fields are required.
+- The names are the `Project:` and `Session:` lines of the alert. The project is the git repository's folder name, or the working folder's name outside a repository, so two repositories with the same folder name are not told apart.
+- A linked git worktree has its own folder name, so it needs its own rule or a wildcard.
+- `*` stands for any text, the whole name must match, and case is ignored.
+- Name a session with `claude -n <name>` or `/rename <name>`. A session without a `Session:` line is matched only by `session = "*"`. After a rename, the new name may apply only from your next prompt.
+- Only ✅ Done is muted. Claude Code's 💤 Waiting alert still arrives about 60 seconds later; `events.idle = false` turns that off for every session.
+- A rule with a missing field or a wrong type is ignored, with a warning in the log and in `hookbell doctor`, which also lists the active rules.
+- Re-running `hookbell init` and replacing the config resets `[noise]`, these rules included.
+- Rules can also be written as `[[noise.mute_finished]]` blocks, one per rule, each with its own `project = "..."` and `session = "..."` lines. Put these after all other `[noise]` keys: in TOML, keys that follow such a header belong to the rule.
 
 ## Secrets
 

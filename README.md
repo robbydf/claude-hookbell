@@ -22,7 +22,7 @@ Every alert kind has a fixed prefix so you can scan a lock screen:
 | ❓ Question | `question` | Claude asks you a question (`AskUserQuestion` or an MCP elicitation) |
 | 📋 Plan | `plan` | A plan is waiting for approval (`ExitPlanMode`) |
 | 💤 Waiting | `idle` | Claude is waiting for your next prompt |
-| ✅ Done | `finished` | The turn completed (held back while background subagents or shells are still running, see `noise.hold_finished_while_background`; skipped for non-interactive runs and subagents, see `noise.skip_finished_automated`) |
+| ✅ Done | `finished` | The turn completed (held back while background subagents or shells are still running, see `noise.hold_finished_while_background`; skipped for non-interactive runs and subagents, see `noise.skip_finished_automated`). Can be muted per project and session, see `noise.mute_finished` |
 
 ## Install the binary
 
