@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/robbydf/claude-hookbell/internal/config"
@@ -34,5 +35,14 @@ func TestDoctorMutes(t *testing.T) {
 	}
 	if failed {
 		t.Errorf("broken rule must warn, not fail")
+	}
+}
+
+func TestDoctorCommandListsMutes(t *testing.T) {
+	setup(t, muteProj)
+	var out bytes.Buffer
+	Run([]string{"doctor"}, nil, &out, &out)
+	if want := `muted ✅ Done: project "proj", session "*"`; !strings.Contains(out.String(), want) {
+		t.Errorf("doctor output lacks %q:\n%s", want, out.String())
 	}
 }

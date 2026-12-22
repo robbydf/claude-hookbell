@@ -152,7 +152,7 @@ Skipped: no open question needed building. One library behaviour was checked wit
 
 **Done when:** `go test ./internal/config/` passes.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
   - `TestMuteFinishedDecode`: both forms below, loaded with `LoadFrom`, give `MuteRules{{Project: "hookbell", Session: "nightly-*"}, {Project: "scratch", Session: "*"}}`; with no file, `len(cfg.Noise.MuteFinished) == 0`.
 
 ```toml
@@ -187,21 +187,21 @@ session = "*"
 | a `[noise.mute_finished]` table (single brackets) with project `a`, session `*` | none; loads as one rule |
 | `[{ Project = "a", Session = "*" }]` | none; loads as project `a`, session `*` |
 
-- [ ] **Step 2: Run them and confirm they fail**
+- [x] **Step 2: Run them and confirm they fail**
 
 Run: `go test ./internal/config/ -run Mute`
 Expected: build failure, `undefined: MuteRule`
 
-- [ ] **Step 3: Implement the type, field and methods in `internal/config/config.go`**
+- [x] **Step 3: Implement the type, field and methods in `internal/config/config.go`**
 
 `UnmarshalTOML` follows `UserIDs.UnmarshalTOML` (`config.go:256`). It gets the raw map, so look keys up with `strings.EqualFold`, because the default decoder also ignores key case. toml v1.6.0 passes `[]any` for an inline list, `[]map[string]any` for `[[...]]` and `map[string]any` for a single table (taken as one rule). Anything of the wrong type becomes a rule with `bad` set, so one mistake never fails the file, which would stop every alert. `Problem` returns `bad` when set; otherwise a field is missing when it is empty after `strings.TrimSpace`. `MuteProblems` numbers rules from 1 and formats `noise.mute_finished rule %d: %s; rule ignored`. In `loadFrom`, append `cfg.Noise.MuteProblems()` to `warnings` in lenient mode only. Do not touch `validate`, `applyEnv` or `Defaults`. The field comment says that rules are file-only and match the names shown in alerts.
 
-- [ ] **Step 4: Run them and confirm they pass**
+- [x] **Step 4: Run them and confirm they pass**
 
 Run: `go test ./internal/config/`
 Expected: `ok`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add internal/config
@@ -222,7 +222,7 @@ git commit -m "Add noise.mute_finished rules to the config"
 
 **Done when:** `go test ./internal/filter/` passes.
 
-- [ ] **Step 1: Write the failing test** `TestMuted`, table-driven, one rule per row:
+- [x] **Step 1: Write the failing test** `TestMuted`, table-driven, one rule per row:
 
 | rule project | rule session | project | session | muted |
 | --- | --- | --- | --- | --- |
@@ -248,21 +248,21 @@ git commit -m "Add noise.mute_finished rules to the config"
 
   And `TestMutedFirstValidRule`: rules `{"p",""}`, `{"P","*"}`, `{"p","x"}` with names `p`, `x` return `{"P","*"}` and true; nil rules return false.
 
-- [ ] **Step 2: Run it and confirm it fails**
+- [x] **Step 2: Run it and confirm it fails**
 
 Run: `go test ./internal/filter/ -run Muted`
 Expected: build failure, `undefined: Muted`
 
-- [ ] **Step 3: Implement `Muted` in `internal/filter/mute.go`**
+- [x] **Step 3: Implement `Muted` in `internal/filter/mute.go`**
 
 Skip rules whose `Problem()` is not empty. Normalise pattern and name alike: lower-case with `strings.ToLower`, then collapse whitespace with `strings.Fields` and a single-space join. Only `*` is special, so do not use `path.Match` or `filepath.Match` (they treat `/`, `?` and `[` specially). An unexported `wildcard(pattern, name string) bool` splits the pattern on `*`, anchors the first and last parts, and finds the middle parts left to right in what remains between them.
 
-- [ ] **Step 4: Run it and confirm it passes**
+- [x] **Step 4: Run it and confirm it passes**
 
 Run: `go test ./internal/filter/`
 Expected: `ok`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add internal/filter
@@ -285,7 +285,7 @@ git commit -m "Match project and session names against mute rules"
 
 **Done when:** `go test ./internal/cli/` passes.
 
-- [ ] **Step 1: Write the failing tests** in `internal/cli/mute_test.go`, using the existing `setup`, `hook`, `hookArgs`, `permIn`, `sentCount` and `newHoldEnvX`. Stop payloads need a `cwd`: use `"cwd":"/tmp/proj"` through `stopJSON`'s `extra` argument, which gives project `proj`. Name a session by first sending a `turn-start` hook with `"session_title":"Nightly 1"`; set `min_task_duration = "0s"` through `HOOKBELL_MIN_TASK_DURATION` so the turn is not too short. Rules go in through `setup`'s `extra`. Every test that expects 0 sent also asserts that the log has one `"muted"` line per muted Done, so that another filter cannot make it pass. In the `newHoldEnvX` tests, `e.deliver` logs to the default per-user log, so there load the config with `config.LoadLenient()` and call `deliver(cfg, logger(cfg.General.LogFile), sp, true)` directly.
+- [x] **Step 1: Write the failing tests** in `internal/cli/mute_test.go`, using the existing `setup`, `hook`, `hookArgs`, `permIn`, `sentCount` and `newHoldEnvX`. Stop payloads need a `cwd`: use `"cwd":"/tmp/proj"` through `stopJSON`'s `extra` argument, which gives project `proj`. Name a session by first sending a `turn-start` hook with `"session_title":"Nightly 1"`; set `min_task_duration = "0s"` through `HOOKBELL_MIN_TASK_DURATION` so the turn is not too short. Rules go in through `setup`'s `extra`. Every test that expects 0 sent also asserts that the log has one `"muted"` line per muted Done, so that another filter cannot make it pass. In the `newHoldEnvX` tests, `e.deliver` logs to the default per-user log, so there load the config with `config.LoadLenient()` and call `deliver(cfg, logger(cfg.General.LogFile), sp, true)` directly.
   - `TestMutedDoneNotSent`: rule `{proj, nightly*}`. The Done of the session titled `Nightly 1` sends 0 with code 0 and empty stdout, and the log contains `"muted"`. A Done of a session titled `Docs`, and one of an unnamed session, each send 2 (Slack and Telegram).
   - `TestMutedDoneTranscriptTitle`: no `turn-start`; `transcript_path` points to a temp file with one line, `{"type":"custom-title","customTitle":"Nightly 1","sessionId":"<id>"}`. Same rule, 0 sent.
   - `TestMuteWholeProject`: rule `{proj, *}` mutes an unnamed Claude session and a Copilot `Stop` (send a Copilot `session-start` for its id first; `copilotStop` sends no `cwd`, so call `hookArgs(t, stopJSON(id, cwdExtra), "--host", "copilot", "finished")`); a Done with cwd `/tmp/other` sends 2.
@@ -297,22 +297,22 @@ git commit -m "Match project and session names against mute rules"
   - `TestWrongTypeMuteRuleKeepsAlerts`: rule `{ project = "proj", session = 5 }`. `permIn` sends 2, and a Done from `/tmp/proj` sends 2.
   - `TestMuteRuleForFailsOpen`: with rule `{*, *}` and a `finished` alert, `muteRuleFor` returns true for a live context and false for an already cancelled one.
 
-- [ ] **Step 2: Run them and confirm they fail**
+- [x] **Step 2: Run them and confirm they fail**
 
 Run: `go test ./internal/cli/ -run Mute`
 Expected: build failure, `undefined: muteRuleFor`
 
-- [ ] **Step 3: Implement in `internal/cli/hook.go`**
+- [x] **Step 3: Implement in `internal/cli/hook.go`**
   - Move the session-name lookup out of `enrichAlert` into `sessionName` unchanged: the recorded title first, then `event.TranscriptTitle` for Claude alerts with a transcript path. `enrichAlert` calls it.
   - `muteRuleFor` returns false at once unless `a.Kind` is `event.KindFinished` and `len(cfg.Noise.MuteFinished) > 0`. Otherwise it resolves the project with `event.ProjectAndBranch` under a `gitTimeout` context derived from `ctx`, and returns false if that context has an error afterwards (use `defer cancel()`: `enrichAlert` cancels straight after its lookup, and copying that would make the error always set), because a cut-off lookup falls back to the folder name and could match the wrong rule. It then calls `filter.Muted` with both names passed through `channel.OneLine(name, 0)`, so rules see what the alert shows.
   - `deliver` calls it with `context.Background()` right after the `len(names) == 0` return and before `idleDetector()`. On a match it logs `log.Debug("suppressed", "kind", string(a.Kind), "reason", "muted", "rule_project", r.Project, "rule_session", r.Session)` and returns.
 
-- [ ] **Step 4: Run them and confirm they pass**
+- [x] **Step 4: Run them and confirm they pass**
 
 Run: `go test ./internal/cli/`
 Expected: `ok`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add internal/cli/hook.go internal/cli/mute_test.go
@@ -333,7 +333,7 @@ git commit -m "Skip Done alerts that match a mute rule"
 
 **Done when:** `go test ./internal/cli/ -run Doctor` passes.
 
-- [ ] **Step 1: Write the failing test** `TestDoctorMutes`, calling `doctorMutes(&report{w: &buf}, cfg)` as `TestDoctorAutomated` does:
+- [x] **Step 1: Write the failing test** `TestDoctorMutes`, calling `doctorMutes(&report{w: &buf}, cfg)` as `TestDoctorAutomated` does:
   - No rules: output is `""`.
   - Rules `{"hookbell","nightly-*"}`, `{"b",""}`, `{"scratch","*"}`: output is exactly the text below, and `report.failed` is false.
 
@@ -343,21 +343,21 @@ git commit -m "Skip Done alerts that match a mute rule"
 ! noise.mute_finished rule 2: session is missing; rule ignored
 ```
 
-- [ ] **Step 2: Run it and confirm it fails**
+- [x] **Step 2: Run it and confirm it fails**
 
 Run: `go test ./internal/cli/ -run DoctorMutes`
 Expected: build failure, `undefined: doctorMutes`
 
-- [ ] **Step 3: Implement `doctorMutes`** and call it in `runDoctor` right after `doctorAutomated`
+- [x] **Step 3: Implement `doctorMutes`** and call it in `runDoctor` right after `doctorAutomated`
 
 `r.ok("muted ✅ Done: project %q, session %q", …)` for each valid rule in order, then `r.warn("%s", …)` for each entry of `MuteProblems()`.
 
-- [ ] **Step 4: Run it and confirm it passes**
+- [x] **Step 4: Run it and confirm it passes**
 
 Run: `go test ./internal/cli/ -run Doctor`
 Expected: `ok`
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add internal/cli/doctor.go internal/cli/doctor_mute_test.go
@@ -378,8 +378,8 @@ git commit -m "List mute rules in doctor"
 
 **Done when:** `go test ./...` passes and `grep -rnI '0\.9\.0' . --exclude-dir=.git --exclude-dir=plans` lists only `docs/copilot.md` and `internal/cli/doctor.go` (both state the version that introduced the Copilot filter, and stay).
 
-- [ ] **Step 1: Change the version** from `0.9.0` to `0.10.0` in the two `plugin.json` files and the `install_test.go` assertion
-- [ ] **Step 2: `config.example.toml`**: after `skip_finished_automated`, add a comment and this commented-out example. Change the header sentence "Every key below has a HOOKBELL_* override" to except `general.env_overrides` and `noise.mute_finished`.
+- [x] **Step 1: Change the version** from `0.9.0` to `0.10.0` in the two `plugin.json` files and the `install_test.go` assertion
+- [x] **Step 2: `config.example.toml`**: after `skip_finished_automated`, add a comment and this commented-out example. Change the header sentence "Every key below has a HOOKBELL_* override" to except `general.env_overrides` and `noise.mute_finished`.
 
 ```toml
 # mute_finished = [
@@ -388,7 +388,7 @@ git commit -m "List mute rules in doctor"
 # ]
 ```
 
-- [ ] **Step 3: `docs/configuration.md`**: add a table row after `noise.skip_finished_automated` (env var `none (file only)`, default `none`, linking to the new section), and a section `## Muting Done for some sessions` before `## Secrets`, with the example above uncommented and these facts:
+- [x] **Step 3: `docs/configuration.md`**: add a table row after `noise.skip_finished_automated` (env var `none (file only)`, default `none`, linking to the new section), and a section `## Muting Done for some sessions` before `## Secrets`, with the example above uncommented and these facts:
   - A Done is muted when both names match a rule; both fields are required.
   - The names are the `Project:` and `Session:` lines of the alert. The project is the git repository's folder name, or the working folder's name outside a repository, so two repositories with the same folder name are not told apart.
   - A linked git worktree has its own folder name, so it needs its own rule or a wildcard.
@@ -399,14 +399,14 @@ git commit -m "List mute rules in doctor"
   - Re-running `hookbell init` and replacing the config resets `[noise]`, these rules included.
   - With the `[[noise.mute_finished]]` form, put the rules after all other `[noise]` keys: in TOML, keys that follow such a header belong to the rule.
   Also add the mute rules (Done only) just before the away check in that file's sentence listing the filters in order ("event enabled, min duration, dedupe, rate limit, away check, in that order").
-- [ ] **Step 4: `docs/copilot.md`**: extend the "No session name and no account line" bullet: Copilot sessions can be muted only per project, with `session = "*"`.
-- [ ] **Step 5: `README.md`**: in the ✅ Done table row, add that it can be muted per project and session, see `noise.mute_finished`.
-- [ ] **Step 6: Verify**
+- [x] **Step 4: `docs/copilot.md`**: extend the "No session name and no account line" bullet: Copilot sessions can be muted only per project, with `session = "*"`.
+- [x] **Step 5: `README.md`**: in the ✅ Done table row, add that it can be muted per project and session, see `noise.mute_finished`.
+- [x] **Step 6: Verify**
 
 Run: `go test ./... && gofmt -l .`
 Expected: every package `ok` or `no test files`, and nothing from `gofmt`
 
-- [ ] **Step 7: Commit**
+- [x] **Step 7: Commit**
 
 ```bash
 git add config.example.toml docs README.md plugin.json .claude-plugin/plugin.json internal/install/install_test.go
@@ -423,13 +423,13 @@ git commit -m "Document mute rules and release 0.10.0"
 
 ## Verification
 
-- [ ] Full suite: `go vet ./... && go test -race ./... && gofmt -l .`, expected all `ok` and no `gofmt` output
-- [ ] Lint: `golangci-lint run ./...`, expected `0 issues`
-- [ ] Cross-compile: `GOOS=windows GOARCH=amd64 go build ./...` and `GOOS=darwin GOARCH=arm64 go build ./...` succeed
-- [ ] Goals: G1, G2 by the Task 2 table and the Task 3 tests; G3 by `TestMuteFinishedBrokenRule`, `TestMuteFinishedWrongTypes`, `TestWrongTypeMuteRuleKeepsAlerts`, `TestBrokenMuteRuleSkipped` and `TestDoctorMutes`; G4 by `TestDoctorMutes`; G5 by Task 5's grep and the version assertion at `internal/install/install_test.go:351`
-- [ ] Anti-goals: A1, A3 by the Task 3 tests; A2 by the unmodified existing tests and a read of `muteRuleFor`; A4 by `git diff --stat` against the default branch; A5 by `TestStdoutEmptyForEveryKind`
-- [ ] Manual check: with a scratch `HOOKBELL_CONFIG` outside the repo holding one valid and one broken rule, `go run ./cmd/hookbell doctor` prints one `muted ✅ Done` line and one `!` line
-- [ ] Whole-branch review with review-code-loop (`sonnet`)
+- [x] Full suite: `go vet ./... && go test -race ./... && gofmt -l .`, expected all `ok` and no `gofmt` output
+- [x] Lint: `golangci-lint run ./...`, expected `0 issues`
+- [x] Cross-compile: `GOOS=windows GOARCH=amd64 go build ./...` and `GOOS=darwin GOARCH=arm64 go build ./...` succeed
+- [x] Goals: G1, G2 by the Task 2 table and the Task 3 tests; G3 by `TestMuteFinishedBrokenRule`, `TestMuteFinishedWrongTypes`, `TestWrongTypeMuteRuleKeepsAlerts`, `TestBrokenMuteRuleSkipped` and `TestDoctorMutes`; G4 by `TestDoctorMutes`; G5 by Task 5's grep and the version assertion at `internal/install/install_test.go:351`
+- [x] Anti-goals: A1, A3 by the Task 3 tests; A2 by the unmodified existing tests and a read of `muteRuleFor`; A4 by `git diff --stat` against the default branch; A5 by `TestStdoutEmptyForEveryKind`
+- [x] Manual check: with a scratch `HOOKBELL_CONFIG` outside the repo holding one valid and one broken rule, `go run ./cmd/hookbell doctor` prints one `muted ✅ Done` line and one `!` line
+- [x] Whole-branch review with review-code-loop (`sonnet`)
 
 ## Risks and open questions
 
