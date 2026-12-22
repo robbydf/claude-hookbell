@@ -46,9 +46,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -214,6 +216,111 @@ type Noise struct {
 	// because the user was active is held, waiting for the user to go away.
 	// 0 disables holding.
 	HoldWhileActiveTimeout Duration `toml:"hold_while_active_timeout"`
+	// MuteFinished skips "finished" for the sessions its rules match. Rules
+	// match the project and session names shown in alerts. File-only.
+	MuteFinished MuteRules `toml:"mute_finished,omitempty"`
+}
+
+// MuteRule names the sessions of a project to mute, as written in the file.
+type MuteRule struct {
+	Project string `toml:"project"`
+	Session string `toml:"session"`
+	bad     string // wrong-type problem found while decoding
+	unknown string // other keys found while decoding, quoted; the rule still applies
+}
+
+// Problem says why the rule cannot be used; "" means it is valid.
+func (r MuteRule) Problem() string {
+	if r.bad != "" {
+		return r.bad
+	}
+	noProject, noSession := strings.TrimSpace(r.Project) == "", strings.TrimSpace(r.Session) == ""
+	switch {
+	case noProject && noSession:
+		return "project and session are missing"
+	case noProject:
+		return "project is missing"
+	case noSession:
+		return "session is missing"
+	}
+	return ""
+}
+
+// MuteProblems describes each broken mute rule, and the keys of any rule that
+// are not part of it: in TOML, a [noise] setting written after a
+// [[noise.mute_finished]] header belongs to that rule and is lost.
+func (n Noise) MuteProblems() []string {
+	var out []string
+	for i, r := range n.MuteFinished {
+		if p := r.Problem(); p != "" {
+			out = append(out, fmt.Sprintf("noise.mute_finished rule %d: %s; rule ignored", i+1, p))
+		}
+		if r.unknown != "" {
+			out = append(out, fmt.Sprintf("noise.mute_finished rule %d: unknown key %s ignored; a rule has only project and session, and [noise] settings go before [[noise.mute_finished]] blocks", i+1, r.unknown))
+		}
+	}
+	return out
+}
+
+// MuteRules is a list of mute rules, written in TOML as a list of tables (or a
+// single table).
+type MuteRules []MuteRule
+
+// UnmarshalTOML implements toml.Unmarshaler. It never returns an error: a
+// failed load would stop every alert, so a value of the wrong type becomes a
+// broken rule instead.
+func (m *MuteRules) UnmarshalTOML(v any) error {
+	var out MuteRules
+	switch x := v.(type) {
+	case []any:
+		for _, e := range x {
+			out = append(out, muteRule(e))
+		}
+	case []map[string]any:
+		for _, e := range x {
+			out = append(out, muteRule(e))
+		}
+	case map[string]any:
+		out = append(out, muteRule(x))
+	default:
+		out = append(out, MuteRule{bad: "want a list of tables with project and session"})
+	}
+	*m = out
+	return nil
+}
+
+// muteRule decodes one entry of the list. Keys ignore case, as they do in the
+// default decoder; they are read in sorted order so that a key repeated in
+// another case always gives the same rule.
+func muteRule(v any) MuteRule {
+	t, ok := v.(map[string]any)
+	if !ok {
+		return MuteRule{bad: "want a table with project and session"}
+	}
+	var r MuteRule
+	var badProject, badSession bool
+	var unknown []string
+	for _, k := range slices.Sorted(maps.Keys(t)) {
+		s, isString := t[k].(string)
+		switch {
+		case strings.EqualFold(k, "project"):
+			r.Project, badProject = s, !isString
+		case strings.EqualFold(k, "session"):
+			r.Session, badSession = s, !isString
+		default:
+			unknown = append(unknown, strconv.Quote(k))
+		}
+	}
+	r.unknown = strings.Join(unknown, ", ")
+	switch {
+	case badProject && badSession:
+		r.bad = "project and session must be strings"
+	case badProject:
+		r.bad = "project must be a string"
+	case badSession:
+		r.bad = "session must be a string"
+	}
+	return r
 }
 
 // Channels groups per-channel settings.
@@ -528,6 +635,7 @@ func loadFrom(path string, env func(string) string, lenient bool) (Config, []str
 				warnings = append(warnings, fmt.Sprintf("channels.slack.allowed_user_ids: %q is not a Slack member ID (U... or W...); ignored", id))
 			}
 		}
+		warnings = append(warnings, cfg.Noise.MuteProblems()...)
 	}
 	skipCA := false
 	if lenient {

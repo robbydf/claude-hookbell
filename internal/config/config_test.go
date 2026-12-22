@@ -891,3 +891,160 @@ func TestLockCountsAsAway(t *testing.T) {
 		t.Error("env override to false ignored")
 	}
 }
+
+var muteRules = MuteRules{{Project: "hookbell", Session: "nightly-*"}, {Project: "scratch", Session: "*"}}
+
+func TestMuteFinishedDecode(t *testing.T) {
+	for name, body := range map[string]string{
+		"inline": `
+[noise]
+mute_finished = [
+  { project = "hookbell", session = "nightly-*" },
+  { project = "scratch", session = "*" },
+]
+`,
+		"tables": `
+[[noise.mute_finished]]
+project = "hookbell"
+session = "nightly-*"
+[[noise.mute_finished]]
+project = "scratch"
+session = "*"
+`,
+	} {
+		cfg, err := LoadFrom(writeTOML(t, body), envMap(nil))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !reflect.DeepEqual(cfg.Noise.MuteFinished, muteRules) {
+			t.Errorf("%s: got %+v", name, cfg.Noise.MuteFinished)
+		}
+	}
+	cfg, err := LoadFrom(filepath.Join(t.TempDir(), "nope.toml"), envMap(nil))
+	if err != nil || len(cfg.Noise.MuteFinished) != 0 {
+		t.Errorf("no file: %+v %v", cfg.Noise.MuteFinished, err)
+	}
+}
+
+func TestMuteFinishedRoundTrip(t *testing.T) {
+	want := Defaults()
+	want.Noise.MuteFinished = muteRules
+	p := filepath.Join(t.TempDir(), "c.toml")
+	if err := Write(p, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadFrom(p, envMap(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestMuteRuleProblem(t *testing.T) {
+	for _, tc := range []struct{ project, session, want string }{
+		{"p", "s", ""},
+		{"", "s", "project is missing"},
+		{"p", "  ", "session is missing"},
+		{"", "", "project and session are missing"},
+	} {
+		r := MuteRule{Project: tc.project, Session: tc.session}
+		if got := r.Problem(); got != tc.want {
+			t.Errorf("%q %q: got %q, want %q", tc.project, tc.session, got, tc.want)
+		}
+	}
+}
+
+func TestMuteFinishedBrokenRule(t *testing.T) {
+	p := writeTOML(t, `
+[noise]
+mute_finished = [
+  { project = "a", session = "*" },
+  { project = "b", sesion = "x" },
+]
+`)
+	if _, err := LoadFrom(p, envMap(nil)); err != nil {
+		t.Fatal(err)
+	}
+	cfg, warnings, err := loadFrom(p, envMap(nil), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"noise.mute_finished rule 2: session is missing; rule ignored",
+		`noise.mute_finished rule 2: unknown key "sesion" ignored; a rule has only project and session, and [noise] settings go before [[noise.mute_finished]] blocks`,
+	}
+	if !reflect.DeepEqual(warnings, want) {
+		t.Errorf("warnings %q", warnings)
+	}
+	if len(cfg.Noise.MuteFinished) != 2 {
+		t.Errorf("rules %+v", cfg.Noise.MuteFinished)
+	}
+}
+
+// A setting after a [[noise.mute_finished]] header is lost: say so, and keep
+// the rule.
+func TestMuteFinishedSettingInsideRule(t *testing.T) {
+	cfg, warnings, err := loadFrom(writeTOML(t, `
+[[noise.mute_finished]]
+project = "a"
+session = "*"
+only_when_away = false
+dedupe_window = "5s"
+`), envMap(nil), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`noise.mute_finished rule 1: unknown key "dedupe_window", "only_when_away" ignored; a rule has only project and session, and [noise] settings go before [[noise.mute_finished]] blocks`}
+	if !reflect.DeepEqual(warnings, want) {
+		t.Errorf("warnings %q", warnings)
+	}
+	r := cfg.Noise.MuteFinished
+	if len(r) != 1 || r[0].Project != "a" || r[0].Session != "*" || r[0].Problem() != "" {
+		t.Errorf("rules %+v", r)
+	}
+}
+
+func TestMuteFinishedWrongTypes(t *testing.T) {
+	list := func(v string) string { return "mute_finished = " + v + "\n" }
+	for _, tc := range []struct {
+		body    string
+		problem string
+		rules   MuteRules // the valid rules
+	}{
+		{body: list(`[{ project = "a", session = 5 }, { project = "b", session = "*" }]`), problem: "rule 1: session must be a string", rules: MuteRules{{Project: "b", Session: "*"}}},
+		{body: list(`[{ project = 1, session = 5 }]`), problem: "rule 1: project and session must be strings"},
+		{body: list(`[{ project = 1 }]`), problem: "rule 1: project must be a string"},
+		{body: list(`["a/b"]`), problem: "rule 1: want a table with project and session"},
+		{body: list(`"a"`), problem: "rule 1: want a list of tables with project and session"},
+		{body: "[noise.mute_finished]\nproject = \"a\"\nsession = \"*\"\n", rules: MuteRules{{Project: "a", Session: "*"}}},
+		{body: list(`[{ Project = "a", Session = "*" }]`), rules: MuteRules{{Project: "a", Session: "*"}}},
+		{body: list(`[{ Session = "*", project = "a", session = "docs" }]`), rules: MuteRules{{Project: "a", Session: "docs"}}},
+	} {
+		cfg, err := LoadFrom(writeTOML(t, "[noise]\nmin_task_duration = \"45s\"\n"+tc.body), envMap(nil))
+		if err != nil {
+			t.Errorf("%s: %v", tc.body, err)
+			continue
+		}
+		if cfg.Noise.MinTaskDuration.D() != 45*time.Second {
+			t.Errorf("%s: min_task_duration %v", tc.body, cfg.Noise.MinTaskDuration.D())
+		}
+		var want []string
+		if tc.problem != "" {
+			want = []string{"noise.mute_finished " + tc.problem + "; rule ignored"}
+		}
+		var valid MuteRules
+		for _, r := range cfg.Noise.MuteFinished {
+			if r.Problem() == "" {
+				valid = append(valid, r)
+			}
+		}
+		if !reflect.DeepEqual(valid, tc.rules) {
+			t.Errorf("%s: valid rules %+v, want %+v", tc.body, valid, tc.rules)
+		}
+		if got := cfg.Noise.MuteProblems(); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: problems %q, want %q", tc.body, got, want)
+		}
+	}
+}

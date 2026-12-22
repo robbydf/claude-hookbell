@@ -576,6 +576,13 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool, hold bool) {
 		log.Debug("no channels enabled")
 		return
 	}
+	// Muted alerts are dropped before any hold or state write, so they take no
+	// dedupe or rate-limit slot and do not stop a later Waiting alert.
+	if r, ok := muteRuleFor(context.Background(), log, st, cfg, a, sp.TranscriptPath); ok {
+		log.Debug("suppressed", "kind", string(a.Kind), "reason", "muted",
+			"rule_project", r.Project, "rule_session", r.Session)
+		return
+	}
 
 	det := idleDetector()
 	d := probeAway(cfg, det)
@@ -676,12 +683,41 @@ func enrichAlert(ctx context.Context, st *state.Store, cfg config.Config, a *eve
 	gctx, gcancel := context.WithTimeout(ctx, gitTimeout)
 	a.Project, a.Branch = event.ProjectAndBranch(gctx, a.Cwd)
 	gcancel()
+	a.SessionName = sessionName(st, *a, transcriptPath)
+}
+
+// sessionName returns the name of a's session: the recorded title, else, for a
+// Claude Code alert, the custom title in the transcript.
+func sessionName(st *state.Store, a event.Alert, transcriptPath string) string {
+	foreign := a.Host != "" && a.Host != event.HostClaude // not a Claude Code alert
+	var name string
 	if snap, err := st.Read(); err == nil {
-		a.SessionName = snap.SessionTitles[a.SessionID].Title
+		name = snap.SessionTitles[a.SessionID].Title
 	}
-	if a.SessionName == "" && transcriptPath != "" && !foreign {
-		a.SessionName = event.TranscriptTitle(transcriptPath, a.SessionID)
+	if name == "" && transcriptPath != "" && !foreign {
+		name = event.TranscriptTitle(transcriptPath, a.SessionID)
 	}
+	return name
+}
+
+// muteRuleFor returns the noise.mute_finished rule that drops a, and whether
+// there is one. Only Done alerts can be muted, and without rules nothing is
+// looked up. A project lookup that was cut off mutes nothing: its fallback,
+// the folder name, could match the wrong rule.
+func muteRuleFor(ctx context.Context, log *logx.Logger, st *state.Store, cfg config.Config, a event.Alert, transcriptPath string) (config.MuteRule, bool) {
+	if a.Kind != event.KindFinished || len(cfg.Noise.MuteFinished) == 0 {
+		return config.MuteRule{}, false
+	}
+	gctx, cancel := context.WithTimeout(ctx, gitTimeout)
+	defer cancel()
+	project, _ := event.ProjectAndBranch(gctx, a.Cwd)
+	if err := gctx.Err(); err != nil {
+		log.Debug("mute rules skipped, project lookup cut off", "kind", string(a.Kind), "err", err)
+		return config.MuteRule{}, false
+	}
+	// Rules see the names as the alert shows them.
+	return filter.Muted(cfg.Noise.MuteFinished,
+		channel.OneLine(project, 0), channel.OneLine(sessionName(st, a, transcriptPath), 0))
 }
 
 // probeAway runs one away check with its own timeout.
