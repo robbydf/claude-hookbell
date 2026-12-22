@@ -1,5 +1,5 @@
 ---
-plan-work-status: reviewed
+plan-work-status: approved
 ---
 
 # Filter ✅ Done per project and session (0.10.0): Implementation Plan
