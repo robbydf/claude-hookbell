@@ -53,6 +53,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		snap = s
 	}
 	doctorAutomated(r, cfg, snap, time.Now())
+	doctorMutes(r, cfg)
 	doctorReplies(r, cfg)
 	doctorOverrides(r)
 	logPath := cfg.General.LogFile
@@ -373,6 +374,18 @@ func doctorAutomated(r *report, cfg config.Config, snap state.State, now time.Ti
 		return
 	}
 	r.warn("copilot: no Copilot SessionStart recorded in the last 7 days: subagent Done filter inactive until a Copilot session starts with hookbell 0.9.0 or newer")
+}
+
+// doctorMutes lists the valid noise.mute_finished rules and warns about broken ones.
+func doctorMutes(r *report, cfg config.Config) {
+	for _, m := range cfg.Noise.MuteFinished {
+		if m.Problem() == "" {
+			r.ok("muted ✅ Done: project %q, session %q", m.Project, m.Session)
+		}
+	}
+	for _, p := range cfg.Noise.MuteProblems() {
+		r.warn("%s", p)
+	}
 }
 
 // doctorOverrides reports API URL overrides that hookbell refuses to use.
