@@ -971,12 +971,38 @@ mute_finished = [
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"noise.mute_finished rule 2: session is missing; rule ignored"}
+	want := []string{
+		"noise.mute_finished rule 2: session is missing; rule ignored",
+		`noise.mute_finished rule 2: unknown key "sesion" ignored; a rule has only project and session, and [noise] settings go before [[noise.mute_finished]] blocks`,
+	}
 	if !reflect.DeepEqual(warnings, want) {
 		t.Errorf("warnings %q", warnings)
 	}
 	if len(cfg.Noise.MuteFinished) != 2 {
 		t.Errorf("rules %+v", cfg.Noise.MuteFinished)
+	}
+}
+
+// A setting after a [[noise.mute_finished]] header is lost: say so, and keep
+// the rule.
+func TestMuteFinishedSettingInsideRule(t *testing.T) {
+	cfg, warnings, err := loadFrom(writeTOML(t, `
+[[noise.mute_finished]]
+project = "a"
+session = "*"
+only_when_away = false
+dedupe_window = "5s"
+`), envMap(nil), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{`noise.mute_finished rule 1: unknown key "dedupe_window", "only_when_away" ignored; a rule has only project and session, and [noise] settings go before [[noise.mute_finished]] blocks`}
+	if !reflect.DeepEqual(warnings, want) {
+		t.Errorf("warnings %q", warnings)
+	}
+	r := cfg.Noise.MuteFinished
+	if len(r) != 1 || r[0].Project != "a" || r[0].Session != "*" || r[0].Problem() != "" {
+		t.Errorf("rules %+v", r)
 	}
 }
 

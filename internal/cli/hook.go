@@ -578,7 +578,7 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool, hold bool) {
 	}
 	// Muted alerts are dropped before any hold or state write, so they take no
 	// dedupe or rate-limit slot and do not stop a later Waiting alert.
-	if r, ok := muteRuleFor(context.Background(), st, cfg, a, sp.TranscriptPath); ok {
+	if r, ok := muteRuleFor(context.Background(), log, st, cfg, a, sp.TranscriptPath); ok {
 		log.Debug("suppressed", "kind", string(a.Kind), "reason", "muted",
 			"rule_project", r.Project, "rule_session", r.Session)
 		return
@@ -704,14 +704,15 @@ func sessionName(st *state.Store, a event.Alert, transcriptPath string) string {
 // there is one. Only Done alerts can be muted, and without rules nothing is
 // looked up. A project lookup that was cut off mutes nothing: its fallback,
 // the folder name, could match the wrong rule.
-func muteRuleFor(ctx context.Context, st *state.Store, cfg config.Config, a event.Alert, transcriptPath string) (config.MuteRule, bool) {
+func muteRuleFor(ctx context.Context, log *logx.Logger, st *state.Store, cfg config.Config, a event.Alert, transcriptPath string) (config.MuteRule, bool) {
 	if a.Kind != event.KindFinished || len(cfg.Noise.MuteFinished) == 0 {
 		return config.MuteRule{}, false
 	}
 	gctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
 	project, _ := event.ProjectAndBranch(gctx, a.Cwd)
-	if gctx.Err() != nil {
+	if err := gctx.Err(); err != nil {
+		log.Debug("mute rules skipped, project lookup cut off", "kind", string(a.Kind), "err", err)
 		return config.MuteRule{}, false
 	}
 	// Rules see the names as the alert shows them.

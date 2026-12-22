@@ -239,14 +239,17 @@ func TestMuteRuleForFailsOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st := state.OpenDefault()
+	st, log := state.OpenDefault(), logger(cfg.General.LogFile)
 	a := event.Alert{Kind: event.KindFinished, SessionID: "f1", Cwd: "/tmp/proj"}
-	if _, ok := muteRuleFor(context.Background(), st, cfg, a, ""); !ok {
+	if _, ok := muteRuleFor(context.Background(), log, st, cfg, a, ""); !ok {
 		t.Error("live context: no rule matched")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, ok := muteRuleFor(ctx, st, cfg, a, ""); ok {
+	if _, ok := muteRuleFor(ctx, log, st, cfg, a, ""); ok {
 		t.Error("cancelled context: matched, want fail open")
+	}
+	if got := muteLog(t); strings.Count(got, "mute rules skipped") != 1 {
+		t.Errorf("want one skipped line, log: %s", got)
 	}
 }

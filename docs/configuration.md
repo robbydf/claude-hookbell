@@ -138,7 +138,7 @@ mute_finished = [
 - Only ✅ Done is muted. Claude Code's 💤 Waiting alert still arrives about 60 seconds later; `events.idle = false` turns that off for every session.
 - A rule with a missing field or a wrong type is ignored, with a warning in the log and in `hookbell doctor`, which also lists the active rules.
 - Re-running `hookbell init` and replacing the config resets `[noise]`, these rules included.
-- Rules can also be written as `[[noise.mute_finished]]` blocks, one per rule, each with its own `project = "..."` and `session = "..."` lines. Put these after all other `[noise]` keys: in TOML, keys that follow such a header belong to the rule.
+- Rules can also be written as `[[noise.mute_finished]]` blocks, one per rule, each with its own `project = "..."` and `session = "..."` lines. Put these after all other `[noise]` keys: in TOML, keys that follow such a header belong to the rule. The log and `hookbell doctor` warn about keys that are not part of a rule.
 
 ## Secrets
 

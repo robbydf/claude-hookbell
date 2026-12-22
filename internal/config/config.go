@@ -226,6 +226,7 @@ type MuteRule struct {
 	Project string `toml:"project"`
 	Session string `toml:"session"`
 	bad     string // wrong-type problem found while decoding
+	unknown string // other keys found while decoding, quoted; the rule still applies
 }
 
 // Problem says why the rule cannot be used; "" means it is valid.
@@ -245,12 +246,17 @@ func (r MuteRule) Problem() string {
 	return ""
 }
 
-// MuteProblems describes each broken mute rule, one line per rule.
+// MuteProblems describes each broken mute rule, and the keys of any rule that
+// are not part of it: in TOML, a [noise] setting written after a
+// [[noise.mute_finished]] header belongs to that rule and is lost.
 func (n Noise) MuteProblems() []string {
 	var out []string
 	for i, r := range n.MuteFinished {
 		if p := r.Problem(); p != "" {
 			out = append(out, fmt.Sprintf("noise.mute_finished rule %d: %s; rule ignored", i+1, p))
+		}
+		if r.unknown != "" {
+			out = append(out, fmt.Sprintf("noise.mute_finished rule %d: unknown key %s ignored; a rule has only project and session, and [noise] settings go before [[noise.mute_finished]] blocks", i+1, r.unknown))
 		}
 	}
 	return out
@@ -293,6 +299,7 @@ func muteRule(v any) MuteRule {
 	}
 	var r MuteRule
 	var badProject, badSession bool
+	var unknown []string
 	for _, k := range slices.Sorted(maps.Keys(t)) {
 		s, isString := t[k].(string)
 		switch {
@@ -300,8 +307,11 @@ func muteRule(v any) MuteRule {
 			r.Project, badProject = s, !isString
 		case strings.EqualFold(k, "session"):
 			r.Session, badSession = s, !isString
+		default:
+			unknown = append(unknown, strconv.Quote(k))
 		}
 	}
+	r.unknown = strings.Join(unknown, ", ")
 	switch {
 	case badProject && badSession:
 		r.bad = "project and session must be strings"
