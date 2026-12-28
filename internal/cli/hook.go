@@ -30,9 +30,8 @@ import (
 const (
 	kindSessionStart = "session-start"
 	deliverDeadline  = 20 * time.Second
-	// gitTimeout bounds the project/branch lookup. It runs only in the
-	// detached child, so it can be generous (slow disks, WSL, AV scanners).
-	gitTimeout = 1500 * time.Millisecond
+	// gitTimeout bounds one project/branch lookup; generous for slow disks, WSL and AV scanners.
+	gitTimeout = 5 * time.Second
 
 	// holdPoll is how often a held alert re-checks idle time and staleness.
 	holdPoll = 5 * time.Second
@@ -576,11 +575,16 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool, hold bool) {
 		log.Debug("no channels enabled")
 		return
 	}
-	// Muted alerts are dropped before any hold or state write, so they take no
-	// dedupe or rate-limit slot and do not stop a later Waiting alert.
-	if r, ok := muteRuleFor(context.Background(), log, st, cfg, a, sp.TranscriptPath); ok {
-		log.Debug("suppressed", "kind", string(a.Kind), "reason", "muted",
-			"rule_project", r.Project, "rule_session", r.Session)
+	// Muted alerts take no dedupe or rate-limit slot; checked before any hold and again after one.
+	muted := func() bool {
+		r, ok := muteRuleFor(context.Background(), log, st, cfg, a, sp.TranscriptPath)
+		if ok {
+			log.Debug("suppressed", "kind", string(a.Kind), "reason", "muted",
+				"rule_project", r.Project, "rule_session", r.Session)
+		}
+		return ok
+	}
+	if muted() {
 		return
 	}
 
@@ -594,6 +598,10 @@ func deliver(cfg config.Config, log *logx.Logger, sp spool, hold bool) {
 	}
 	if !d.Send {
 		log.Debug("suppressed", "kind", string(a.Kind), "reason", d.Reason)
+		return
+	}
+	// The session may have been named during the hold.
+	if heldFor > 0 && muted() {
 		return
 	}
 	if heldFor > 0 {

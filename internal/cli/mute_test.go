@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -252,4 +253,47 @@ func TestMuteRuleForFailsOpen(t *testing.T) {
 	if got := muteLog(t); strings.Count(got, "mute rules skipped") != 1 {
 		t.Errorf("want one skipped line, log: %s", got)
 	}
+}
+
+func TestHeldDoneNamedDuringHoldIsMuted(t *testing.T) {
+	e := newHoldEnvX(t, 3, muteNamed)
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	e.onTick = func(n int) {
+		line := `{"type":"custom-title","customTitle":"Nightly 1","sessionId":"s1"}` + "\n"
+		if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sp := e.alert(event.KindFinished, "")
+	sp.Alert.Cwd, sp.TranscriptPath = "/tmp/proj", path
+	deliverLogged(t, sp)
+	if e.sleeps == 0 {
+		t.Fatal("Done was not held")
+	}
+	if n := sentCount(e.f); n != 0 {
+		t.Errorf("sent %d, want 0", n)
+	}
+	wantMuted(t, 1)
+	if st := e.read(); len(st.Dedupe) != 0 || len(st.Sends) != 0 || len(st.Holding) != 0 {
+		t.Errorf("muted Done left state: %+v", st)
+	}
+}
+
+func TestMutedDoneWithSlowGit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake git is a shell script")
+	}
+	f := setup(t, muteProj)
+	bin := t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in\n*--show-toplevel) sleep 1.7; echo /src/proj ;;\n*) echo develop ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// The folder name differs from the rule, so only git's answer can match.
+	cwd := t.TempDir()
+	if n := done(t, f, "g1", `,"cwd":"`+cwd+`"`); n != 0 {
+		t.Errorf("sent %d, want 0", n)
+	}
+	wantMuted(t, 1)
 }
