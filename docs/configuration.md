@@ -136,6 +136,7 @@ mute_finished = [
 - `*` stands for any text, the whole name must match, and case is ignored.
 - Name a session with `claude -n <name>` or `/rename <name>`. A session without a `Session:` line is matched only by `session = "*"`. After a rename, the new name may apply only from your next prompt.
 - Only ✅ Done is muted. Claude Code's 💤 Waiting alert still arrives about 60 seconds later; `events.idle = false` turns that off for every session.
+- A [held](#holding-alerts-while-you-are-active) Done is checked again before it is sent, so a name given during the hold counts. A Waiting alert already dropped because that Done was held does not come back.
 - A rule with a missing field or a wrong type is ignored, with a warning in the log and in `hookbell doctor`, which also lists the active rules.
 - Re-running `hookbell init` and replacing the config resets `[noise]`, these rules included.
 - Rules can also be written as `[[noise.mute_finished]]` blocks, one per rule, each with its own `project = "..."` and `session = "..."` lines. Put these after all other `[noise]` keys: in TOML, keys that follow such a header belong to the rule. The log and `hookbell doctor` warn about keys that are not part of a rule.
